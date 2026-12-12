@@ -137,6 +137,8 @@
         <input type="date" id="listDate">
         <button class="nav" id="listAllBtn" style="width:auto;padding:0 14px;font-size:14px">全部</button>
       </div>
+      <div class="chips" id="listTherapistChips" style="margin-bottom:12px"></div>
+      <div id="listSummary" class="hint" style="margin:0 0 8px"></div>
       <div id="recordList"></div>
     </div>
   </section>
@@ -214,6 +216,7 @@
   var statMode = 'day';
   var statDate = todayStr();
   var listDate = todayStr();
+  var listTherapist = '';
 
   /* ---------- 页签 ---------- */
   var tabBtns = document.querySelectorAll('nav.tabs button');
@@ -438,13 +441,39 @@
     $('listDate').value = '';
     renderList();
   });
+  function renderListChips() {
+    var names = therapists.slice();
+    records.forEach(function (r) {
+      if (names.indexOf(r.therapist) === -1) names.push(r.therapist);
+    });
+    var html = '<button type="button" class="chip' + (!listTherapist ? ' on' : '') + '" data-lt="">全部治疗师</button>';
+    html += names.map(function (t) {
+      return '<button type="button" class="chip' + (t === listTherapist ? ' on' : '') +
+        '" data-lt="' + esc(t) + '">' + esc(t) + '</button>';
+    }).join('');
+    $('listTherapistChips').innerHTML = html;
+    $('listTherapistChips').querySelectorAll('[data-lt]').forEach(function (c) {
+      c.addEventListener('click', function () {
+        listTherapist = c.dataset.lt;
+        renderList();
+      });
+    });
+  }
   function renderList() {
-    var list = records.filter(function (r) { return !listDate || r.date === listDate; });
+    renderListChips();
+    var list = records.filter(function (r) {
+      return (!listDate || r.date === listDate) &&
+        (!listTherapist || r.therapist === listTherapist);
+    });
     list.sort(function (a, b) { return a.date < b.date ? 1 : (a.date > b.date ? -1 : 0); });
     if (!list.length) {
+      $('listSummary').textContent = '';
       $('recordList').innerHTML = '<div class="empty">没有记录</div>';
       return;
     }
+    var total = 0;
+    list.forEach(function (r) { total += r.sfFee + r.llFee; });
+    $('listSummary').textContent = '共 ' + list.length + ' 条，合计 ' + money(total);
     $('recordList').innerHTML = list.map(function (r) {
       var parts = [];
       if (r.sfItem || r.sfFee) parts.push('手法：' + esc(r.sfItem || '—') + ' ' + money(r.sfFee));
