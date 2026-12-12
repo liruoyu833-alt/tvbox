@@ -125,6 +125,16 @@
         <button type="button" data-g="男" class="on">男</button>
         <button type="button" data-g="女">女</button>
       </div>
+      <label>患者类型</label>
+      <div class="seg" id="typeSeg">
+        <button type="button" data-t="门诊" class="on">门诊</button>
+        <button type="button" data-t="住院">住院</button>
+      </div>
+      <div id="deptRow" style="display:none">
+        <label>住院科室</label>
+        <input type="text" id="fDept" list="deptList" placeholder="如：骨科、神经内科" autocomplete="off">
+        <datalist id="deptList"></datalist>
+      </div>
       <label>手法治疗</label>
       <div class="row">
         <div><input type="text" id="fSfItem" list="sfList" placeholder="手法内容，如：关节松动术" autocomplete="off"></div>
@@ -160,6 +170,7 @@
       </div>
       <div class="periodtitle" id="statTitle"></div>
       <div id="statBody"><div class="empty">加载中…</div></div>
+      <div id="statBreakdown"></div>
       <p class="hint">只统计已完成的记录。“手动补录”是没走患者扫码、治疗师自己录的条数。</p>
     </div>
   </section>
@@ -172,7 +183,8 @@
         <input type="date" id="listDate">
         <button class="nav" id="listAllBtn" style="width:auto;padding:0 14px;font-size:14px">全部</button>
       </div>
-      <div class="chips" id="listTherapistChips" style="margin-bottom:12px"></div>
+      <div class="chips" id="listTherapistChips" style="margin-bottom:8px"></div>
+      <div class="chips" id="listTypeChips" style="margin-bottom:12px"></div>
       <div id="listSummary" class="hint" style="margin:0 0 8px"></div>
       <div id="recordList"><div class="empty">加载中…</div></div>
     </div>
@@ -458,8 +470,12 @@
       return;
     }
     $('pendingList').innerHTML = pending.map(function (r) {
+      var typeText = r.patient_type === '住院'
+        ? '住院' + (r.department ? ' · ' + esc(r.department) : '')
+        : '门诊';
       return '<div class="pend"><div><div class="who">' + esc(r.patient_name) +
-        ' <span style="font-size:13px;color:#5a6b73;font-weight:400">' + esc(r.gender || '') + '</span></div>' +
+        ' <span style="font-size:13px;color:#5a6b73;font-weight:400">' + esc(r.gender || '') +
+        ' · ' + typeText + '</span></div>' +
         '<div class="when">' + fmtDateCN(r.date) + ' 签到</div></div>' +
         '<button data-complete="' + r.id + '">补全</button></div>';
     }).join('');
@@ -490,6 +506,17 @@
       x.classList.toggle('on', x.dataset.g === g);
     });
   }
+  var curType = '门诊';
+  function setType(t) {
+    curType = t === '住院' ? '住院' : '门诊';
+    $('typeSeg').querySelectorAll('button').forEach(function (x) {
+      x.classList.toggle('on', x.dataset.t === curType);
+    });
+    $('deptRow').style.display = curType === '住院' ? 'block' : 'none';
+  }
+  $('typeSeg').querySelectorAll('button').forEach(function (b) {
+    b.addEventListener('click', function () { setType(b.dataset.t); });
+  });
   function showMsg(text, ok) {
     var m = $('formMsg');
     m.textContent = text;
@@ -505,6 +532,8 @@
     $('fPatient').value = '';
     $('fPatient').disabled = false;
     $('genderSeg').querySelectorAll('button').forEach(function (b) { b.disabled = false; });
+    setType('门诊');
+    $('fDept').value = '';
     $('fSfItem').value = ''; $('fSfFee').value = '';
     $('fLlItem').value = ''; $('fLlFee').value = '';
   }
@@ -523,12 +552,14 @@
     $('fPatient').disabled = true;
     setGender(r.gender || '男');
     $('genderSeg').querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+    setType(r.patient_type || '门诊');
+    $('fDept').value = r.department || '';
     window.scrollTo(0, document.body.scrollHeight);
   }
   $('cancelEditBtn').addEventListener('click', resetForm);
 
   function refreshDatalists() {
-    rest('records', 'select=sf_item,sf_fee,ll_item,ll_fee&status=eq.done&order=created_at.desc&limit=1000')
+    rest('records', 'select=sf_item,sf_fee,ll_item,ll_fee,department&status=eq.done&order=created_at.desc&limit=1000')
       .then(function (rows) {
         window.__hist = rows || [];
         function fill(id, key) {
@@ -543,6 +574,7 @@
         }
         fill('sfList', 'sf_item');
         fill('llList', 'll_item');
+        fill('deptList', 'department');
       }).catch(function () {});
   }
   function autofillFee(itemId, feeId, itemKey, feeKey) {
@@ -569,11 +601,19 @@
     var sfFee = parseFloat($('fSfFee').value) || 0;
     var llFee = parseFloat($('fLlFee').value) || 0;
     if (!patient) { showMsg('请填写患者姓名', false); return; }
+    var dept = curType === '住院' ? $('fDept').value.trim() : '';
+    if (curType === '住院' && !dept) { showMsg('住院患者请填写科室', false); return; }
     if (!sfItem && !llItem && !sfFee && !llFee) { showMsg('手法和理疗至少填写一项', false); return; }
     if (sfFee < 0 || llFee < 0) { showMsg('费用不能为负数', false); return; }
     var btn = $('saveBtn');
     btn.disabled = true;
     var uid = session.user.id;
+    var completingPatientId = null;
+    if (completingId) {
+      pending.forEach(function (x) {
+        if (x.id === completingId) completingPatientId = x.patient_id;
+      });
+    }
     var promise;
     if (completingId) {
       promise = api('/rest/v1/records?id=eq.' + completingId, {
@@ -581,8 +621,17 @@
         headers: Object.assign(authHeaders(), { 'Prefer': 'return=representation' }),
         body: JSON.stringify({
           therapist: myName, sf_item: sfItem, sf_fee: sfFee,
-          ll_item: llItem, ll_fee: llFee, status: 'done', completed_by: uid
+          ll_item: llItem, ll_fee: llFee, status: 'done', completed_by: uid,
+          patient_type: curType, department: dept
         })
+      }).then(function () {
+        // 治疗师修正了门诊/住院状态时，同步回患者档案，下次签到自动带出
+        if (completingPatientId) {
+          return api('/rest/v1/patients?id=eq.' + completingPatientId, {
+            method: 'PATCH',
+            body: JSON.stringify({ patient_type: curType, department: dept })
+          }).catch(function () {});
+        }
       });
     } else if (editingId) {
       promise = api('/rest/v1/records?id=eq.' + editingId, {
@@ -590,7 +639,8 @@
         headers: Object.assign(authHeaders(), { 'Prefer': 'return=representation' }),
         body: JSON.stringify({
           date: date, patient_name: patient, gender: curGender,
-          sf_item: sfItem, sf_fee: sfFee, ll_item: llItem, ll_fee: llFee
+          sf_item: sfItem, sf_fee: sfFee, ll_item: llItem, ll_fee: llFee,
+          patient_type: curType, department: dept
         })
       });
     } else {
@@ -600,6 +650,7 @@
         body: JSON.stringify({
           date: date, therapist: myName, patient_name: patient, gender: curGender,
           sf_item: sfItem, sf_fee: sfFee, ll_item: llItem, ll_fee: llFee,
+          patient_type: curType, department: dept,
           source: 'manual', status: 'done', created_by: uid, completed_by: uid
         })
       });
@@ -661,7 +712,8 @@
     var range = periodRange();
     $('statTitle').textContent = range.title;
     $('statBody').innerHTML = '<div class="empty">加载中…</div>';
-    rest('records', 'select=therapist,sf_fee,ll_fee,source&status=eq.done' +
+    $('statBreakdown').innerHTML = '';
+    rest('records', 'select=therapist,sf_fee,ll_fee,source,patient_type,department&status=eq.done' +
       '&date=gte.' + range.from + '&date=lte.' + range.to + '&limit=10000')
       .then(function (rows) {
         var map = {}, order = [];
@@ -694,6 +746,34 @@
           '<tr class="grand"><td>合计</td><td>' + gn + '</td><td>' + money(gsf) + '</td><td>' +
           money(gll) + '</td><td class="total">' + money(gsf + gll) + '</td><td>' + gm +
           '</td></tr></tbody></table>';
+        // 按门诊/住院及住院科室拆分
+        var byType = { '门诊': { n: 0, sum: 0 }, '住院': { n: 0, sum: 0 } };
+        var byDept = {}, deptOrder = [];
+        (rows || []).forEach(function (r) {
+          var t = r.patient_type === '住院' ? '住院' : '门诊';
+          var sum = (+r.sf_fee || 0) + (+r.ll_fee || 0);
+          byType[t].n++; byType[t].sum += sum;
+          if (t === '住院') {
+            var d = (r.department || '').trim() || '未填科室';
+            if (!byDept[d]) { byDept[d] = { n: 0, sum: 0 }; deptOrder.push(d); }
+            byDept[d].n++; byDept[d].sum += sum;
+          }
+        });
+        deptOrder.sort(function (a, b) { return byDept[b].n - byDept[a].n; });
+        var bd = '<h2 style="margin:18px 0 12px;font-size:16px">门诊 / 住院构成</h2>' +
+          '<table><thead><tr><th>类型</th><th>患者数</th><th>总收入</th></tr></thead><tbody>' +
+          '<tr><td>门诊</td><td>' + byType['门诊'].n + '</td><td class="total">' + money(byType['门诊'].sum) + '</td></tr>' +
+          '<tr><td>住院</td><td>' + byType['住院'].n + '</td><td class="total">' + money(byType['住院'].sum) + '</td></tr>' +
+          '</tbody></table>';
+        if (deptOrder.length) {
+          bd += '<h2 style="margin:18px 0 12px;font-size:16px">住院患者科室分布</h2>' +
+            '<table><thead><tr><th>科室</th><th>患者数</th><th>总收入</th></tr></thead><tbody>' +
+            deptOrder.map(function (d) {
+              return '<tr><td>' + esc(d) + '</td><td>' + byDept[d].n +
+                '</td><td class="total">' + money(byDept[d].sum) + '</td></tr>';
+            }).join('') + '</tbody></table>';
+        }
+        $('statBreakdown').innerHTML = bd;
       })
       .catch(function () {
         $('statBody').innerHTML = '<div class="empty">加载失败，请检查网络后重试</div>';
@@ -703,6 +783,7 @@
   /* ---------- 记录列表 ---------- */
   var listDate = todayStr();
   var listTherapist = '';
+  var listType = '';
   var listCache = [];
   $('listDate').addEventListener('change', function () {
     listDate = $('listDate').value;
@@ -731,6 +812,18 @@
         renderListChips();
       });
     });
+    var typeHtml = ['', '门诊', '住院'].map(function (t) {
+      return '<button type="button" class="chip' + (t === listType ? ' on' : '') +
+        '" data-type="' + t + '">' + (t || '全部类型') + '</button>';
+    }).join('');
+    $('listTypeChips').innerHTML = typeHtml;
+    $('listTypeChips').querySelectorAll('[data-type]').forEach(function (c) {
+      c.addEventListener('click', function () {
+        listType = c.dataset.type;
+        renderListBody();
+        renderListChips();
+      });
+    });
   }
   function renderList() {
     $('recordList').innerHTML = '<div class="empty">加载中…</div>';
@@ -747,7 +840,9 @@
   function renderListBody() {
     var uid = session.user.id;
     var list = listCache.filter(function (r) {
-      return !listTherapist || r.therapist === listTherapist;
+      var typeOk = !listType ||
+        (listType === '住院' ? r.patient_type === '住院' : r.patient_type !== '住院');
+      return (!listTherapist || r.therapist === listTherapist) && typeOk;
     });
     if (!list.length) {
       $('listSummary').textContent = '';
@@ -773,10 +868,14 @@
       var ops = '';
       if (canEdit) ops += '<button data-edit="' + r.id + '">编辑</button>';
       if (canDelete) ops += '<button class="del" data-del="' + r.id + '">删除</button>';
+      var typeText = r.patient_type === '住院'
+        ? '住院' + (r.department ? ' · ' + esc(r.department) : '')
+        : '门诊';
       return '<div class="rec">' +
         '<div class="top"><span class="name">' + esc(r.patient_name) + badges + '</span>' +
         '<span class="sum">' + (r.status === 'done' ? money((+r.sf_fee || 0) + (+r.ll_fee || 0)) : '') + '</span></div>' +
-        '<div class="meta">' + fmtDateCN(r.date) + ' · ' + esc(r.therapist || '待补全') + ' · ' + esc(r.gender || '') +
+        '<div class="meta">' + fmtDateCN(r.date) + ' · ' + esc(r.therapist || '待补全') + ' · ' +
+        esc(r.gender || '') + ' · ' + typeText +
         (parts.length ? '<br>' + parts.join('　') : '') + '</div>' +
         (ops ? '<div class="ops">' + ops + '</div>' : '') + '</div>';
     }).join('');
@@ -808,6 +907,8 @@
       $('genderSeg').querySelectorAll('button').forEach(function (b) { b.disabled = true; });
     }
     setGender(r.gender || '男');
+    setType(r.patient_type || '门诊');
+    $('fDept').value = r.department || '';
     $('fSfItem').value = r.sf_item || ''; $('fSfFee').value = +r.sf_fee || '';
     $('fLlItem').value = r.ll_item || ''; $('fLlFee').value = +r.ll_fee || '';
     showPage('entry');
@@ -852,9 +953,10 @@
     rest('records', 'select=*&status=eq.done&order=date.asc,created_at.asc&limit=10000')
       .then(function (rows) {
         if (!rows || !rows.length) { alert('还没有已完成的记录可导出'); return; }
-        var lines = ['日期,治疗师,患者姓名,性别,手法内容,手法费用,理疗内容,理疗费用,合计,来源'];
+        var lines = ['日期,治疗师,患者姓名,性别,患者类型,住院科室,手法内容,手法费用,理疗内容,理疗费用,合计,来源'];
         rows.forEach(function (r) {
-          lines.push([r.date, r.therapist, r.patient_name, r.gender, r.sf_item, r.sf_fee,
+          lines.push([r.date, r.therapist, r.patient_name, r.gender,
+            r.patient_type || '门诊', r.department || '', r.sf_item, r.sf_fee,
             r.ll_item, r.ll_fee, Math.round(((+r.sf_fee || 0) + (+r.ll_fee || 0)) * 100) / 100,
             r.source === 'scan' ? '扫码签到' : '手动补录'].map(csvCell).join(','));
         });
@@ -877,6 +979,7 @@
         date: r.date, therapist: r.therapist || myName, patient_name: r.patient,
         gender: r.gender, sf_item: r.sfItem || '', sf_fee: +r.sfFee || 0,
         ll_item: r.llItem || '', ll_fee: +r.llFee || 0,
+        patient_type: '门诊', department: '',
         source: 'manual', status: 'done', created_by: uid, completed_by: uid
       };
     });
