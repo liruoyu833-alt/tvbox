@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>康复治疗签到</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f2f5f7; color: #1c2b33; }
+  header { background: #0e7c86; color: #fff; padding: calc(18px + env(safe-area-inset-top)) 16px 18px; text-align: center; }
+  header h1 { margin: 0; font-size: 24px; }
+  header p { margin: 6px 0 0; font-size: 15px; opacity: .9; }
+  main { padding: 18px 16px; max-width: 520px; margin: 0 auto; }
+  .card { background: #fff; border-radius: 16px; padding: 22px 18px; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+  label { display: block; font-size: 16px; color: #43565f; margin: 16px 0 8px; }
+  label:first-of-type { margin-top: 0; }
+  input[type="text"], input[type="tel"] {
+    width: 100%; padding: 15px; font-size: 19px; border: 1px solid #d7e0e5; border-radius: 12px; background: #fbfcfd;
+  }
+  .seg { display: flex; border: 1px solid #cfdde2; border-radius: 12px; overflow: hidden; }
+  .seg button { flex: 1; padding: 15px 0; font-size: 18px; background: #fff; border: none; cursor: pointer; color: #43565f; }
+  .seg button.on { background: #0e7c86; color: #fff; font-weight: 600; }
+  .bigbtn { display: block; width: 100%; padding: 19px; font-size: 21px; font-weight: 700; border: none; border-radius: 14px; background: #0e7c86; color: #fff; cursor: pointer; margin-top: 22px; }
+  .bigbtn:active { background: #0a626b; }
+  .bigbtn:disabled { background: #9fc6cb; }
+  .link { display: block; text-align: center; margin-top: 18px; font-size: 16px; color: #0e7c86; cursor: pointer; }
+  .msg { margin-top: 16px; font-size: 16px; padding: 12px; border-radius: 10px; display: none; text-align: center; }
+  .msg.err { display: block; background: #fdecec; color: #c0392b; }
+  .hello { text-align: center; font-size: 22px; font-weight: 600; margin: 6px 0 4px; }
+  .sub { text-align: center; font-size: 16px; color: #5a6b73; margin: 0 0 8px; }
+  .success { text-align: center; padding: 12px 0; }
+  .success .tick { font-size: 64px; color: #1da463; line-height: 1; }
+  .success h2 { font-size: 26px; margin: 14px 0 8px; }
+  .success p { font-size: 17px; color: #43565f; line-height: 1.7; margin: 0; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>康复治疗签到</h1>
+  <p>每次治疗前扫码签到一次</p>
+</header>
+<main>
+  <div class="card">
+    <!-- 已建档：直接签到 -->
+    <div id="view-checkin" class="hidden">
+      <p class="hello" id="helloName"></p>
+      <p class="sub">点下面按钮完成今日签到</p>
+      <button class="bigbtn" id="checkinBtn">签 到</button>
+      <span class="link" id="switchPatient">不是本人？切换患者</span>
+    </div>
+
+    <!-- 新患者建档 -->
+    <div id="view-register" class="hidden">
+      <label>姓名</label>
+      <input type="text" id="rName" placeholder="请输入姓名" autocomplete="off">
+      <label>性别</label>
+      <div class="seg" id="genderSeg">
+        <button type="button" data-g="男" class="on">男</button>
+        <button type="button" data-g="女">女</button>
+      </div>
+      <label>手机号</label>
+      <input type="tel" id="rPhone" placeholder="请输入手机号" inputmode="numeric" autocomplete="off">
+      <button class="bigbtn" id="registerBtn">建档并签到</button>
+      <span class="link" id="toLookup">已建过档？输入手机号找回</span>
+    </div>
+
+    <!-- 按手机号找回 -->
+    <div id="view-lookup" class="hidden">
+      <label>手机号</label>
+      <input type="tel" id="lPhone" placeholder="请输入建档时的手机号" inputmode="numeric" autocomplete="off">
+      <button class="bigbtn" id="lookupBtn">找回并签到</button>
+      <span class="link" id="toRegister">第一次来？去建档</span>
+    </div>
+
+    <!-- 签到成功 -->
+    <div id="view-done" class="hidden">
+      <div class="success">
+        <div class="tick">✓</div>
+        <h2 id="doneTitle">签到成功</h2>
+        <p id="doneText"></p>
+      </div>
+    </div>
+
+    <div class="msg" id="msg"></div>
+  </div>
+</main>
+<script>
+(function () {
+  'use strict';
+  var SUPABASE_URL = 'https://aferzzdjjlishsktjyly.supabase.co';
+  var SUPABASE_ANON = 'sb_publishable_HiepPuRLRJB9Y6hnFZ3zdA_xcjTyvMJ';
+  var LS_KEY = 'wl_patient';
+  var gender = '男';
+
+  function $(id) { return document.getElementById(id); }
+  function show(view) {
+    ['checkin', 'register', 'lookup', 'done'].forEach(function (v) {
+      $('view-' + v).classList.toggle('hidden', v !== view);
+    });
+    $('msg').className = 'msg';
+  }
+  function err(text) {
+    var m = $('msg');
+    m.textContent = text;
+    m.className = 'msg err';
+  }
+  function getPatient() {
+    try { return JSON.parse(localStorage.getItem(LS_KEY)); } catch (e) { return null; }
+  }
+  function setPatient(p) { localStorage.setItem(LS_KEY, JSON.stringify(p)); }
+
+  function rpc(fn, args) {
+    return fetch(SUPABASE_URL + '/rest/v1/rpc/' + fn, {
+      method: 'POST',
+      headers: {
+        'apikey': SUPABASE_ANON,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(args)
+    }).then(function (r) {
+      if (!r.ok) throw new Error('网络请求失败（' + r.status + '）');
+      return r.json();
+    });
+  }
+
+  function doCheckin(patient, btn) {
+    btn.disabled = true;
+    btn.textContent = '签到中…';
+    rpc('patient_checkin', { p_patient_id: patient.id }).then(function (res) {
+      btn.disabled = false;
+      if (!res || !res.ok) {
+        btn.textContent = '签 到';
+        err((res && res.msg) || '签到失败，请找治疗师帮忙');
+        if (res && res.msg && res.msg.indexOf('未找到') !== -1) {
+          localStorage.removeItem(LS_KEY);
+          show('register');
+        }
+        return;
+      }
+      $('doneTitle').textContent = res.already ? '今日已签到' : '签到成功';
+      $('doneText').textContent = res.name + '，您已完成今日签到，请等治疗师叫您。';
+      show('done');
+    }).catch(function () {
+      btn.disabled = false;
+      btn.textContent = '签 到';
+      err('网络不好，签到没成功，请重试或找治疗师帮忙');
+    });
+  }
+
+  $('genderSeg').querySelectorAll('button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      gender = b.dataset.g;
+      $('genderSeg').querySelectorAll('button').forEach(function (x) {
+        x.classList.toggle('on', x === b);
+      });
+    });
+  });
+
+  $('registerBtn').addEventListener('click', function () {
+    var name = $('rName').value.trim();
+    var phone = $('rPhone').value.trim();
+    if (!name) { err('请填写姓名'); return; }
+    if (!/^1\d{10}$/.test(phone)) { err('请填写正确的 11 位手机号'); return; }
+    var btn = $('registerBtn');
+    btn.disabled = true; btn.textContent = '建档中…';
+    rpc('patient_register', { p_name: name, p_gender: gender, p_phone: phone }).then(function (res) {
+      btn.disabled = false; btn.textContent = '建档并签到';
+      if (!res || !res.ok) { err((res && res.msg) || '建档失败，请重试'); return; }
+      var p = { id: res.id, name: res.name, gender: res.gender, phone: phone };
+      setPatient(p);
+      doCheckin(p, btn);
+    }).catch(function () {
+      btn.disabled = false; btn.textContent = '建档并签到';
+      err('网络不好，建档没成功，请重试或找治疗师帮忙');
+    });
+  });
+
+  $('lookupBtn').addEventListener('click', function () {
+    var phone = $('lPhone').value.trim();
+    if (!/^1\d{10}$/.test(phone)) { err('请填写正确的 11 位手机号'); return; }
+    var btn = $('lookupBtn');
+    btn.disabled = true; btn.textContent = '查找中…';
+    rpc('patient_lookup', { p_phone: phone }).then(function (res) {
+      btn.disabled = false; btn.textContent = '找回并签到';
+      if (!res || !res.ok) { err('没找到这个手机号的档案，请先建档'); return; }
+      var p = { id: res.id, name: res.name, gender: res.gender, phone: phone };
+      setPatient(p);
+      doCheckin(p, btn);
+    }).catch(function () {
+      btn.disabled = false; btn.textContent = '找回并签到';
+      err('网络不好，请重试或找治疗师帮忙');
+    });
+  });
+
+  $('checkinBtn').addEventListener('click', function () {
+    var p = getPatient();
+    if (p) doCheckin(p, $('checkinBtn'));
+  });
+  $('switchPatient').addEventListener('click', function () {
+    localStorage.removeItem(LS_KEY);
+    show('register');
+  });
+  $('toLookup').addEventListener('click', function () { show('lookup'); });
+  $('toRegister').addEventListener('click', function () { show('register'); });
+
+  var p = getPatient();
+  if (p && p.id && p.name) {
+    $('helloName').textContent = p.name + '，您好';
+    show('checkin');
+  } else {
+    show('register');
+  }
+})();
+</script>
+</body>
+</html>
