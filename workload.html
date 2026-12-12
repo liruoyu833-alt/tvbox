@@ -17,21 +17,22 @@
   .card h2 { margin: 0 0 12px; font-size: 16px; }
   label { display: block; font-size: 13px; color: #5a6b73; margin: 12px 0 6px; }
   label:first-of-type { margin-top: 0; }
-  input[type="text"], input[type="number"], input[type="date"] {
+  input[type="text"], input[type="number"], input[type="date"], input[type="email"], input[type="password"] {
     width: 100%; padding: 12px; font-size: 16px; border: 1px solid #d7e0e5; border-radius: 10px; background: #fbfcfd; color: #1c2b33;
   }
+  input:disabled { background: #eef2f4; color: #7b8c93; }
   .row { display: flex; gap: 10px; }
   .row > div { flex: 1; }
   .row .fee { flex: 0 0 118px; }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; }
   .chip { padding: 9px 16px; border-radius: 999px; border: 1px solid #cfdde2; background: #fff; font-size: 15px; cursor: pointer; }
   .chip.on { background: #0e7c86; border-color: #0e7c86; color: #fff; }
-  .chip.add { color: #0e7c86; border-style: dashed; }
   .seg { display: flex; border: 1px solid #cfdde2; border-radius: 10px; overflow: hidden; }
   .seg button { flex: 1; padding: 11px 0; font-size: 15px; background: #fff; border: none; cursor: pointer; color: #43565f; }
   .seg button.on { background: #0e7c86; color: #fff; font-weight: 600; }
   .btn { display: block; width: 100%; padding: 14px; font-size: 16px; font-weight: 600; border: none; border-radius: 12px; background: #0e7c86; color: #fff; cursor: pointer; margin-top: 16px; }
   .btn:active { background: #0a626b; }
+  .btn:disabled { background: #9fc6cb; }
   .btn.ghost { background: #e8f1f3; color: #0e7c86; }
   .btn.danger { background: #fdecec; color: #c0392b; }
   .msg { margin-top: 12px; font-size: 14px; padding: 10px 12px; border-radius: 10px; display: none; }
@@ -57,14 +58,23 @@
   .rec .ops { margin-top: 8px; display: flex; gap: 8px; }
   .rec .ops button { padding: 6px 14px; font-size: 13px; border-radius: 8px; border: 1px solid #cfdde2; background: #fff; cursor: pointer; }
   .rec .ops .del { color: #c0392b; border-color: #f0c9c9; }
-  .titem { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #edf2f4; font-size: 15px; }
-  .titem:last-child { border-bottom: none; }
-  .titem button { padding: 6px 12px; font-size: 13px; border-radius: 8px; border: 1px solid #f0c9c9; background: #fff; color: #c0392b; cursor: pointer; }
+  .badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px; margin-left: 6px; vertical-align: 2px; }
+  .badge.scan { background: #e6f6ee; color: #177245; }
+  .badge.manual { background: #fdf3e3; color: #b26a00; }
+  .badge.pending { background: #fdecec; color: #c0392b; }
+  .pend { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid #edf2f4; }
+  .pend:last-child { border-bottom: none; }
+  .pend .who { font-size: 16px; font-weight: 600; }
+  .pend .when { font-size: 13px; color: #5a6b73; margin-top: 2px; }
+  .pend button { padding: 9px 18px; font-size: 14px; font-weight: 600; border: none; border-radius: 10px; background: #0e7c86; color: #fff; cursor: pointer; }
   .hint { font-size: 13px; color: #8a9aa1; line-height: 1.6; margin-top: 10px; }
-  nav.tabs { position: fixed; left: 0; right: 0; bottom: 0; background: #fff; border-top: 1px solid #e2eaed; display: flex; padding-bottom: env(safe-area-inset-bottom); }
-  nav.tabs button { flex: 1; padding: 10px 0 8px; background: none; border: none; font-size: 13px; color: #7b8c93; cursor: pointer; }
+  .link { display: block; text-align: center; margin-top: 14px; font-size: 14px; color: #0e7c86; cursor: pointer; }
+  nav.tabs { position: fixed; left: 0; right: 0; bottom: 0; background: #fff; border-top: 1px solid #e2eaed; display: none; padding-bottom: env(safe-area-inset-bottom); }
+  nav.tabs.on { display: flex; }
+  nav.tabs button { flex: 1; padding: 10px 0 8px; background: none; border: none; font-size: 13px; color: #7b8c93; cursor: pointer; position: relative; }
   nav.tabs button .ic { display: block; font-size: 20px; margin-bottom: 2px; }
   nav.tabs button.on { color: #0e7c86; font-weight: 600; }
+  nav.tabs .dot { position: absolute; top: 6px; right: calc(50% - 22px); background: #e74c3c; color: #fff; font-size: 11px; min-width: 18px; height: 18px; line-height: 18px; border-radius: 999px; padding: 0 5px; display: none; }
   section.page { display: none; }
   section.page.on { display: block; }
 </style>
@@ -72,18 +82,42 @@
 <body>
 <header>
   <h1>治疗师工作量统计</h1>
-  <p>按日 / 周 / 月统计每位治疗师的患者数与收入，数据只存本机</p>
+  <p id="headSub">科室在线版 · 患者扫码签到，治疗师补全记录</p>
 </header>
 <main>
 
-  <!-- 录入 -->
-  <section class="page on" id="page-entry">
+  <!-- 登录 / 注册 -->
+  <section class="page on" id="page-auth">
     <div class="card">
-      <h2 id="formTitle">录入治疗记录</h2>
+      <h2 id="authTitle">治疗师登录</h2>
+      <div id="nameRow" style="display:none">
+        <label>你的姓名（统计时显示这个名字）</label>
+        <input type="text" id="aName" placeholder="如：张三" autocomplete="off">
+      </div>
+      <label>邮箱</label>
+      <input type="email" id="aEmail" placeholder="请输入邮箱" autocomplete="username">
+      <label>密码</label>
+      <input type="password" id="aPass" placeholder="请输入密码" autocomplete="current-password">
+      <button class="btn" id="authBtn">登录</button>
+      <span class="link" id="authSwitch">没有账号？注册一个</span>
+      <div class="msg" id="authMsg"></div>
+      <p class="hint">每位治疗师用自己的账号登录，录入的记录会记在本人名下。</p>
+    </div>
+  </section>
+
+  <!-- 录入：签到待补全 + 手动录入 -->
+  <section class="page" id="page-entry">
+    <div class="card">
+      <h2>患者签到 · 待补全 <span id="pendCount"></span></h2>
+      <div id="pendingList"><div class="empty">加载中…</div></div>
+      <button class="btn ghost" id="refreshPendBtn">刷新签到列表</button>
+    </div>
+    <div class="card">
+      <h2 id="formTitle">手动录入</h2>
       <label>日期</label>
       <input type="date" id="fDate">
       <label>治疗师</label>
-      <div class="chips" id="therapistChips"></div>
+      <input type="text" id="fTherapist" disabled>
       <label>患者姓名</label>
       <input type="text" id="fPatient" placeholder="请输入患者姓名" autocomplete="off">
       <label>性别</label>
@@ -104,9 +138,9 @@
       </div>
       <datalist id="llList"></datalist>
       <button class="btn" id="saveBtn">保存记录</button>
-      <button class="btn ghost" id="cancelEditBtn" style="display:none">取消修改</button>
+      <button class="btn ghost" id="cancelEditBtn" style="display:none">取消</button>
       <div class="msg" id="formMsg"></div>
-      <p class="hint">只做手法或只做理疗时，另一项留空即可。填过的治疗项目会自动记住，下次输入时可选，费用也会自动带出上次的金额。</p>
+      <p class="hint" id="formHint">手动录入的记录会标记“手动补录”，统计时单独计数。正常情况请让患者扫码签到后从上面补全。</p>
     </div>
   </section>
 
@@ -125,7 +159,8 @@
         <button class="nav" id="nextBtn">›</button>
       </div>
       <div class="periodtitle" id="statTitle"></div>
-      <div id="statBody"></div>
+      <div id="statBody"><div class="empty">加载中…</div></div>
+      <p class="hint">只统计已完成的记录。“手动补录”是没走患者扫码、治疗师自己录的条数。</p>
     </div>
   </section>
 
@@ -139,35 +174,34 @@
       </div>
       <div class="chips" id="listTherapistChips" style="margin-bottom:12px"></div>
       <div id="listSummary" class="hint" style="margin:0 0 8px"></div>
-      <div id="recordList"></div>
+      <div id="recordList"><div class="empty">加载中…</div></div>
     </div>
   </section>
 
   <!-- 设置 -->
   <section class="page" id="page-set">
     <div class="card">
-      <h2>治疗师名单</h2>
-      <div id="therapistManage"></div>
-      <div class="row" style="margin-top:12px">
-        <div><input type="text" id="newTherapist" placeholder="新治疗师姓名" autocomplete="off"></div>
-        <div class="fee"><button class="btn" id="addTherapistBtn" style="margin-top:0;padding:12px">添加</button></div>
+      <h2>我的账号</h2>
+      <label>姓名（统计显示名）</label>
+      <div class="row">
+        <div><input type="text" id="myName" autocomplete="off"></div>
+        <div class="fee"><button class="btn" id="saveNameBtn" style="margin-top:0;padding:12px">保存</button></div>
       </div>
-      <p class="hint">删除名单里的治疗师不会删除他已有的记录。</p>
+      <p class="hint" id="myEmail"></p>
+      <div class="msg" id="setMsg"></div>
     </div>
     <div class="card">
-      <h2>导出与备份</h2>
+      <h2>导出与导入</h2>
       <button class="btn ghost" id="exportCsvBtn">导出全部记录（CSV 表格）</button>
-      <button class="btn ghost" id="backupBtn">备份数据（JSON 文件）</button>
-      <button class="btn ghost" id="restoreBtn">从备份恢复</button>
-      <input type="file" id="restoreFile" accept=".json,application/json" style="display:none">
-      <p class="hint">数据保存在手机浏览器本地。换手机、清理浏览器数据前，请先导出 CSV 或备份 JSON。</p>
-      <button class="btn danger" id="clearBtn">清空全部数据</button>
+      <button class="btn ghost" id="importLocalBtn">导入本机旧版记录</button>
+      <p class="hint">旧版单机页面里录过的数据存在这台手机浏览器里，点上面按钮可一次性导入云端（记为手动补录）。</p>
+      <button class="btn danger" id="logoutBtn">退出登录</button>
     </div>
   </section>
 
 </main>
-<nav class="tabs">
-  <button data-page="entry" class="on"><span class="ic">✎</span>录入</button>
+<nav class="tabs" id="tabs">
+  <button data-page="entry" class="on"><span class="ic">✎</span>录入<span class="dot" id="pendDot"></span></button>
   <button data-page="stats"><span class="ic">▦</span>统计</button>
   <button data-page="list"><span class="ic">☰</span>记录</button>
   <button data-page="set"><span class="ic">⚙</span>设置</button>
@@ -176,16 +210,10 @@
 <script>
 (function () {
   'use strict';
-  var LS_T = 'wl_therapists', LS_R = 'wl_records';
+  var SUPABASE_URL = 'https://aferzzdjjlishsktjyly.supabase.co';
+  var SUPABASE_ANON = 'sb_publishable_HiepPuRLRJB9Y6hnFZ3zdA_xcjTyvMJ';
+  var LS_SESSION = 'wl_session';
 
-  function load(key, def) {
-    try { var v = localStorage.getItem(key); return v ? JSON.parse(v) : def; }
-    catch (e) { return def; }
-  }
-  function saveAll() {
-    localStorage.setItem(LS_T, JSON.stringify(therapists));
-    localStorage.setItem(LS_R, JSON.stringify(records));
-  }
   function $(id) { return document.getElementById(id); }
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -203,20 +231,194 @@
     return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + WEEK[d.getDay()];
   }
   function money(n) {
-    n = Math.round(n * 100) / 100;
+    n = Math.round((+n || 0) * 100) / 100;
     return '¥' + (n % 1 === 0 ? n : n.toFixed(2));
   }
-  function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 
-  var therapists = load(LS_T, []);
-  var records = load(LS_R, []);
-  var curTherapist = therapists[0] || '';
-  var curGender = '男';
-  var editingId = null;
-  var statMode = 'day';
-  var statDate = todayStr();
-  var listDate = todayStr();
-  var listTherapist = '';
+  /* ---------- 会话与请求 ---------- */
+  var session = null;
+  try { session = JSON.parse(localStorage.getItem(LS_SESSION)); } catch (e) { session = null; }
+  var myName = '';
+  var profiles = [];
+
+  function saveSession(s) {
+    session = s;
+    if (s) localStorage.setItem(LS_SESSION, JSON.stringify(s));
+    else localStorage.removeItem(LS_SESSION);
+  }
+  function authHeaders() {
+    var h = { 'apikey': SUPABASE_ANON, 'Content-Type': 'application/json' };
+    if (session && session.access_token) {
+      h['Authorization'] = 'Bearer ' + session.access_token;
+    }
+    return h;
+  }
+  function refreshSession() {
+    if (!session || !session.refresh_token) return Promise.reject(new Error('no session'));
+    return fetch(SUPABASE_URL + '/auth/v1/token?grant_type=refresh_token', {
+      method: 'POST',
+      headers: { 'apikey': SUPABASE_ANON, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: session.refresh_token })
+    }).then(function (r) {
+      if (!r.ok) throw new Error('refresh failed');
+      return r.json();
+    }).then(function (data) {
+      saveSession({
+        access_token: data.access_token,
+        refresh_token: data.refresh_token,
+        user: data.user
+      });
+    });
+  }
+  function api(path, options, retried) {
+    options = options || {};
+    options.headers = authHeaders();
+    return fetch(SUPABASE_URL + path, options).then(function (r) {
+      if (r.status === 401 && session && !retried) {
+        return refreshSession().then(function () { return api(path, options, true); });
+      }
+      if (!r.ok) {
+        return r.text().then(function (t) {
+          var msg = t;
+          try { msg = JSON.parse(t).message || t; } catch (e) {}
+          throw new Error(msg || ('请求失败（' + r.status + '）'));
+        });
+      }
+      if (r.status === 204) return null;
+      return r.json();
+    });
+  }
+  function rest(table, query) {
+    return api('/rest/v1/' + table + (query ? '?' + query : ''));
+  }
+
+  /* ---------- 登录 / 注册 ---------- */
+  var authMode = 'login';
+  $('authSwitch').addEventListener('click', function () {
+    authMode = authMode === 'login' ? 'register' : 'login';
+    $('authTitle').textContent = authMode === 'login' ? '治疗师登录' : '治疗师注册';
+    $('authBtn').textContent = authMode === 'login' ? '登录' : '注册并登录';
+    $('authSwitch').textContent = authMode === 'login' ? '没有账号？注册一个' : '已有账号？去登录';
+    $('nameRow').style.display = authMode === 'register' ? 'block' : 'none';
+    $('authMsg').className = 'msg';
+  });
+  function authErr(text) {
+    var m = $('authMsg');
+    m.textContent = text;
+    m.className = 'msg err';
+  }
+  $('authBtn').addEventListener('click', function () {
+    var email = $('aEmail').value.trim();
+    var pass = $('aPass').value;
+    var name = $('aName').value.trim();
+    if (!email || !pass) { authErr('请填写邮箱和密码'); return; }
+    if (authMode === 'register' && !name) { authErr('请填写你的姓名'); return; }
+    if (authMode === 'register' && pass.length < 6) { authErr('密码至少 6 位'); return; }
+    var btn = $('authBtn');
+    btn.disabled = true; btn.textContent = '处理中…';
+    var url = authMode === 'login'
+      ? '/auth/v1/token?grant_type=password'
+      : '/auth/v1/signup';
+    var body = authMode === 'login'
+      ? { email: email, password: pass }
+      : { email: email, password: pass, data: { name: name } };
+    fetch(SUPABASE_URL + url, {
+      method: 'POST',
+      headers: { 'apikey': SUPABASE_ANON, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().then(function (data) { return { ok: r.ok, data: data }; });
+    }).then(function (res) {
+      btn.disabled = false;
+      btn.textContent = authMode === 'login' ? '登录' : '注册并登录';
+      if (!res.ok) {
+        var m = res.data.msg || res.data.message || res.data.error_description || '操作失败';
+        if (/invalid login/i.test(m)) m = '邮箱或密码不对';
+        if (/already registered/i.test(m)) m = '这个邮箱已注册，请直接登录';
+        authErr(m);
+        return;
+      }
+      if (!res.data.access_token) {
+        authErr('注册成功，但需要邮箱验证后才能登录。请联系管理员关闭邮箱确认，或去邮箱点验证链接后再登录。');
+        return;
+      }
+      saveSession({
+        access_token: res.data.access_token,
+        refresh_token: res.data.refresh_token,
+        user: res.data.user
+      });
+      enterApp(name);
+    }).catch(function () {
+      btn.disabled = false;
+      btn.textContent = authMode === 'login' ? '登录' : '注册并登录';
+      authErr('网络不好，请重试');
+    });
+  });
+
+  function enterApp(registerName) {
+    var uid = session.user.id;
+    rest('profiles', 'select=*').then(function (rows) {
+      profiles = rows || [];
+      var mine = null;
+      profiles.forEach(function (p) { if (p.id === uid) mine = p; });
+      if (mine) {
+        myName = mine.name;
+        startMain();
+      } else {
+        var metaName = registerName ||
+          (session.user.user_metadata && session.user.user_metadata.name) || '';
+        if (metaName) {
+          return api('/rest/v1/profiles', {
+            method: 'POST',
+            headers: Object.assign(authHeaders(), { 'Prefer': 'return=representation' }),
+            body: JSON.stringify({ id: uid, name: metaName })
+          }).then(function () {
+            myName = metaName;
+            profiles.push({ id: uid, name: metaName });
+            startMain();
+          });
+        }
+        var name = prompt('请输入你的姓名（统计时显示这个名字）');
+        if (!name || !name.trim()) { logout(); return; }
+        return api('/rest/v1/profiles', {
+          method: 'POST',
+          headers: Object.assign(authHeaders(), { 'Prefer': 'return=representation' }),
+          body: JSON.stringify({ id: uid, name: name.trim() })
+        }).then(function () {
+          myName = name.trim();
+          profiles.push({ id: uid, name: myName });
+          startMain();
+        });
+      }
+    }).catch(function (e) {
+      authErr('登录状态失效，请重新登录');
+      saveSession(null);
+    });
+  }
+  function startMain() {
+    $('page-auth').classList.remove('on');
+    $('tabs').classList.add('on');
+    $('headSub').textContent = myName + ' · 科室在线版';
+    $('fTherapist').value = myName;
+    $('myName').value = myName;
+    $('myEmail').textContent = '登录邮箱：' + (session.user.email || '');
+    showPage('entry');
+    loadPending();
+    refreshDatalists();
+  }
+  function logout() {
+    saveSession(null);
+    myName = '';
+    $('tabs').classList.remove('on');
+    ['entry', 'stats', 'list', 'set'].forEach(function (p) {
+      $('page-' + p).classList.remove('on');
+    });
+    $('page-auth').classList.add('on');
+    $('headSub').textContent = '科室在线版 · 患者扫码签到，治疗师补全记录';
+  }
+  $('logoutBtn').addEventListener('click', function () {
+    if (confirm('确定退出登录吗？')) logout();
+  });
 
   /* ---------- 页签 ---------- */
   var tabBtns = document.querySelectorAll('nav.tabs button');
@@ -228,35 +430,52 @@
     ['entry', 'stats', 'list', 'set'].forEach(function (p) {
       $('page-' + p).classList.toggle('on', p === name);
     });
+    if (name === 'entry') loadPending();
     if (name === 'stats') renderStats();
     if (name === 'list') renderList();
-    if (name === 'set') renderManage();
   }
 
-  /* ---------- 治疗师 chips ---------- */
-  function renderChips() {
-    var box = $('therapistChips');
-    var html = therapists.map(function (t) {
-      return '<button type="button" class="chip' + (t === curTherapist ? ' on' : '') + '" data-t="' + esc(t) + '">' + esc(t) + '</button>';
+  /* ---------- 签到待补全 ---------- */
+  var pending = [];
+  function loadPending() {
+    if (!session) return;
+    rest('records', 'select=*&status=eq.pending&order=created_at.asc')
+      .then(function (rows) {
+        pending = rows || [];
+        renderPending();
+      })
+      .catch(function () {
+        $('pendingList').innerHTML = '<div class="empty">加载失败，点下面刷新重试</div>';
+      });
+  }
+  function renderPending() {
+    var dot = $('pendDot');
+    dot.style.display = pending.length ? 'block' : 'none';
+    dot.textContent = pending.length;
+    $('pendCount').textContent = pending.length ? '（' + pending.length + '）' : '';
+    if (!pending.length) {
+      $('pendingList').innerHTML = '<div class="empty">暂无待补全签到</div>';
+      return;
+    }
+    $('pendingList').innerHTML = pending.map(function (r) {
+      return '<div class="pend"><div><div class="who">' + esc(r.patient_name) +
+        ' <span style="font-size:13px;color:#5a6b73;font-weight:400">' + esc(r.gender || '') + '</span></div>' +
+        '<div class="when">' + fmtDateCN(r.date) + ' 签到</div></div>' +
+        '<button data-complete="' + r.id + '">补全</button></div>';
     }).join('');
-    html += '<button type="button" class="chip add" id="chipAdd">+ 添加治疗师</button>';
-    box.innerHTML = html;
-    box.querySelectorAll('.chip[data-t]').forEach(function (c) {
-      c.addEventListener('click', function () { curTherapist = c.dataset.t; renderChips(); });
-    });
-    $('chipAdd').addEventListener('click', function () {
-      var name = prompt('请输入治疗师姓名');
-      if (name) addTherapist(name.trim());
+    $('pendingList').querySelectorAll('[data-complete]').forEach(function (b) {
+      b.addEventListener('click', function () { startComplete(b.dataset.complete); });
     });
   }
-  function addTherapist(name) {
-    if (!name) return;
-    if (therapists.indexOf(name) === -1) therapists.push(name);
-    curTherapist = name;
-    saveAll(); renderChips(); renderManage();
-  }
+  $('refreshPendBtn').addEventListener('click', loadPending);
+  setInterval(function () {
+    if (session && $('page-entry').classList.contains('on')) loadPending();
+  }, 25000);
 
-  /* ---------- 性别 ---------- */
+  /* ---------- 录入表单（手动 / 补全 / 编辑共用） ---------- */
+  var curGender = '男';
+  var editingId = null;      // 编辑已完成记录
+  var completingId = null;   // 补全签到记录
   $('genderSeg').querySelectorAll('button').forEach(function (b) {
     b.addEventListener('click', function () {
       curGender = b.dataset.g;
@@ -271,48 +490,77 @@
       x.classList.toggle('on', x.dataset.g === g);
     });
   }
-
-  /* ---------- 项目自动补全 + 费用带出 ---------- */
-  function refreshDatalists() {
-    function fill(id, key) {
-      var seen = {}, items = [];
-      records.slice().reverse().forEach(function (r) {
-        var v = (r[key] || '').trim();
-        if (v && !seen[v]) { seen[v] = 1; items.push(v); }
-      });
-      $(id).innerHTML = items.map(function (v) { return '<option value="' + esc(v) + '">'; }).join('');
-    }
-    fill('sfList', 'sfItem');
-    fill('llList', 'llItem');
-  }
-  function autofillFee(itemId, feeId, itemKey, feeKey) {
-    $(itemId).addEventListener('change', function () {
-      var v = $(itemId).value.trim();
-      if (!v || $(feeId).value !== '') return;
-      for (var i = records.length - 1; i >= 0; i--) {
-        if ((records[i][itemKey] || '').trim() === v && records[i][feeKey] > 0) {
-          $(feeId).value = records[i][feeKey];
-          break;
-        }
-      }
-    });
-  }
-  autofillFee('fSfItem', 'fSfFee', 'sfItem', 'sfFee');
-  autofillFee('fLlItem', 'fLlFee', 'llItem', 'llFee');
-
-  /* ---------- 保存 ---------- */
   function showMsg(text, ok) {
     var m = $('formMsg');
     m.textContent = text;
     m.className = 'msg ' + (ok ? 'ok' : 'err');
   }
-  function daySummary(date, therapist) {
-    var n = 0, sum = 0;
-    records.forEach(function (r) {
-      if (r.date === date && r.therapist === therapist) { n++; sum += r.sfFee + r.llFee; }
-    });
-    return { n: n, sum: sum };
+  function resetForm() {
+    editingId = null; completingId = null;
+    $('formTitle').textContent = '手动录入';
+    $('saveBtn').textContent = '保存记录';
+    $('cancelEditBtn').style.display = 'none';
+    $('fDate').value = todayStr();
+    $('fDate').disabled = false;
+    $('fPatient').value = '';
+    $('fPatient').disabled = false;
+    $('genderSeg').querySelectorAll('button').forEach(function (b) { b.disabled = false; });
+    $('fSfItem').value = ''; $('fSfFee').value = '';
+    $('fLlItem').value = ''; $('fLlFee').value = '';
   }
+  function startComplete(id) {
+    var r = null;
+    pending.forEach(function (x) { if (x.id === id) r = x; });
+    if (!r) return;
+    resetForm();
+    completingId = id;
+    $('formTitle').textContent = '补全签到记录';
+    $('saveBtn').textContent = '保存并完成';
+    $('cancelEditBtn').style.display = 'block';
+    $('fDate').value = r.date;
+    $('fDate').disabled = true;
+    $('fPatient').value = r.patient_name;
+    $('fPatient').disabled = true;
+    setGender(r.gender || '男');
+    $('genderSeg').querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+    window.scrollTo(0, document.body.scrollHeight);
+  }
+  $('cancelEditBtn').addEventListener('click', resetForm);
+
+  function refreshDatalists() {
+    rest('records', 'select=sf_item,sf_fee,ll_item,ll_fee&status=eq.done&order=created_at.desc&limit=1000')
+      .then(function (rows) {
+        window.__hist = rows || [];
+        function fill(id, key) {
+          var seen = {}, items = [];
+          (rows || []).forEach(function (r) {
+            var v = (r[key] || '').trim();
+            if (v && !seen[v]) { seen[v] = 1; items.push(v); }
+          });
+          $(id).innerHTML = items.map(function (v) {
+            return '<option value="' + esc(v) + '">';
+          }).join('');
+        }
+        fill('sfList', 'sf_item');
+        fill('llList', 'll_item');
+      }).catch(function () {});
+  }
+  function autofillFee(itemId, feeId, itemKey, feeKey) {
+    $(itemId).addEventListener('change', function () {
+      var v = $(itemId).value.trim();
+      if (!v || $(feeId).value !== '' || !window.__hist) return;
+      for (var i = 0; i < window.__hist.length; i++) {
+        var r = window.__hist[i];
+        if ((r[itemKey] || '').trim() === v && +r[feeKey] > 0) {
+          $(feeId).value = r[feeKey];
+          break;
+        }
+      }
+    });
+  }
+  autofillFee('fSfItem', 'fSfFee', 'sf_item', 'sf_fee');
+  autofillFee('fLlItem', 'fLlFee', 'll_item', 'll_fee');
+
   $('saveBtn').addEventListener('click', function () {
     var date = $('fDate').value || todayStr();
     var patient = $('fPatient').value.trim();
@@ -320,47 +568,58 @@
     var llItem = $('fLlItem').value.trim();
     var sfFee = parseFloat($('fSfFee').value) || 0;
     var llFee = parseFloat($('fLlFee').value) || 0;
-    if (!curTherapist) { showMsg('请先添加并选择治疗师', false); return; }
     if (!patient) { showMsg('请填写患者姓名', false); return; }
     if (!sfItem && !llItem && !sfFee && !llFee) { showMsg('手法和理疗至少填写一项', false); return; }
     if (sfFee < 0 || llFee < 0) { showMsg('费用不能为负数', false); return; }
-
-    if (editingId) {
-      for (var i = 0; i < records.length; i++) {
-        if (records[i].id === editingId) {
-          records[i] = { id: editingId, date: date, therapist: curTherapist, patient: patient,
-            gender: curGender, sfItem: sfItem, sfFee: sfFee, llItem: llItem, llFee: llFee };
-          break;
-        }
-      }
-      editingId = null;
-      $('formTitle').textContent = '录入治疗记录';
-      $('saveBtn').textContent = '保存记录';
-      $('cancelEditBtn').style.display = 'none';
+    var btn = $('saveBtn');
+    btn.disabled = true;
+    var uid = session.user.id;
+    var promise;
+    if (completingId) {
+      promise = api('/rest/v1/records?id=eq.' + completingId, {
+        method: 'PATCH',
+        headers: Object.assign(authHeaders(), { 'Prefer': 'return=representation' }),
+        body: JSON.stringify({
+          therapist: myName, sf_item: sfItem, sf_fee: sfFee,
+          ll_item: llItem, ll_fee: llFee, status: 'done', completed_by: uid
+        })
+      });
+    } else if (editingId) {
+      promise = api('/rest/v1/records?id=eq.' + editingId, {
+        method: 'PATCH',
+        headers: Object.assign(authHeaders(), { 'Prefer': 'return=representation' }),
+        body: JSON.stringify({
+          date: date, patient_name: patient, gender: curGender,
+          sf_item: sfItem, sf_fee: sfFee, ll_item: llItem, ll_fee: llFee
+        })
+      });
     } else {
-      records.push({ id: uid(), date: date, therapist: curTherapist, patient: patient,
-        gender: curGender, sfItem: sfItem, sfFee: sfFee, llItem: llItem, llFee: llFee });
+      promise = api('/rest/v1/records', {
+        method: 'POST',
+        headers: Object.assign(authHeaders(), { 'Prefer': 'return=representation' }),
+        body: JSON.stringify({
+          date: date, therapist: myName, patient_name: patient, gender: curGender,
+          sf_item: sfItem, sf_fee: sfFee, ll_item: llItem, ll_fee: llFee,
+          source: 'manual', status: 'done', created_by: uid, completed_by: uid
+        })
+      });
     }
-    saveAll();
-    refreshDatalists();
-    var s = daySummary(date, curTherapist);
-    showMsg('已保存。' + curTherapist + ' ' + fmtDateCN(date) + ' 共 ' + s.n + ' 位患者，总收入 ' + money(s.sum) + '。', true);
-    $('fPatient').value = '';
-    $('fSfItem').value = ''; $('fSfFee').value = '';
-    $('fLlItem').value = ''; $('fLlFee').value = '';
-    $('fPatient').focus();
-  });
-  $('cancelEditBtn').addEventListener('click', function () {
-    editingId = null;
-    $('formTitle').textContent = '录入治疗记录';
-    $('saveBtn').textContent = '保存记录';
-    $('cancelEditBtn').style.display = 'none';
-    $('fPatient').value = '';
-    $('fSfItem').value = ''; $('fSfFee').value = '';
-    $('fLlItem').value = ''; $('fLlFee').value = '';
+    promise.then(function () {
+      btn.disabled = false;
+      var wasCompleting = !!completingId;
+      resetForm();
+      showMsg(wasCompleting ? '已补全保存。' : '已保存（手动补录）。', true);
+      loadPending();
+      refreshDatalists();
+    }).catch(function (e) {
+      btn.disabled = false;
+      showMsg('保存失败：' + e.message, false);
+    });
   });
 
   /* ---------- 统计 ---------- */
+  var statMode = 'day';
+  var statDate = todayStr();
   $('modeSeg').querySelectorAll('button').forEach(function (b) {
     b.addEventListener('click', function () {
       statMode = b.dataset.m;
@@ -384,7 +643,6 @@
   }
   $('prevBtn').addEventListener('click', function () { shiftStat(-1); });
   $('nextBtn').addEventListener('click', function () { shiftStat(1); });
-
   function periodRange() {
     var d = parseDate(statDate);
     if (statMode === 'day') return { from: statDate, to: statDate, title: fmtDateCN(statDate) };
@@ -402,36 +660,50 @@
   function renderStats() {
     var range = periodRange();
     $('statTitle').textContent = range.title;
-    var map = {}, order = [];
-    records.forEach(function (r) {
-      if (r.date < range.from || r.date > range.to) return;
-      if (!map[r.therapist]) { map[r.therapist] = { n: 0, sf: 0, ll: 0 }; order.push(r.therapist); }
-      map[r.therapist].n++;
-      map[r.therapist].sf += r.sfFee;
-      map[r.therapist].ll += r.llFee;
-    });
-    if (!order.length) {
-      $('statBody').innerHTML = '<div class="empty">这段时间还没有记录</div>';
-      return;
-    }
-    order.sort(function (a, b) {
-      return (map[b].sf + map[b].ll) - (map[a].sf + map[a].ll);
-    });
-    var gn = 0, gsf = 0, gll = 0;
-    var rows = order.map(function (t) {
-      var m = map[t];
-      gn += m.n; gsf += m.sf; gll += m.ll;
-      return '<tr><td>' + esc(t) + '</td><td>' + m.n + '</td><td>' + money(m.sf) +
-        '</td><td>' + money(m.ll) + '</td><td class="total">' + money(m.sf + m.ll) + '</td></tr>';
-    }).join('');
-    $('statBody').innerHTML =
-      '<table><thead><tr><th>治疗师</th><th>患者数</th><th>手法收入</th><th>理疗收入</th><th>总收入</th></tr></thead>' +
-      '<tbody>' + rows +
-      '<tr class="grand"><td>合计</td><td>' + gn + '</td><td>' + money(gsf) + '</td><td>' +
-      money(gll) + '</td><td class="total">' + money(gsf + gll) + '</td></tr></tbody></table>';
+    $('statBody').innerHTML = '<div class="empty">加载中…</div>';
+    rest('records', 'select=therapist,sf_fee,ll_fee,source&status=eq.done' +
+      '&date=gte.' + range.from + '&date=lte.' + range.to + '&limit=10000')
+      .then(function (rows) {
+        var map = {}, order = [];
+        (rows || []).forEach(function (r) {
+          var t = r.therapist || '未署名';
+          if (!map[t]) { map[t] = { n: 0, sf: 0, ll: 0, manual: 0 }; order.push(t); }
+          map[t].n++;
+          map[t].sf += +r.sf_fee || 0;
+          map[t].ll += +r.ll_fee || 0;
+          if (r.source === 'manual') map[t].manual++;
+        });
+        if (!order.length) {
+          $('statBody').innerHTML = '<div class="empty">这段时间还没有已完成的记录</div>';
+          return;
+        }
+        order.sort(function (a, b) {
+          return (map[b].sf + map[b].ll) - (map[a].sf + map[a].ll);
+        });
+        var gn = 0, gsf = 0, gll = 0, gm = 0;
+        var body = order.map(function (t) {
+          var m = map[t];
+          gn += m.n; gsf += m.sf; gll += m.ll; gm += m.manual;
+          return '<tr><td>' + esc(t) + '</td><td>' + m.n + '</td><td>' + money(m.sf) +
+            '</td><td>' + money(m.ll) + '</td><td class="total">' + money(m.sf + m.ll) +
+            '</td><td>' + m.manual + '</td></tr>';
+        }).join('');
+        $('statBody').innerHTML =
+          '<table><thead><tr><th>治疗师</th><th>患者数</th><th>手法收入</th><th>理疗收入</th><th>总收入</th><th>手动补录</th></tr></thead>' +
+          '<tbody>' + body +
+          '<tr class="grand"><td>合计</td><td>' + gn + '</td><td>' + money(gsf) + '</td><td>' +
+          money(gll) + '</td><td class="total">' + money(gsf + gll) + '</td><td>' + gm +
+          '</td></tr></tbody></table>';
+      })
+      .catch(function () {
+        $('statBody').innerHTML = '<div class="empty">加载失败，请检查网络后重试</div>';
+      });
   }
 
   /* ---------- 记录列表 ---------- */
+  var listDate = todayStr();
+  var listTherapist = '';
+  var listCache = [];
   $('listDate').addEventListener('change', function () {
     listDate = $('listDate').value;
     renderList();
@@ -442,9 +714,9 @@
     renderList();
   });
   function renderListChips() {
-    var names = therapists.slice();
-    records.forEach(function (r) {
-      if (names.indexOf(r.therapist) === -1) names.push(r.therapist);
+    var names = profiles.map(function (p) { return p.name; });
+    listCache.forEach(function (r) {
+      if (r.therapist && names.indexOf(r.therapist) === -1) names.push(r.therapist);
     });
     var html = '<button type="button" class="chip' + (!listTherapist ? ' on' : '') + '" data-lt="">全部治疗师</button>';
     html += names.map(function (t) {
@@ -455,36 +727,58 @@
     $('listTherapistChips').querySelectorAll('[data-lt]').forEach(function (c) {
       c.addEventListener('click', function () {
         listTherapist = c.dataset.lt;
-        renderList();
+        renderListBody();
+        renderListChips();
       });
     });
   }
   function renderList() {
-    renderListChips();
-    var list = records.filter(function (r) {
-      return (!listDate || r.date === listDate) &&
-        (!listTherapist || r.therapist === listTherapist);
+    $('recordList').innerHTML = '<div class="empty">加载中…</div>';
+    var q = 'select=*&order=date.desc,created_at.desc&limit=500';
+    if (listDate) q += '&date=eq.' + listDate;
+    rest('records', q).then(function (rows) {
+      listCache = rows || [];
+      renderListChips();
+      renderListBody();
+    }).catch(function () {
+      $('recordList').innerHTML = '<div class="empty">加载失败，请检查网络后重试</div>';
     });
-    list.sort(function (a, b) { return a.date < b.date ? 1 : (a.date > b.date ? -1 : 0); });
+  }
+  function renderListBody() {
+    var uid = session.user.id;
+    var list = listCache.filter(function (r) {
+      return !listTherapist || r.therapist === listTherapist;
+    });
     if (!list.length) {
       $('listSummary').textContent = '';
       $('recordList').innerHTML = '<div class="empty">没有记录</div>';
       return;
     }
-    var total = 0;
-    list.forEach(function (r) { total += r.sfFee + r.llFee; });
-    $('listSummary').textContent = '共 ' + list.length + ' 条，合计 ' + money(total);
+    var total = 0, doneN = 0;
+    list.forEach(function (r) {
+      if (r.status === 'done') { total += (+r.sf_fee || 0) + (+r.ll_fee || 0); doneN++; }
+    });
+    $('listSummary').textContent = '共 ' + list.length + ' 条，已完成 ' + doneN + ' 条，合计 ' + money(total);
     $('recordList').innerHTML = list.map(function (r) {
       var parts = [];
-      if (r.sfItem || r.sfFee) parts.push('手法：' + esc(r.sfItem || '—') + ' ' + money(r.sfFee));
-      if (r.llItem || r.llFee) parts.push('理疗：' + esc(r.llItem || '—') + ' ' + money(r.llFee));
+      if (r.sf_item || +r.sf_fee) parts.push('手法：' + esc(r.sf_item || '—') + ' ' + money(r.sf_fee));
+      if (r.ll_item || +r.ll_fee) parts.push('理疗：' + esc(r.ll_item || '—') + ' ' + money(r.ll_fee));
+      var badges = '';
+      if (r.status === 'pending') badges += '<span class="badge pending">待补全</span>';
+      badges += r.source === 'scan'
+        ? '<span class="badge scan">扫码签到</span>'
+        : '<span class="badge manual">手动补录</span>';
+      var canEdit = r.status === 'done' && (r.created_by === uid || r.completed_by === uid);
+      var canDelete = r.status === 'pending' || r.created_by === uid || r.completed_by === uid;
+      var ops = '';
+      if (canEdit) ops += '<button data-edit="' + r.id + '">编辑</button>';
+      if (canDelete) ops += '<button class="del" data-del="' + r.id + '">删除</button>';
       return '<div class="rec">' +
-        '<div class="top"><span class="name">' + esc(r.patient) + '</span>' +
-        '<span class="sum">' + money(r.sfFee + r.llFee) + '</span></div>' +
-        '<div class="meta">' + fmtDateCN(r.date) + ' · ' + esc(r.therapist) + ' · ' + esc(r.gender) +
-        '<br>' + parts.join('　') + '</div>' +
-        '<div class="ops"><button data-edit="' + r.id + '">编辑</button>' +
-        '<button class="del" data-del="' + r.id + '">删除</button></div></div>';
+        '<div class="top"><span class="name">' + esc(r.patient_name) + badges + '</span>' +
+        '<span class="sum">' + (r.status === 'done' ? money((+r.sf_fee || 0) + (+r.ll_fee || 0)) : '') + '</span></div>' +
+        '<div class="meta">' + fmtDateCN(r.date) + ' · ' + esc(r.therapist || '待补全') + ' · ' + esc(r.gender || '') +
+        (parts.length ? '<br>' + parts.join('　') : '') + '</div>' +
+        (ops ? '<div class="ops">' + ops + '</div>' : '') + '</div>';
     }).join('');
     $('recordList').querySelectorAll('[data-edit]').forEach(function (b) {
       b.addEventListener('click', function () { startEdit(b.dataset.edit); });
@@ -492,58 +786,55 @@
     $('recordList').querySelectorAll('[data-del]').forEach(function (b) {
       b.addEventListener('click', function () {
         if (!confirm('确定删除这条记录吗？')) return;
-        records = records.filter(function (r) { return r.id !== b.dataset.del; });
-        saveAll(); refreshDatalists(); renderList();
+        api('/rest/v1/records?id=eq.' + b.dataset.del, { method: 'DELETE' })
+          .then(function () { renderList(); loadPending(); })
+          .catch(function (e) { alert('删除失败：' + e.message); });
       });
     });
   }
   function startEdit(id) {
     var r = null;
-    records.forEach(function (x) { if (x.id === id) r = x; });
+    listCache.forEach(function (x) { if (x.id === id) r = x; });
     if (!r) return;
+    resetForm();
     editingId = id;
-    $('fDate').value = r.date;
-    if (therapists.indexOf(r.therapist) === -1) therapists.push(r.therapist);
-    curTherapist = r.therapist;
-    renderChips();
-    $('fPatient').value = r.patient;
-    setGender(r.gender);
-    $('fSfItem').value = r.sfItem; $('fSfFee').value = r.sfFee || '';
-    $('fLlItem').value = r.llItem; $('fLlFee').value = r.llFee || '';
     $('formTitle').textContent = '修改治疗记录';
     $('saveBtn').textContent = '保存修改';
     $('cancelEditBtn').style.display = 'block';
+    $('fDate').value = r.date;
+    $('fPatient').value = r.patient_name;
+    if (r.source === 'scan') {
+      $('fPatient').disabled = true;
+      $('genderSeg').querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+    }
+    setGender(r.gender || '男');
+    $('fSfItem').value = r.sf_item || ''; $('fSfFee').value = +r.sf_fee || '';
+    $('fLlItem').value = r.ll_item || ''; $('fLlFee').value = +r.ll_fee || '';
     showPage('entry');
-    window.scrollTo(0, 0);
+    window.scrollTo(0, document.body.scrollHeight);
   }
 
   /* ---------- 设置 ---------- */
-  function renderManage() {
-    var box = $('therapistManage');
-    if (!therapists.length) {
-      box.innerHTML = '<div class="empty">还没有治疗师，先在下面添加</div>';
-      return;
-    }
-    box.innerHTML = therapists.map(function (t) {
-      return '<div class="titem"><span>' + esc(t) + '</span>' +
-        '<button data-delt="' + esc(t) + '">删除</button></div>';
-    }).join('');
-    box.querySelectorAll('[data-delt]').forEach(function (b) {
-      b.addEventListener('click', function () {
-        if (!confirm('把 ' + b.dataset.delt + ' 从名单中删除吗？已有记录会保留。')) return;
-        therapists = therapists.filter(function (t) { return t !== b.dataset.delt; });
-        if (curTherapist === b.dataset.delt) curTherapist = therapists[0] || '';
-        saveAll(); renderChips(); renderManage();
-      });
-    });
-  }
-  $('addTherapistBtn').addEventListener('click', function () {
-    var name = $('newTherapist').value.trim();
+  $('saveNameBtn').addEventListener('click', function () {
+    var name = $('myName').value.trim();
     if (!name) return;
-    addTherapist(name);
-    $('newTherapist').value = '';
+    api('/rest/v1/profiles?id=eq.' + session.user.id, {
+      method: 'PATCH',
+      headers: Object.assign(authHeaders(), { 'Prefer': 'return=representation' }),
+      body: JSON.stringify({ name: name })
+    }).then(function () {
+      myName = name;
+      $('fTherapist').value = name;
+      $('headSub').textContent = name + ' · 科室在线版';
+      var m = $('setMsg');
+      m.textContent = '姓名已保存。新录入的记录会用新名字，旧记录不变。';
+      m.className = 'msg ok';
+    }).catch(function (e) {
+      var m = $('setMsg');
+      m.textContent = '保存失败：' + e.message;
+      m.className = 'msg err';
+    });
   });
-
   function download(filename, content, type) {
     var blob = new Blob([content], { type: type });
     var a = document.createElement('a');
@@ -558,58 +849,55 @@
     return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
   }
   $('exportCsvBtn').addEventListener('click', function () {
-    if (!records.length) { alert('还没有记录可导出'); return; }
-    var sorted = records.slice().sort(function (a, b) {
-      return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0);
+    rest('records', 'select=*&status=eq.done&order=date.asc,created_at.asc&limit=10000')
+      .then(function (rows) {
+        if (!rows || !rows.length) { alert('还没有已完成的记录可导出'); return; }
+        var lines = ['日期,治疗师,患者姓名,性别,手法内容,手法费用,理疗内容,理疗费用,合计,来源'];
+        rows.forEach(function (r) {
+          lines.push([r.date, r.therapist, r.patient_name, r.gender, r.sf_item, r.sf_fee,
+            r.ll_item, r.ll_fee, Math.round(((+r.sf_fee || 0) + (+r.ll_fee || 0)) * 100) / 100,
+            r.source === 'scan' ? '扫码签到' : '手动补录'].map(csvCell).join(','));
+        });
+        download('治疗师工作量_' + todayStr() + '.csv', '\ufeff' + lines.join('\r\n'), 'text/csv;charset=utf-8');
+      })
+      .catch(function (e) { alert('导出失败：' + e.message); });
+  });
+  $('importLocalBtn').addEventListener('click', function () {
+    var old = [];
+    try { old = JSON.parse(localStorage.getItem('wl_records')) || []; } catch (e) { old = []; }
+    if (!old.length) { alert('这台手机的旧版页面里没有记录。'); return; }
+    if (localStorage.getItem('wl_imported')) {
+      if (!confirm('旧记录已经导入过一次，再导入会重复。确定还要导入吗？')) return;
+    } else if (!confirm('把旧版的 ' + old.length + ' 条记录导入云端吗？')) {
+      return;
+    }
+    var uid = session.user.id;
+    var payload = old.map(function (r) {
+      return {
+        date: r.date, therapist: r.therapist || myName, patient_name: r.patient,
+        gender: r.gender, sf_item: r.sfItem || '', sf_fee: +r.sfFee || 0,
+        ll_item: r.llItem || '', ll_fee: +r.llFee || 0,
+        source: 'manual', status: 'done', created_by: uid, completed_by: uid
+      };
     });
-    var lines = ['日期,治疗师,患者姓名,性别,手法内容,手法费用,理疗内容,理疗费用,合计'];
-    sorted.forEach(function (r) {
-      lines.push([r.date, r.therapist, r.patient, r.gender, r.sfItem, r.sfFee,
-        r.llItem, r.llFee, Math.round((r.sfFee + r.llFee) * 100) / 100].map(csvCell).join(','));
-    });
-    download('治疗师工作量_' + todayStr() + '.csv', '\ufeff' + lines.join('\r\n'), 'text/csv;charset=utf-8');
-  });
-  $('backupBtn').addEventListener('click', function () {
-    download('治疗师工作量备份_' + todayStr() + '.json',
-      JSON.stringify({ therapists: therapists, records: records }, null, 2),
-      'application/json');
-  });
-  $('restoreBtn').addEventListener('click', function () { $('restoreFile').click(); });
-  $('restoreFile').addEventListener('change', function () {
-    var f = $('restoreFile').files[0];
-    if (!f) return;
-    var reader = new FileReader();
-    reader.onload = function () {
-      try {
-        var data = JSON.parse(reader.result);
-        if (!Array.isArray(data.records)) throw new Error('bad');
-        if (!confirm('恢复会覆盖当前全部数据，确定吗？')) return;
-        therapists = Array.isArray(data.therapists) ? data.therapists : [];
-        records = data.records;
-        curTherapist = therapists[0] || '';
-        saveAll(); renderChips(); refreshDatalists(); renderManage();
-        alert('恢复完成，共 ' + records.length + ' 条记录。');
-      } catch (e) {
-        alert('这个文件不是有效的备份文件。');
-      }
-      $('restoreFile').value = '';
-    };
-    reader.readAsText(f);
-  });
-  $('clearBtn').addEventListener('click', function () {
-    if (!confirm('确定清空全部数据吗？治疗师名单和所有记录都会删除。')) return;
-    if (!confirm('再确认一次：清空后无法恢复，建议先导出或备份。')) return;
-    therapists = []; records = []; curTherapist = '';
-    saveAll(); renderChips(); refreshDatalists(); renderManage();
-    alert('已清空。');
+    api('/rest/v1/records', {
+      method: 'POST',
+      headers: Object.assign(authHeaders(), { 'Prefer': 'return=minimal' }),
+      body: JSON.stringify(payload)
+    }).then(function () {
+      localStorage.setItem('wl_imported', '1');
+      alert('导入完成，共 ' + payload.length + ' 条。');
+      refreshDatalists();
+    }).catch(function (e) { alert('导入失败：' + e.message); });
   });
 
   /* ---------- 初始化 ---------- */
   $('fDate').value = todayStr();
   $('statDate').value = statDate;
   $('listDate').value = listDate;
-  renderChips();
-  refreshDatalists();
+  if (session && session.access_token) {
+    enterApp('');
+  }
 })();
 </script>
 </body>
