@@ -59,14 +59,25 @@
         <button type="button" data-g="男" class="on">男</button>
         <button type="button" data-g="女">女</button>
       </div>
+      <label>您是门诊还是住院患者？</label>
+      <div class="seg" id="typeSeg">
+        <button type="button" data-t="门诊" class="on">门诊</button>
+        <button type="button" data-t="住院">住院</button>
+      </div>
+      <div id="deptRow" class="hidden">
+        <label>住院科室</label>
+        <input type="text" id="rDept" placeholder="如：骨科、神经内科" autocomplete="off">
+      </div>
       <label>手机号</label>
       <input type="tel" id="rPhone" placeholder="请输入手机号" inputmode="numeric" autocomplete="off">
       <button class="bigbtn" id="registerBtn">建档并签到</button>
-      <span class="link" id="toLookup">已建过档？输入手机号找回</span>
+      <span class="link" id="toLookup">已建过档？输入姓名和手机号找回</span>
     </div>
 
-    <!-- 按手机号找回 -->
+    <!-- 按姓名+手机号找回（两个都对上才行，防止只凭手机号冒名） -->
     <div id="view-lookup" class="hidden">
+      <label>姓名</label>
+      <input type="text" id="lName" placeholder="请输入建档时的姓名" autocomplete="off">
       <label>手机号</label>
       <input type="tel" id="lPhone" placeholder="请输入建档时的手机号" inputmode="numeric" autocomplete="off">
       <button class="bigbtn" id="lookupBtn">找回并签到</button>
@@ -92,6 +103,7 @@
   var SUPABASE_ANON = 'sb_publishable_HiepPuRLRJB9Y6hnFZ3zdA_xcjTyvMJ';
   var LS_KEY = 'wl_patient';
   var gender = '男';
+  var patientType = '门诊';
 
   function $(id) { return document.getElementById(id); }
   function show(view) {
@@ -157,14 +169,29 @@
     });
   });
 
+  $('typeSeg').querySelectorAll('button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      patientType = b.dataset.t;
+      $('typeSeg').querySelectorAll('button').forEach(function (x) {
+        x.classList.toggle('on', x === b);
+      });
+      $('deptRow').classList.toggle('hidden', patientType !== '住院');
+    });
+  });
+
   $('registerBtn').addEventListener('click', function () {
     var name = $('rName').value.trim();
     var phone = $('rPhone').value.trim();
+    var dept = $('rDept').value.trim();
     if (!name) { err('请填写姓名'); return; }
+    if (patientType === '住院' && !dept) { err('请填写住院科室'); return; }
     if (!/^1\d{10}$/.test(phone)) { err('请填写正确的 11 位手机号'); return; }
     var btn = $('registerBtn');
     btn.disabled = true; btn.textContent = '建档中…';
-    rpc('patient_register', { p_name: name, p_gender: gender, p_phone: phone }).then(function (res) {
+    rpc('patient_register', {
+      p_name: name, p_gender: gender, p_phone: phone,
+      p_type: patientType, p_department: patientType === '住院' ? dept : ''
+    }).then(function (res) {
       btn.disabled = false; btn.textContent = '建档并签到';
       if (!res || !res.ok) { err((res && res.msg) || '建档失败，请重试'); return; }
       var p = { id: res.id, name: res.name, gender: res.gender, phone: phone };
@@ -177,13 +204,15 @@
   });
 
   $('lookupBtn').addEventListener('click', function () {
+    var name = $('lName').value.trim();
     var phone = $('lPhone').value.trim();
+    if (!name) { err('请填写姓名'); return; }
     if (!/^1\d{10}$/.test(phone)) { err('请填写正确的 11 位手机号'); return; }
     var btn = $('lookupBtn');
     btn.disabled = true; btn.textContent = '查找中…';
-    rpc('patient_lookup', { p_phone: phone }).then(function (res) {
+    rpc('patient_lookup', { p_name: name, p_phone: phone }).then(function (res) {
       btn.disabled = false; btn.textContent = '找回并签到';
-      if (!res || !res.ok) { err('没找到这个手机号的档案，请先建档'); return; }
+      if (!res || !res.ok) { err('姓名和手机号对不上，没找到档案，请核对或找治疗师帮忙'); return; }
       var p = { id: res.id, name: res.name, gender: res.gender, phone: phone };
       setPatient(p);
       doCheckin(p, btn);
