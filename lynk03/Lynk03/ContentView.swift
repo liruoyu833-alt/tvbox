@@ -1344,6 +1344,7 @@ struct SettingsView: View {
     @Binding var credentials: LynkCredentials
     @Environment(\.dismiss) private var dismiss
     @State private var draft: LynkCredentials = .load()
+    @State private var candidatesText: String = ""
 
     var body: some View {
         NavigationStack {
@@ -1352,9 +1353,21 @@ struct SettingsView: View {
                     SecureField("GRIC 签名密钥（32 位十六进制）", text: $draft.vehicleSignKey)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    Text(draft.hasSignKey ? "格式正确（32 位）。" : "还没填或位数不对，填好后车辆页才能拉真实车况。")
+                    Text(draft.confirmedSignKey.isEmpty ? "还没填确认好的密钥。没有单把密钥时，用下面候选清单也行。" : "格式正确（32 位）。")
                         .font(.footnote)
-                        .foregroundStyle(draft.hasSignKey ? .green : .orange)
+                        .foregroundStyle(draft.confirmedSignKey.isEmpty ? .orange : .green)
+                }
+                Section("候选密钥清单（提取工具只给候选时用）") {
+                    TextEditor(text: $candidatesText)
+                        .frame(minHeight: 90)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    let count = LynkCredentials.extractSignKeyCandidates(from: candidatesText).count
+                    Text(count > 0
+                         ? "已识别 \(count) 个候选。保存后回车辆页刷新，App 会逐个试，命中的自动保存、其余自动清除。"
+                         : "把 gric_candidates.json 的内容整段粘贴进来即可，不用自己挑。")
+                        .font(.footnote)
+                        .foregroundStyle(count > 0 ? .green : .secondary)
                 }
                 Section("账号状态") {
                     LabeledContent("手机号", value: draft.phone.isEmpty ? "未登录" : draft.phone)
@@ -1371,6 +1384,8 @@ struct SettingsView: View {
                     Button("保存到钥匙串") {
                         draft.vehicleSignKey = draft.vehicleSignKey
                             .trimmingCharacters(in: .whitespacesAndNewlines)
+                        draft.vehicleSignKeyCandidates =
+                            LynkCredentials.extractSignKeyCandidates(from: candidatesText)
                         credentials = draft
                         draft.save()
                         dismiss()
@@ -1379,12 +1394,18 @@ struct SettingsView: View {
                         LynkCredentials.clear()
                         credentials = LynkCredentials()
                         draft = LynkCredentials()
+                        candidatesText = ""
                     }
                 } footer: {
                     Text("全部只存本机钥匙串，不上传。签名密钥自行提取后填在这里，不要发到聊天或群里。")
                 }
             }
             .navigationTitle("设置")
+            .onAppear {
+                if candidatesText.isEmpty {
+                    candidatesText = draft.vehicleSignKeyCandidates.joined(separator: "\n")
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }

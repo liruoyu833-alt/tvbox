@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import CommonCrypto
 
-/// 领克云端只读客户端（v0.4 接通真实数据）。
+/// 领克云端只读客户端（v0.4 接通真实数据；v0.5 支持候选密钥自动试签）。
 ///
 /// 接口与签名逻辑移植自开源项目 hotkong/lynkco_cn（MIT 许可）
 /// custom_components/lynkco_cn/auth.py 与 const.py，链路为：
@@ -62,8 +62,9 @@ final class LynkAPIClient {
     private static let tripPath = "/ms-vehicle-trail/api/v1.0/journalLog/trip/listForPage"
     private static let getTokenPath = "/ms-midground-user/api/v1.0/user/auth/get/token"
 
+    /// 已试签确认的密钥；只有候选时为空，须先经 ensureJWT 试签确认。
     private var signKey: String {
-        credentials.vehicleSignKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        credentials.confirmedSignKey
     }
 
     private func persist() {
@@ -159,7 +160,7 @@ final class LynkAPIClient {
     // MARK: - 续期链（auth.py renew）
 
     private func ensureJWT(forceRenew: Bool) async throws -> String {
-        if !forceRenew, !credentials.jwt.isEmpty,
+        if !forceRenew, !credentials.jwt.isEmpty, !signKey.isEmpty,
            Self.jwtExpiry(credentials.jwt) - Date().timeIntervalSince1970 > 12 * 3600 {
             return credentials.jwt
         }
@@ -169,10 +170,35 @@ final class LynkAPIClient {
         if credentials.accessToken.isEmpty || expireSec - Date().timeIntervalSince1970 < 300 {
             try await refreshSession()
         }
-        let code = try await fetchAccessCode()
         let deviceId = credentials.businessDeviceId.isEmpty
             ? credentials.deviceId : credentials.businessDeviceId
-        let jwt = try await fetchGRICJWT(accessCode: code, deviceId: deviceId)
+        // 候选密钥逐个试签：每个候选换一个新的 accessCode，避免 authCode
+        // 被失败请求消耗后连累下一个候选。命中即保存为确认密钥并清空候选。
+        let candidates = credentials.signKeyCandidates
+        guard !candidates.isEmpty else { throw LynkAPIError.missingSignKey }
+        var jwt = ""
+        var lastError: Error = LynkAPIError.missingSignKey
+        for candidate in candidates {
+            do {
+                let code = try await fetchAccessCode()
+                jwt = try await fetchGRICJWT(accessCode: code, deviceId: deviceId,
+                                             signKey: candidate)
+                if credentials.vehicleSignKey != candidate
+                    || !credentials.vehicleSignKeyCandidates.isEmpty {
+                    credentials.vehicleSignKey = candidate
+                    credentials.vehicleSignKeyCandidates = []
+                }
+                break
+            } catch {
+                lastError = error
+            }
+        }
+        guard !jwt.isEmpty else {
+            if candidates.count > 1 {
+                throw LynkAPIError.api("试了 \(candidates.count) 个候选密钥都没通过：\(lastError.localizedDescription)")
+            }
+            throw lastError
+        }
         credentials.jwt = jwt
         if credentials.businessDeviceId.isEmpty,
            let claimDevice = Self.jwtClaims(jwt)["deviceId"] as? String, !claimDevice.isEmpty {
@@ -229,11 +255,12 @@ final class LynkAPIClient {
         return code
     }
 
-    private func fetchGRICJWT(accessCode: String, deviceId: String) async throws -> String {
+    private func fetchGRICJWT(accessCode: String, deviceId: String,
+                              signKey: String) async throws -> String {
         let body = "{\"authCode\":\"\(accessCode)\",\"identityType\":\"1\"}"
         var headers = Self.gricHeaders(deviceId: deviceId)
         headers["x-signature"] = gricSign(method: "POST", path: Self.getTokenPath,
-                                          headers: headers, body: body)
+                                          headers: headers, body: body, signKey: signKey)
         headers["accept"] = "application/json"
         headers["content-type"] = "application/json"
         var request = makeRequest(base: Self.gricBase, path: Self.getTokenPath,
@@ -255,7 +282,7 @@ final class LynkAPIClient {
         var headers = Self.gricHeaders(deviceId: deviceId)
         headers["authorization"] = credentials.jwt
         headers["x-signature"] = gricSign(method: "GET", path: Self.favoritePath,
-                                          headers: headers, body: "")
+                                          headers: headers, body: "", signKey: signKey)
         headers["accept"] = "application/json"
         var request = makeRequest(base: Self.gricBase, path: Self.favoritePath,
                                   params: [:], method: "GET")
@@ -347,7 +374,7 @@ final class LynkAPIClient {
         headers["x-vehicle-series"] = credentials.vehicleSeries
         headers["authorization"] = credentials.jwt
         headers["x-signature"] = gricSign(method: "POST", path: Self.tripPath,
-                                          headers: headers, body: "")
+                                          headers: headers, body: "", signKey: signKey)
         headers["accept"] = "application/json"
         var request = makeRequest(base: Self.hfBase, path: Self.tripPath,
                                   params: [:], method: "POST")
@@ -434,7 +461,8 @@ final class LynkAPIClient {
     /// auth.py _gric_sign：accept-language、authorization、排序的 x-* 头，
     /// body 非空时加 base64(MD5(body)) 行，最后 method 与 path。
     private func gricSign(method: String, path: String,
-                          headers: [String: String], body: String) -> String {
+                          headers: [String: String], body: String,
+                          signKey: String) -> String {
         var lines: [String] = []
         for name in ["accept-language", "authorization"] {
             if let value = headers[name], !value.isEmpty {

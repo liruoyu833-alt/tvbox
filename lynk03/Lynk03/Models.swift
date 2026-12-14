@@ -70,20 +70,65 @@ struct LynkCredentials: Codable, Equatable {
     var vehicleIdentifier: String = ""   // base64(AES(VIN))
     var vehicleSeries: String = ""       // base64(seriesCode)
     var vehicleSignKey: String = ""      // GRIC 车辆接口签名密钥（32 位十六进制，用户填写）
+    var vehicleSignKeyCandidates: [String] = []  // 未验证候选密钥（提取工具无 HAR 时产出，试签命中后清空）
     // 旧版字段，保留兼容已存钥匙串数据；登录密钥已内置，不再需要填写
     var loginKeyId: String = ""
     var loginKey: String = ""
     var appCode: String = ""
 
     var isLoggedIn: Bool { !refreshToken.isEmpty && !deviceId.isEmpty }
-    var hasSignKey: Bool { vehicleSignKey.trimmingCharacters(in: .whitespaces).count == 32 }
+    /// 已确认的签名密钥（恰好 32 位十六进制），未确认时为空。
+    var confirmedSignKey: String {
+        let key = vehicleSignKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return Self.isSignKey(key) ? key : ""
+    }
+    /// 试签顺序：已确认密钥在前，其后是未验证候选（去重、只留合法格式）。
+    var signKeyCandidates: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in [vehicleSignKey] + vehicleSignKeyCandidates {
+            let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if Self.isSignKey(key), seen.insert(key).inserted {
+                result.append(key)
+            }
+        }
+        return result
+    }
+    var hasSignKey: Bool { !signKeyCandidates.isEmpty }
+
+    static func isSignKey(_ value: String) -> Bool {
+        value.count == 32 && value.allSatisfy { $0.isHexDigit }
+    }
+
+    /// 从任意粘贴文本（候选清单 JSON / 多行列表）里提取所有恰好 32 位的
+    /// 十六进制串。更长的十六进制串（如 64 位哈希）整段跳过，不截取子串。
+    static func extractSignKeyCandidates(from text: String) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        var run = ""
+        func flush() {
+            if isSignKey(run), seen.insert(run).inserted {
+                result.append(run)
+            }
+            run = ""
+        }
+        for character in text.lowercased() {
+            if character.isHexDigit {
+                run.append(character)
+            } else {
+                flush()
+            }
+        }
+        flush()
+        return result
+    }
     /// 能拉真实车况：已登录 + 已填 GRIC 签名密钥
     var isConfigured: Bool { isLoggedIn && hasSignKey }
 
     enum CodingKeys: String, CodingKey {
         case phone, deviceId, refreshToken, accessToken, accessTokenExpireAt
         case refreshExpireAt, jwt, businessDeviceId, vin, seriesCode, plate
-        case vehicleIdentifier, vehicleSeries, vehicleSignKey
+        case vehicleIdentifier, vehicleSeries, vehicleSignKey, vehicleSignKeyCandidates
         case loginKeyId, loginKey, appCode
     }
 
@@ -105,6 +150,7 @@ struct LynkCredentials: Codable, Equatable {
         vehicleIdentifier = try c.decodeIfPresent(String.self, forKey: .vehicleIdentifier) ?? ""
         vehicleSeries = try c.decodeIfPresent(String.self, forKey: .vehicleSeries) ?? ""
         vehicleSignKey = try c.decodeIfPresent(String.self, forKey: .vehicleSignKey) ?? ""
+        vehicleSignKeyCandidates = try c.decodeIfPresent([String].self, forKey: .vehicleSignKeyCandidates) ?? []
         loginKeyId = try c.decodeIfPresent(String.self, forKey: .loginKeyId) ?? ""
         loginKey = try c.decodeIfPresent(String.self, forKey: .loginKey) ?? ""
         appCode = try c.decodeIfPresent(String.self, forKey: .appCode) ?? ""
