@@ -17,12 +17,13 @@
 车辆列表/车况端点、车辆接口签名算法、原始字段名都没有公开。
 下一步是在车主自己设备上抓包分析官方 App 后补齐，凭据只留本机，不要外发。
 
-## 在 Mac 上打开并自签
+## 云端打包并自签（无需电脑）
 
-1. 解压后用 Xcode 打开 `Package.swift`
-2. 选中 Lynk03 目标，在 Signing & Capabilities 里选你的团队/证书
-   （Bundle ID 是 `com.zhi.lynk03`，和证书不匹配就改成证书允许的）
-3. 连上 iPhone 直接运行，或 Archive 导出 IPA 后用你的证书自签安装
+1. 代码推送到 GitHub 后，Actions 的云端 Mac 会自动编译未签名 IPA
+   （工作流 `.github/workflows/build-lynk03.yml`，产物名 `Lynk03-unsigned-ipa`）
+2. 在 GitHub 仓库的 Actions 页面下载产物，解压得到 `Lynk03-unsigned.ipa`
+3. 用自己的证书自签安装到 iPhone（Bundle ID 是 `com.zhi.lynk03`，
+   和证书不匹配就在签名工具里改成证书允许的）
 
 要求：iOS 17 及以上。
 
@@ -30,3 +31,5 @@
 
 - 手机号验证码、refreshToken、签名密钥只填在自己手机的 App 里，不要发给任何人
 - 官方 App 手动重新登录可能顶掉第三方会话，登录后尽量别在官方 App 里退出重登
+
+- v0.3：零跑风格液态玻璃四栏界面（车辆/行程/用油/功能）。
