@@ -52,3 +52,5 @@
 （gric_candidates.json），不是单把密钥。设置页新增候选清单粘贴框，
 整段粘贴即可；刷新车况时逐个试签（每个候选换新 accessCode），
 命中的自动保存为确认密钥并清空其余候选。
+
+<!-- v0.5 rebuild trigger -->
