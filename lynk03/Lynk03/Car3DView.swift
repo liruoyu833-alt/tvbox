@@ -238,7 +238,7 @@ enum CarSceneBuilder {
         shape.chamferMode = .both
         shape.materials = [material]
         let node = SCNNode(geometry: shape)
-        node.position.z = -width / 2
+        node.position.z = Float(-width / 2)
         node.castsShadow = true
         return node
     }
