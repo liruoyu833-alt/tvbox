@@ -97,6 +97,7 @@
         <div class="seg" id="regTypeSeg">
           <button type="button" data-t="PT" class="on">PT</button>
           <button type="button" data-t="OT">OT</button>
+          <button type="button" data-t="PT/OT">兼任</button>
         </div>
       </div>
       <label>邮箱</label>
@@ -123,6 +124,13 @@
       <input type="date" id="fDate">
       <label>治疗师</label>
       <input type="text" id="fTherapist" disabled>
+      <div id="roleRow" style="display:none">
+        <label>这次是 PT 还是 OT？（你兼任，每条记录选一下）</label>
+        <div class="seg" id="roleSeg">
+          <button type="button" data-r="PT" class="on">PT</button>
+          <button type="button" data-r="OT">OT</button>
+        </div>
+      </div>
       <label>患者姓名</label>
       <input type="text" id="fPatient" placeholder="请输入患者姓名" autocomplete="off">
       <label>性别</label>
@@ -211,6 +219,7 @@
       <div class="seg" id="myTypeSeg">
         <button type="button" data-t="PT">PT</button>
         <button type="button" data-t="OT">OT</button>
+        <button type="button" data-t="PT/OT">兼任</button>
       </div>
       <p class="hint" id="myEmail"></p>
       <div class="msg" id="setMsg"></div>
@@ -267,13 +276,22 @@
   var myType = '';
   var profiles = [];
   function resolveRole(r) {
-    if (r.therapist_type) return r.therapist_type;
+    if (r.therapist_type === 'PT' || r.therapist_type === 'OT') return r.therapist_type;
     for (var i = 0; i < profiles.length; i++) {
-      if (profiles[i].name === r.therapist && profiles[i].therapist_type) {
-        return profiles[i].therapist_type;
-      }
+      var t = profiles[i].therapist_type;
+      if (profiles[i].name === r.therapist && (t === 'PT' || t === 'OT')) return t;
     }
     return '';
+  }
+  var curRole = 'PT';
+  function setRole(r) {
+    curRole = r === 'OT' ? 'OT' : 'PT';
+    $('roleSeg').querySelectorAll('button').forEach(function (x) {
+      x.classList.toggle('on', x.dataset.r === curRole);
+    });
+  }
+  function updateRoleRow() {
+    $('roleRow').style.display = myType === 'PT/OT' ? 'block' : 'none';
   }
   function refreshProfiles() {
     if (!session) return Promise.resolve();
@@ -457,6 +475,7 @@
     $('fTherapist').value = myName;
     $('myName').value = myName;
     setMyTypeSeg(myType);
+    updateRoleRow();
     $('myEmail').textContent = '登录邮箱：' + (session.user.email || '');
     showPage('entry');
     loadPending();
@@ -566,6 +585,9 @@
   $('typeSeg').querySelectorAll('button').forEach(function (b) {
     b.addEventListener('click', function () { setType(b.dataset.t); });
   });
+  $('roleSeg').querySelectorAll('button').forEach(function (b) {
+    b.addEventListener('click', function () { setRole(b.dataset.r); });
+  });
   function showMsg(text, ok) {
     var m = $('formMsg');
     m.textContent = text;
@@ -657,6 +679,7 @@
     var btn = $('saveBtn');
     btn.disabled = true;
     var uid = session.user.id;
+    var roleToSave = myType === 'PT/OT' ? curRole : myType;
     var completingPatientId = null;
     if (completingId) {
       pending.forEach(function (x) {
@@ -669,7 +692,7 @@
         method: 'PATCH',
         headers: Object.assign(authHeaders(), { 'Prefer': 'return=representation' }),
         body: JSON.stringify({
-          therapist: myName, therapist_type: myType, sf_item: sfItem, sf_fee: sfFee,
+          therapist: myName, therapist_type: roleToSave, sf_item: sfItem, sf_fee: sfFee,
           ll_item: llItem, ll_fee: llFee, status: 'done', completed_by: uid,
           patient_type: curType, department: dept
         })
@@ -689,7 +712,7 @@
         body: JSON.stringify({
           date: date, patient_name: patient, gender: curGender,
           sf_item: sfItem, sf_fee: sfFee, ll_item: llItem, ll_fee: llFee,
-          patient_type: curType, department: dept, therapist_type: myType
+          patient_type: curType, department: dept, therapist_type: roleToSave
         })
       });
     } else {
@@ -697,7 +720,7 @@
         method: 'POST',
         headers: Object.assign(authHeaders(), { 'Prefer': 'return=representation' }),
         body: JSON.stringify({
-          date: date, therapist: myName, therapist_type: myType,
+          date: date, therapist: myName, therapist_type: roleToSave,
           patient_name: patient, gender: curGender,
           sf_item: sfItem, sf_fee: sfFee, ll_item: llItem, ll_fee: llFee,
           patient_type: curType, department: dept,
@@ -1062,6 +1085,7 @@
     setGender(r.gender || '男');
     setType(r.patient_type || '门诊');
     $('fDept').value = r.department || '';
+    if (r.therapist_type === 'PT' || r.therapist_type === 'OT') setRole(r.therapist_type);
     $('fSfItem').value = r.sf_item || ''; $('fSfFee').value = +r.sf_fee || '';
     $('fLlItem').value = r.ll_item || ''; $('fLlFee').value = +r.ll_fee || '';
     showPage('entry');
@@ -1095,6 +1119,7 @@
         if (p.id === session.user.id) { p.name = name; p.therapist_type = type; }
       });
       $('fTherapist').value = name;
+      updateRoleRow();
       $('headSub').textContent = name + ' · 科室在线版';
       var m = $('setMsg');
       m.textContent = '已保存' + (type ? '，类型 ' + type : '') + '。新录入的记录会带上类型，以前的记录也会按你的类型显示。';
