@@ -2,9 +2,10 @@ import SwiftUI
 import CoreMotion
 import Charts
 import MapKit
+import CoreLocation
 
-// v0.3：参照零跑第三方 App 的信息架构与视觉（橙色渐变 + 液态玻璃 + 四栏），
-// 内容换成领克 03 燃油车语义。数据仍为演示，接口接通后替换。
+// v0.4：橙色液态玻璃四栏 UI 不变，车辆页接真实车况（LynkAPIClient）。
+// 未登录或未填 GRIC 签名密钥时显示演示数据并提示；行程/用油图表仍为演示。
 
 struct ContentView: View {
     @State private var status: VehicleStatus = .demo
@@ -19,6 +20,7 @@ struct ContentView: View {
     @State private var carAngle: Double = -0.65
     @State private var isDraggingCar = false
     @State private var lastDragX: CGFloat = 0
+    @State private var isRefreshing = false
     @State private var warmCabin = false
     @State private var sentryMode = false
     @StateObject private var motion = MotionTilt()
@@ -64,7 +66,12 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .foregroundStyle(.white)
-        .onAppear { motion.start() }
+        .onAppear {
+            motion.start()
+            if credentials.isConfigured && isDemo {
+                Task { await refresh(silent: true) }
+            }
+        }
         .onDisappear { motion.stop() }
         .onReceive(spinTimer) { _ in
             if tab == .vehicle && heroMode == .model3D && !isDraggingCar {
@@ -93,14 +100,74 @@ struct ContentView: View {
         }
     }
 
-    private func refresh() async {
+    @MainActor
+    private func refresh(silent: Bool = false) async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
         let client = LynkAPIClient(credentials: credentials)
+        client.onCredentialsChanged = { credentials = $0 }
         do {
-            status = try await client.fetchVehicleStatus()
+            var fresh = try await client.fetchVehicleStatus()
+            credentials = client.credentials
+            if let lat = fresh.latitude, let lon = fresh.longitude {
+                fresh.address = await Self.reverseGeocode(latitude: lat, longitude: lon)
+                    ?? String(format: "%.5f, %.5f", lat, lon)
+            }
+            status = fresh
             isDemo = false
         } catch {
-            alertMessage = error.localizedDescription
+            credentials = client.credentials
+            if !silent {
+                alertMessage = error.localizedDescription
+            }
         }
+    }
+
+    /// WGS-84 → GCJ-02（国内地图坐标系），地图标注与逆地理编码用。
+    static func gcjCoordinate(latitude: Double, longitude: Double) -> CLLocationCoordinate2D {
+        let a = 6378245.0, ee = 0.00669342162296594323
+        func transformLat(_ x: Double, _ y: Double) -> Double {
+            var ret = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * sqrt(abs(x))
+            ret += (20 * sin(6 * x * .pi) + 20 * sin(2 * x * .pi)) * 2 / 3
+            ret += (20 * sin(y * .pi) + 40 * sin(y / 3 * .pi)) * 2 / 3
+            ret += (160 * sin(y / 12 * .pi) + 320 * sin(y * .pi / 30)) * 2 / 3
+            return ret
+        }
+        func transformLon(_ x: Double, _ y: Double) -> Double {
+            var ret = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * sqrt(abs(x))
+            ret += (20 * sin(6 * x * .pi) + 20 * sin(2 * x * .pi)) * 2 / 3
+            ret += (20 * sin(x * .pi) + 40 * sin(x / 3 * .pi)) * 2 / 3
+            ret += (150 * sin(x / 12 * .pi) + 300 * sin(x / 30 * .pi)) * 2 / 3
+            return ret
+        }
+        guard longitude > 72.004, longitude < 137.8347,
+              latitude > 0.8293, latitude < 55.8271 else {
+            return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        }
+        var dLat = transformLat(longitude - 105, latitude - 35)
+        var dLon = transformLon(longitude - 105, latitude - 35)
+        let radLat = latitude / 180 * .pi
+        var magic = sin(radLat)
+        magic = 1 - ee * magic * magic
+        let sqrtMagic = sqrt(magic)
+        dLat = (dLat * 180) / ((a * (1 - ee)) / (magic * sqrtMagic) * .pi)
+        dLon = (dLon * 180) / (a / sqrtMagic * cos(radLat) * .pi)
+        return CLLocationCoordinate2D(latitude: latitude + dLat, longitude: longitude + dLon)
+    }
+
+    private static func reverseGeocode(latitude: Double, longitude: Double) async -> String? {
+        let coordinate = gcjCoordinate(latitude: latitude, longitude: longitude)
+        let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        guard let placemark = try? await CLGeocoder().reverseGeocodeLocation(location).first else {
+            return nil
+        }
+        let parts = [placemark.locality, placemark.subLocality, placemark.thoroughfare,
+                     placemark.subThoroughfare, placemark.name]
+            .compactMap { $0 }.filter { !$0.isEmpty }
+        var seen = Set<String>()
+        let unique = parts.filter { seen.insert($0).inserted }
+        return unique.isEmpty ? nil : unique.joined(separator: " ")
     }
 
     private func phase2(_ name: String) {
@@ -193,12 +260,15 @@ struct ContentView: View {
                 VStack(spacing: 2) {
                     Text("我的领克 03")
                         .font(.headline)
-                    Text(isDemo ? "演示数据 · 接口待接通" : "车况 刚刚更新")
+                    Text(isDemo
+                         ? (credentials.isLoggedIn ? "演示数据 · 还差签名密钥" : "演示数据 · 登录后显示真实车况")
+                         : "车况更新于 \(status.updatedAt.map { $0.formatted(date: .omitted, time: .shortened) } ?? "--")")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.65))
                 }
                 Spacer()
-                glassCircleButton("person.crop.circle.fill", tint: green) { showLogin = true }
+                glassCircleButton(isRefreshing ? "arrow.triangle.2.circlepath" : "arrow.clockwise",
+                                  tint: green) { Task { await refresh() } }
             }
 
             heroSection
@@ -319,7 +389,7 @@ struct ContentView: View {
             HStack {
                 Text("续航").font(.caption).foregroundStyle(.white.opacity(0.7))
                 Spacer()
-                Text("油量 \(status.fuelPercent.map { "\(Int($0))" } ?? "--")%")
+                Text(status.fuelLiters.map { String(format: "油量 %.1f L", $0) } ?? "油量 --")
                     .font(.caption).foregroundStyle(.white.opacity(0.7))
             }
             HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -355,11 +425,11 @@ struct ContentView: View {
                         .foregroundStyle(.white.opacity(0.5))
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("21.5")
+                    Text(isDemo ? "21.5" : "--")
                         .font(.system(size: 38, weight: .bold, design: .rounded))
                     Text("℃").font(.subheadline).foregroundStyle(.white.opacity(0.7))
                 }
-                Text(status.remoteClimateOn == true ? "空调开" : "空调关")
+                Text(status.remoteClimateOn == true ? "远程空调开" : "远程空调关")
                     .font(.caption).foregroundStyle(.white.opacity(0.7))
                 Text("点按进入温控")
                     .font(.caption2).foregroundStyle(.white.opacity(0.6))
@@ -413,7 +483,7 @@ struct ContentView: View {
 
     private var tireCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("胎压 bar", systemImage: "circle.dashed")
+            Label(status.tirePressureKpa.isEmpty ? "胎压" : "胎压 bar", systemImage: "circle.dashed")
                 .font(.caption.bold())
                 .foregroundStyle(.white.opacity(0.8))
             ZStack {
@@ -442,8 +512,11 @@ struct ContentView: View {
     private func tireValue(_ index: Int, _ label: String) -> some View {
         let kpa = status.tirePressureKpa.indices.contains(index) ? status.tirePressureKpa[index] : nil
         let warning = status.tireWarning.indices.contains(index) && status.tireWarning[index]
+        // 真实接口只给胎压报警状态、没有数值，如实显示正常/报警，不编造 bar 值
+        let text = kpa.map { String(format: "%.2f", Double($0) / 100) }
+            ?? (status.tireWarning.indices.contains(index) ? (warning ? "报警" : "正常") : "--")
         return VStack(alignment: .leading, spacing: 1) {
-            Text(kpa.map { String(format: "%.2f", Double($0) / 100) } ?? "--")
+            Text(text)
                 .font(.system(.callout, design: .rounded).bold())
                 .foregroundStyle(warning ? .red : .white)
             Text(label).font(.caption2).foregroundStyle(.white.opacity(0.6))
@@ -520,12 +593,19 @@ struct ContentView: View {
         .glassSurface(radius: 24)
     }
 
+    private var carCoordinate: CLLocationCoordinate2D {
+        if let lat = status.latitude, let lon = status.longitude {
+            return Self.gcjCoordinate(latitude: lat, longitude: lon)
+        }
+        return CLLocationCoordinate2D(latitude: 30.657, longitude: 104.065)
+    }
+
     private var mapCard: some View {
         VStack(spacing: 0) {
-            Map(initialPosition: .region(MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: 30.657, longitude: 104.065),
-                span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.012)))) {
-                Annotation("领克 03", coordinate: CLLocationCoordinate2D(latitude: 30.657, longitude: 104.065)) {
+            Map(position: .constant(.region(MKCoordinateRegion(
+                center: carCoordinate,
+                span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.012))))) {
+                Annotation("领克 03", coordinate: carCoordinate) {
                     ZStack {
                         Circle().fill(green).frame(width: 34, height: 34)
                             .shadow(color: green.opacity(0.8), radius: 10)
@@ -759,11 +839,11 @@ struct ContentView: View {
                 Text(isDemo ? "演示" : "实时").font(.caption2).foregroundStyle(green)
             }
             HStack {
-                statBlock("油量", status.fuelPercent.map { "\(Int($0))%" } ?? "--")
+                statBlock("油量", status.fuelLiters.map { String(format: "%.1f L", $0) } ?? "--")
                 statBlock("续航", status.rangeKm.map { "\($0) km" } ?? "--")
-                statBlock("平均油耗", "7.8 L/100km")
+                statBlock("平均油耗", status.avgFuelConsumption.map { String(format: "%.1f L/100km", $0) } ?? "--")
             }
-            Text("油耗为估算值，接口接通后按真实数据计算。")
+            Text(isDemo ? "演示数据，登录并填签名密钥后显示真实值。" : "油量/续航/平均油耗为车辆接口真实值。")
                 .font(.caption2).foregroundStyle(.white.opacity(0.55))
         }
         .padding(16)
@@ -896,7 +976,7 @@ struct ContentView: View {
             }
             vehicleInfoCard
             settingsEntryCard
-            Text("个人自用 · 数据只存本机 · 当前为演示数据")
+            Text(isDemo ? "个人自用 · 凭据只存本机 · 当前为演示数据" : "个人自用 · 凭据只存本机 · 车辆页为真实车况")
                 .font(.caption2)
                 .foregroundStyle(.white.opacity(0.45))
                 .frame(maxWidth: .infinity)
@@ -913,7 +993,9 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(credentials.phone.isEmpty ? "未登录领克账号" : credentials.phone)
                         .font(.headline)
-                    Text(credentials.isConfigured ? "凭据已存本机钥匙串" : "点按登录，凭据只存本机")
+                    Text(credentials.isConfigured ? "已登录 · 真实车况已接通"
+                         : credentials.isLoggedIn ? "已登录 · 还差签名密钥（设置页填）"
+                         : "点按登录，凭据只存本机")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.65))
                 }
@@ -1179,6 +1261,8 @@ struct LoginView: View {
     @State private var phone = ""
     @State private var code = ""
     @State private var message: String?
+    @State private var isError = false
+    @State private var busy = false
 
     var body: some View {
         NavigationStack {
@@ -1191,21 +1275,23 @@ struct LoginView: View {
                         TextField("短信验证码", text: $code)
                             .keyboardType(.numberPad)
                             .textContentType(.oneTimeCode)
-                        Button("获取验证码") {
-                            message = "短信接口端点待实测确认，确认后这里就能直接登录。"
-                        }
+                        Button("获取验证码") { Task { await sendCode() } }
+                            .disabled(busy || phone.count < 11)
                     }
                 }
                 Section {
-                    Button("登录") {
-                        message = "登录请求体字段待实测确认，确认后接通。凭据只存本机钥匙串。"
-                    }
-                    .frame(maxWidth: .infinity)
+                    Button(busy ? "处理中…" : "登录") { Task { await doLogin() } }
+                        .frame(maxWidth: .infinity)
+                        .disabled(busy || phone.count < 11 || code.isEmpty)
                 } footer: {
-                    Text("验证码和凭据只在本机使用，不要发给任何人。")
+                    Text("注意：领克账号是单会话，在这里登录会顶掉官方 App 的登录状态，官方 App 需要重新登录。验证码和凭据只在本机使用，不要发给任何人。")
                 }
                 if let message {
-                    Section { Text(message).font(.footnote).foregroundStyle(.orange) }
+                    Section {
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(isError ? .orange : .green)
+                    }
                 }
             }
             .navigationTitle("登录")
@@ -1215,6 +1301,39 @@ struct LoginView: View {
                 }
             }
             .onAppear { phone = credentials.phone }
+        }
+    }
+
+    @MainActor
+    private func sendCode() async {
+        busy = true
+        defer { busy = false }
+        let client = LynkAPIClient(credentials: credentials)
+        do {
+            try await client.sendSMSCode(phone: phone)
+            isError = false
+            message = "验证码已发送，查收短信后填进来登录。"
+        } catch {
+            isError = true
+            message = "发送失败：\(error.localizedDescription)\n可以先去官方领克 App 登录页获取验证码，再回来填到这里登录。"
+        }
+    }
+
+    @MainActor
+    private func doLogin() async {
+        busy = true
+        defer { busy = false }
+        let client = LynkAPIClient(credentials: credentials)
+        client.onCredentialsChanged = { credentials = $0 }
+        do {
+            let note = try await client.login(phone: phone, code: code)
+            credentials = client.credentials
+            isError = false
+            message = note
+        } catch {
+            credentials = client.credentials
+            isError = true
+            message = error.localizedDescription
         }
     }
 }
@@ -1229,20 +1348,29 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("账号") {
+                Section("车辆接口签名密钥") {
+                    SecureField("GRIC 签名密钥（32 位十六进制）", text: $draft.vehicleSignKey)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Text(draft.hasSignKey ? "格式正确（32 位）。" : "还没填或位数不对，填好后车辆页才能拉真实车况。")
+                        .font(.footnote)
+                        .foregroundStyle(draft.hasSignKey ? .green : .orange)
+                }
+                Section("账号状态") {
+                    LabeledContent("手机号", value: draft.phone.isEmpty ? "未登录" : draft.phone)
+                    LabeledContent("车牌", value: draft.plate.isEmpty ? "—" : draft.plate)
+                    LabeledContent("登录状态", value: draft.isLoggedIn ? "已登录" : "未登录")
+                }
+                Section("高级（一般不用改）") {
                     TextField("手机号", text: $draft.phone).keyboardType(.phonePad)
                     TextField("deviceId", text: $draft.deviceId)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
                     SecureField("refreshToken", text: $draft.refreshToken)
                 }
-                Section("签名参数") {
-                    TextField("登录密钥 ID", text: $draft.loginKeyId).keyboardType(.numberPad)
-                    SecureField("登录密钥", text: $draft.loginKey)
-                    SecureField("车辆接口签名密钥（32位十六进制）", text: $draft.vehicleSignKey)
-                    SecureField("续期访问码（可选）", text: $draft.appCode)
-                }
                 Section {
                     Button("保存到钥匙串") {
+                        draft.vehicleSignKey = draft.vehicleSignKey
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
                         credentials = draft
                         draft.save()
                         dismiss()
@@ -1253,7 +1381,7 @@ struct SettingsView: View {
                         draft = LynkCredentials()
                     }
                 } footer: {
-                    Text("全部只存本机钥匙串，不上传。签名参数来源待实测确认后补充说明。")
+                    Text("全部只存本机钥匙串，不上传。签名密钥自行提取后填在这里，不要发到聊天或群里。")
                 }
             }
             .navigationTitle("设置")
