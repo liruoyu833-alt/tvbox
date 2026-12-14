@@ -1,0 +1,26 @@
+name: Build Lynk03 IPA
+on:
+  workflow_dispatch:
+  push:
+    paths: ["lynk03/**", ".github/workflows/build-lynk03.yml"]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned app
+        working-directory: lynk03
+        run: |
+          xcodebuild build -project Lynk03.xcodeproj -scheme Lynk03 -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Package unsigned IPA
+        working-directory: lynk03
+        run: |
+          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          test -n "$APP_PATH"
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          cd build && zip -r Lynk03-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lynk03-unsigned-ipa
+          path: lynk03/build/Lynk03-unsigned.ipa
