@@ -140,7 +140,7 @@ struct CarModelWebView: UIViewRepresentable {
     },function(){post('error')});
 
     var renderer,scene,camera,carGroup,paintMats=[],trimMats=[];
-    var targetAngle=-0.65,angle=-0.65,tilt=0.32,targetTilt=0.32,dist=8.6,targetDist=8.6;
+    var targetAngle=-0.65,angle=-0.65,tilt=0.17,targetTilt=0.17,dist=7.2,targetDist=7.2;
     var dragging=false,lastX=0,lastY=0,lastPinch=0,autoSpin=true,spinTimer=null;
     var currentTrim=CATALOG.trim,currentPaint=null;
 
@@ -168,11 +168,11 @@ struct CarModelWebView: UIViewRepresentable {
           if(srgb)tx.encoding=THREE.sRGBEncoding;
           m[field]=tx;m.needsUpdate=true;
           (m.userData.clones||[]).forEach(function(c){c[field]=tx;c.needsUpdate=true});
-        });
+        },undefined,function(){post('texerror',0)});
       }
       tex(p.baseColorTexture,'map',true);
       tex(def.normalTexture,'normalMap',false);
-      tex(def.occlusionTexture,'aoMap',false);
+      m.aoMapIntensity=0.75;tex(def.occlusionTexture,'aoMap',false);
       tex(def.emissiveTexture,'emissiveMap',true);
       if(isPaint)paintMats.push(m);
       return m;
@@ -188,7 +188,7 @@ struct CarModelWebView: UIViewRepresentable {
     }
     function applyTrim(){
       trimMats.forEach(function(e){
-        e.mat.visible=(!e.trims||e.trims.indexOf(currentTrim)>=0);
+        e.obj.visible=(!e.trims||e.trims.indexOf(currentTrim)>=0);
       });
     }
     window.setTrim=function(code){currentTrim=code;applyTrim()};
@@ -201,23 +201,34 @@ struct CarModelWebView: UIViewRepresentable {
     };
 
     function applyPart(gltf,part){
+      // prims[0] 是 GLB 节点索引（已实测：GLB 无材质、节点数>mesh数）。
+      // three r128 associations 格式 {type:'nodes',index}，挂在节点对象上；
+      // 多 primitive 时节点是 Group，子 mesh 顺序即 primitive 顺序。
       var assoc=gltf.parser.associations;
-      var byMesh={};
+      var byNode={};
       gltf.scene.traverse(function(o){
+        var a=assoc?assoc.get(o):null;
+        if(a&&a.type==='nodes'){
+          var meshes=[];
+          o.traverse(function(c){if(c.isMesh)meshes.push(c)});
+          byNode[a.index]=meshes.map(function(m,i){return {obj:m,prim:i}});
+        }
         if(o.isMesh){
-          var a=assoc.get(o);
-          if(a&&a.meshes!=null){(byMesh[a.meshes]=byMesh[a.meshes]||[]).push(o)}
           var g=o.geometry;
           if(g&&g.attributes&&g.attributes.uv1&&!g.attributes.uv2){
             g.setAttribute('uv2',g.attributes.uv1);
           }
         }
       });
+      var matched=0;
       part.prims.forEach(function(prim){
-        var meshIdx=prim[0],primIdx=prim[1],matIdx=prim[2],trims=prim[3],over=prim[4];
+        var nodeIdx=prim[0],primIdx=prim[1],matIdx=prim[2],trims=prim[3],over=prim[4];
         if(over&&over[currentTrim]!=null)matIdx=over[currentTrim];
-        var objs=byMesh[meshIdx]||[];
-        objs.forEach(function(o){
+        var entries=(byNode[nodeIdx]||[]).filter(function(e){return e.prim===primIdx});
+        if(!entries.length)entries=byNode[nodeIdx]||[];
+        entries.forEach(function(e){
+          matched++;
+          var o=e.obj;
           var base=materialFor(matIdx);
           var mat=base.clone();
           (base.userData.clones=base.userData.clones||[]).push(mat);
@@ -225,19 +236,12 @@ struct CarModelWebView: UIViewRepresentable {
             if(base[f])mat[f]=base[f];
           });
           if(CATALOG.paint.indexOf(matIdx)>=0)paintMats.push(mat);
-          trimMats.push({mat:mat,trims:trims});
-          var groups=o.geometry.groups||[];
-          if(groups.length>1){
-            if(!Array.isArray(o.material)){
-              o.material=groups.map(function(){return materialFor(matIdx)});
-            }
-            if(groups[primIdx])o.material[groups[primIdx].materialIndex]=mat;
-          }else{
-            o.material=mat;
-          }
+          trimMats.push({obj:o,trims:trims});
+          o.material=mat;
           o.castShadow=false;o.receiveShadow=false;
         });
       });
+      if(!matched)post('texerror',0);
       if(currentPaint)window.setPaint(currentPaint);
       applyTrim();
       carGroup.add(gltf.scene);
@@ -253,10 +257,27 @@ struct CarModelWebView: UIViewRepresentable {
       document.body.appendChild(renderer.domElement);
       scene=new THREE.Scene();
       camera=new THREE.PerspectiveCamera(34,window.innerWidth/window.innerHeight,0.1,100);
-      scene.add(new THREE.HemisphereLight(0xdfe8ff,0x2a1c10,0.95));
-      var key=new THREE.DirectionalLight(0xffffff,1.5);key.position.set(4,6,3);scene.add(key);
-      var rim=new THREE.DirectionalLight(0xffa040,0.8);rim.position.set(-5,2.5,-4);scene.add(rim);
-      var fill=new THREE.DirectionalLight(0x88aaff,0.45);fill.position.set(-3,1.5,5);scene.add(fill);
+      scene.add(new THREE.HemisphereLight(0xdfe8ff,0x2a1c10,0.85));
+      var key=new THREE.DirectionalLight(0xffffff,1.35);key.position.set(4,6,3);scene.add(key);
+      var rim=new THREE.DirectionalLight(0xffa040,1.15);rim.position.set(-5,2.5,-4);scene.add(rim);
+      var fill=new THREE.DirectionalLight(0x88aaff,0.5);fill.position.set(-3,1.5,5);scene.add(fill);
+      // 程序化环境贴图：金属/车漆没有 envmap 会发灰发白
+      try{
+        var envScene=new THREE.Scene();
+        envScene.background=new THREE.Color(0x1a1d24);
+        function panel(color,intensity,w,h,x,y,z,rx,ry){
+          var m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),
+            new THREE.MeshBasicMaterial({color:new THREE.Color(color).multiplyScalar(intensity),side:THREE.DoubleSide}));
+          m.position.set(x,y,z);m.rotation.set(rx,ry,0);envScene.add(m);
+        }
+        panel(0xffffff,7,10,4,0,6,0,Math.PI/2,0);        // 顶部柔光箱
+        panel(0xffe2c4,3.2,9,2.2,0,2.2,-7,0,0);          // 后方暖光带
+        panel(0xbcd2ff,2.4,9,2.0,0,2.0,7,0,Math.PI);     // 前方冷光带
+        panel(0xff8c30,2.6,7,1.6,-7,1.6,0,0,Math.PI/2);  // 左侧橙轮廓
+        panel(0xffffff,1.6,7,1.6,7,1.6,0,0,-Math.PI/2);  // 右侧白光
+        var pmrem=new THREE.PMREMGenerator(renderer);
+        scene.environment=pmrem.fromScene(envScene,0.04).texture;
+      }catch(e){}
       // 地面光晕
       var cnv=document.createElement('canvas');cnv.width=cnv.height=256;
       var ctx=cnv.getContext('2d');
@@ -282,12 +303,12 @@ struct CarModelWebView: UIViewRepresentable {
       el.addEventListener('touchmove',function(e){
         if(e.touches.length===1){
           targetAngle+=(e.touches[0].clientX-lastX)*0.011;
-          targetTilt=Math.max(0.08,Math.min(1.05,targetTilt+(e.touches[0].clientY-lastY)*0.005));
+          targetTilt=Math.max(0.03,Math.min(0.9,targetTilt+(e.touches[0].clientY-lastY)*0.005));
           lastX=e.touches[0].clientX;lastY=e.touches[0].clientY;
         }else if(e.touches.length===2){
           var d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,
                            e.touches[0].clientY-e.touches[1].clientY);
-          if(lastPinch>0)targetDist=Math.max(5.6,Math.min(12,targetDist*lastPinch/d));
+          if(lastPinch>0)targetDist=Math.max(4.8,Math.min(12,targetDist*lastPinch/d));
           lastPinch=d;
         }
         e.preventDefault();
@@ -309,8 +330,13 @@ struct CarModelWebView: UIViewRepresentable {
           if(done===total&&!failed){
             var box=new THREE.Box3().setFromObject(carGroup);
             var center=box.getCenter(new THREE.Vector3());
+            var size=box.getSize(new THREE.Vector3());
             carGroup.position.x=-center.x;carGroup.position.z=-center.z;
             carGroup.position.y=-box.min.y;
+            var aspect=window.innerWidth/window.innerHeight;
+            var fitH=(size.y*1.9)/(2*Math.tan(camera.fov*Math.PI/360));
+            var fitW=(Math.max(size.x,size.z)*1.28)/(2*Math.tan(camera.fov*Math.PI/360)*aspect);
+            dist=targetDist=Math.max(fitH,fitW,5.2);
             post('ready');
           }
         },undefined,function(){
@@ -327,9 +353,9 @@ struct CarModelWebView: UIViewRepresentable {
       tilt+=(targetTilt-tilt)*0.12;
       dist+=(targetDist-dist)*0.12;
       camera.position.set(Math.sin(angle)*Math.cos(tilt)*dist,
-                          Math.sin(tilt)*dist+0.55,
+                          Math.sin(tilt)*dist+0.45,
                           Math.cos(angle)*Math.cos(tilt)*dist);
-      camera.lookAt(0,0.62,0);
+      camera.lookAt(0,0.55,0);
       renderer.render(scene,camera);
     }
     </script></body></html>
