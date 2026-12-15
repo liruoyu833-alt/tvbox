@@ -163,12 +163,15 @@ struct CarModelWebView: UIViewRepresentable {
         if(!slot)return;
         var t=CATALOG.textures[slot.index];if(!t)return;
         var url='lynkcar://app/'+t.file;
+        var texDone=false;
+        setTimeout(function(){if(!texDone){texDone=true;post('texerror',0)}},15000);
         new THREE.TextureLoader().load(url,function(tx){
+          if(texDone)return;texDone=true;
           tx.flipY=false;tx.wrapS=tx.wrapT=THREE.RepeatWrapping;
           if(srgb)tx.encoding=THREE.sRGBEncoding;
           m[field]=tx;m.needsUpdate=true;
           (m.userData.clones||[]).forEach(function(c){c[field]=tx;c.needsUpdate=true});
-        },undefined,function(){post('texerror',0)});
+        },undefined,function(){if(!texDone){texDone=true;post('texerror',0)}});
       }
       tex(p.baseColorTexture,'map',true);
       tex(def.normalTexture,'normalMap',false);
@@ -322,27 +325,38 @@ struct CarModelWebView: UIViewRepresentable {
       var parts=CATALOG.parts.slice().sort(function(a,b){
         return (a.role==='cabin'?1:0)-(b.role==='cabin'?1:0);
       });
-      var total=parts.length,done=0,failed=false;
+      var total=parts.length,done=0,loaded=0,finished=false;
+      function finish(){
+        if(finished)return;finished=true;
+        post('progress',1);
+        if(!loaded){post('error');return}
+        var box=new THREE.Box3().setFromObject(carGroup);
+        var center=box.getCenter(new THREE.Vector3());
+        var size=box.getSize(new THREE.Vector3());
+        carGroup.position.x=-center.x;carGroup.position.z=-center.z;
+        carGroup.position.y=-box.min.y;
+        var aspect=window.innerWidth/window.innerHeight;
+        var fitH=(size.y*1.9)/(2*Math.tan(camera.fov*Math.PI/360));
+        var fitW=(Math.max(size.x,size.z)*1.28)/(2*Math.tan(camera.fov*Math.PI/360)*aspect);
+        dist=targetDist=Math.max(fitH,fitW,5.2);
+        post('ready');
+      }
+      // 全局兜底：无论如何 25 秒后显示已加载部分，绝不无限卡进度
+      setTimeout(finish,25000);
       parts.forEach(function(part){
+        var settled=false;
+        function settle(ok){
+          if(settled)return;settled=true;
+          if(ok)loaded++;
+          done++;post('progress',done/total);
+          if(done===total)finish();
+        }
+        // 单部件 15 秒超时跳过（内饰等失败不阻塞整车）；迟到部件仍补上
+        setTimeout(function(){settle(false)},15000);
         loader.load('lynkcar://app/'+part.file,function(gltf){
           applyPart(gltf,part);
-          done++;post('progress',done/total);
-          if(done===total&&!failed){
-            var box=new THREE.Box3().setFromObject(carGroup);
-            var center=box.getCenter(new THREE.Vector3());
-            var size=box.getSize(new THREE.Vector3());
-            carGroup.position.x=-center.x;carGroup.position.z=-center.z;
-            carGroup.position.y=-box.min.y;
-            var aspect=window.innerWidth/window.innerHeight;
-            var fitH=(size.y*1.9)/(2*Math.tan(camera.fov*Math.PI/360));
-            var fitW=(Math.max(size.x,size.z)*1.28)/(2*Math.tan(camera.fov*Math.PI/360)*aspect);
-            dist=targetDist=Math.max(fitH,fitW,5.2);
-            post('ready');
-          }
-        },undefined,function(){
-          if(part.role!=='cabin'&&!failed){failed=true;post('error')}
-          done++;post('progress',done/total);
-        });
+          settle(true);
+        },undefined,function(){settle(false)});
       });
       animate();
     }
@@ -368,6 +382,13 @@ final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
         "https://activity-oss-prod.oss-cn-hangzhou.aliyuncs.com/lynkco-hall-web/v17/"
     private var tasks: [ObjectIdentifier: URLSessionDataTask] = [:]
     private let lock = NSLock()
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        return URLSession(configuration: config)
+    }()
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let url = task.request.url else {
@@ -385,11 +406,12 @@ final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         let key = ObjectIdentifier(task as AnyObject)
-        let download = URLSession.shared.dataTask(with: remote) { [weak self] data, _, error in
+        let download = Self.session.dataTask(with: remote) { [weak self] data, response, error in
             self?.lock.lock()
             self?.tasks.removeValue(forKey: key)
             self?.lock.unlock()
-            if let data, !data.isEmpty, error == nil {
+            let statusOK = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+            if let data, !data.isEmpty, error == nil, statusOK {
                 try? FileManager.default.createDirectory(
                     at: cacheFile.deletingLastPathComponent(),
                     withIntermediateDirectories: true)
