@@ -4,8 +4,10 @@ import Charts
 import MapKit
 import CoreLocation
 
-// v0.4：橙色液态玻璃四栏 UI 不变，车辆页接真实车况（LynkAPIClient）。
+// v0.6：官方 3D 车模（WKWebView + three.js）+ 小八式功能界面。
+// 橙色液态玻璃四栏 UI 不变，车辆页接真实车况（LynkAPIClient）。
 // 未登录或未填 GRIC 签名密钥时显示演示数据并提示；行程/用油图表仍为演示。
+// 控车动作仍为第二阶段占位（动作码按小八车控清单预留）。
 
 struct ContentView: View {
     @State private var status: VehicleStatus = .demo
@@ -23,6 +25,12 @@ struct ContentView: View {
     @State private var isRefreshing = false
     @State private var warmCabin = false
     @State private var sentryMode = false
+    @State private var carPaint: CarPaint = CarPaint.all[1]
+    @State private var carTrim: CarTrim = CarTrim.all[0]
+    @State private var carModelProgress: Double = 0
+    @State private var carModelReady = false
+    @State private var carModelFailed = false
+    @State private var showWidgetInfo = false
     @StateObject private var motion = MotionTilt()
 
     enum Tab: String, CaseIterable {
@@ -88,6 +96,10 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showClimate) {
             ClimateView()
+                .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showWidgetInfo) {
+            WidgetInfoView()
                 .preferredColorScheme(.dark)
         }
         .alert("提示", isPresented: Binding(
@@ -273,6 +285,10 @@ struct ContentView: View {
 
             heroSection
 
+            if heroMode == .model3D && !carModelFailed {
+                paintTrimRow
+            }
+
             HStack(spacing: 10) {
                 statusChip(status.doorsLocked == true ? "已锁车" : "未锁车",
                            dot: status.doorsLocked == true ? green : .red)
@@ -301,19 +317,39 @@ struct ContentView: View {
     private var heroSection: some View {
         ZStack {
             if heroMode == .model3D {
-                Car3DView(angle: $carAngle)
-                    .gesture(
-                        DragGesture(minimumDistance: 2)
-                            .onChanged { value in
-                                isDraggingCar = true
-                                carAngle += Double(value.translation.width - lastDragX) * 0.012
-                                lastDragX = value.translation.width
+                if carModelFailed {
+                    // 官方车模加载失败（无网/CDN 不通）回退程序化车模
+                    Car3DView(angle: $carAngle)
+                        .gesture(
+                            DragGesture(minimumDistance: 2)
+                                .onChanged { value in
+                                    isDraggingCar = true
+                                    carAngle += Double(value.translation.width - lastDragX) * 0.012
+                                    lastDragX = value.translation.width
+                                }
+                                .onEnded { _ in
+                                    isDraggingCar = false
+                                    lastDragX = 0
+                                }
+                        )
+                } else {
+                    ZStack {
+                        CarModelWebView(paint: $carPaint, trim: $carTrim,
+                                        onProgress: { carModelProgress = $0 },
+                                        onReady: { carModelReady = true },
+                                        onFailure: { carModelFailed = true })
+                        if !carModelReady {
+                            VStack(spacing: 8) {
+                                ProgressView(value: carModelProgress)
+                                    .tint(green)
+                                    .frame(width: 150)
+                                Text("官方车模加载中 \(Int(carModelProgress * 100))% · 首次约 32 MB")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.65))
                             }
-                            .onEnded { _ in
-                                isDraggingCar = false
-                                lastDragX = 0
-                            }
-                    )
+                        }
+                    }
+                }
             } else {
                 photoHero
                     .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
@@ -325,6 +361,49 @@ struct ContentView: View {
             }
         }
         .frame(height: 238)
+    }
+
+    private var paintTrimRow: some View {
+        HStack(spacing: 10) {
+            Menu {
+                ForEach(CarTrim.all) { trim in
+                    Button {
+                        carTrim = trim
+                    } label: {
+                        Label(trim.name, systemImage: trim == carTrim ? "checkmark" : "car.side")
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(carTrim.name).font(.caption.bold()).lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2.bold())
+                }
+                .foregroundStyle(.white.opacity(0.9))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .glassSurface(radius: 18, interactive: true)
+            }
+            Spacer()
+            Text(carPaint.name)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.7))
+            HStack(spacing: 7) {
+                ForEach(CarPaint.all) { paint in
+                    Button { carPaint = paint } label: {
+                        Circle()
+                            .fill(paint.color)
+                            .frame(width: 20, height: 20)
+                            .overlay(Circle().strokeBorder(
+                                paint == carPaint ? green : .white.opacity(0.35),
+                                lineWidth: paint == carPaint ? 2.5 : 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .glassSurface(radius: 18, interactive: true)
+        }
     }
 
     private static let heroImage: UIImage? = {
@@ -965,15 +1044,9 @@ struct ContentView: View {
         pageScroll {
             pageTitle("功能")
             accountCard
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
-                      spacing: 12) {
-                functionTile("远程启动", "power.circle.fill") { phase2("远程启动") }
-                functionTile("车内温控", "thermometer.sun.fill") { showClimate = true }
-                functionTile("座椅加热", "carseat.right.fill") { phase2("座椅加热") }
-                functionTile("预约出行", "calendar.badge.clock") { phase2("预约出行") }
-                functionTile("车辆定位", "location.fill") { tab = .vehicle }
-                functionTile("刷新车况", "arrow.clockwise") { Task { await refresh() } }
-            }
+            remoteControlCard
+            statusDetailCard
+            serviceGrid
             vehicleInfoCard
             settingsEntryCard
             Text(isDemo ? "个人自用 · 凭据只存本机 · 当前为演示数据" : "个人自用 · 凭据只存本机 · 车辆页为真实车况")
@@ -981,6 +1054,99 @@ struct ContentView: View {
                 .foregroundStyle(.white.opacity(0.45))
                 .frame(maxWidth: .infinity)
                 .padding(.top, 4)
+        }
+    }
+
+    // 远程控车网格（动作码按小八车控清单预留，第二阶段接通）
+    private var remoteControlCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("远程控车", systemImage: "key.radiowaves.forward.fill")
+                    .font(.subheadline.bold())
+                Spacer()
+                Text(status.doorsLocked == true ? "已锁车" : "未锁车")
+                    .font(.caption)
+                    .foregroundStyle(status.doorsLocked == true ? green : .red)
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4),
+                      spacing: 16) {
+                controlItem("锁车", "lock.fill") { phase2("锁车") }
+                controlItem("解锁", "lock.open.fill") { phase2("解锁") }
+                controlItem("远程启动", "power.circle.fill") { phase2("远程启动") }
+                controlItem("熄火", "power") { phase2("熄火") }
+                controlItem("空调", "thermometer.sun.fill") { showClimate = true }
+                controlItem("车窗", "macwindow") { phase2("车窗控制") }
+                controlItem("天窗", "sunroof.open") { phase2("天窗控制") }
+                controlItem("后备箱", "car.side.rear.open") { phase2("后备箱控制") }
+                controlItem("鸣笛", "megaphone.fill") { phase2("鸣笛寻车") }
+                controlItem("闪灯", "lightbulb.fill") { phase2("闪灯寻车") }
+                controlItem("座椅加热", "carseat.right.fill") { phase2("座椅加热") }
+                controlItem("方向盘加热", "steeringwheel") { phase2("方向盘加热") }
+                controlItem("遮阳帘", "blinds.horizontal.closed") { phase2("遮阳帘控制") }
+                controlItem("通风", "wind") { phase2("座椅通风") }
+                controlItem("除霜", "snowflake") { phase2("前挡除霜") }
+                controlItem("哨兵", "shield.lefthalf.filled") { phase2("哨兵模式") }
+            }
+            Text("燃油 03 开远程空调需先启动发动机；控车在第二阶段接通。")
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.55))
+        }
+        .padding(16)
+        .glassSurface(radius: 26)
+    }
+
+    // 车况详情：门窗/胎压数值/发动机（数据走现有真实/演示逻辑）
+    private var statusDetailCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("车况详情").font(.subheadline.bold())
+            infoRow("发动机", status.engineRunning == true ? "运行中" : "已熄火")
+            infoRow("四门", doorWindowText(status.doorOpen, openWord: "开", closedWord: "关"))
+            infoRow("四车窗", doorWindowText(status.windowOpen, openWord: "开", closedWord: "关"))
+            infoRow("尾门 / 前盖 / 天窗",
+                    "\(openText(status.trunkOpen)) / \(openText(status.hoodOpen)) / \(openText(status.sunroofOpen))")
+            infoRow("胎压 kPa", tireKpaText)
+            infoRow("平均油耗", status.avgFuelConsumption.map { String(format: "%.1f L/100km", $0) } ?? "--")
+            infoRow("今日里程", status.todayKm.map { String(format: "%.1f km", $0) } ?? "--")
+        }
+        .padding(16)
+        .glassSurface(radius: 26)
+    }
+
+    private func openText(_ value: Bool?) -> String {
+        value == nil ? "--" : (value! ? "开" : "关")
+    }
+
+    private func doorWindowText(_ values: [Bool], openWord: String, closedWord: String) -> String {
+        guard values.count == 4 else { return "--" }
+        let labels = ["主驾", "副驾", "左后", "右后"]
+        let open = zip(labels, values).filter { $0.1 }.map { $0.0 }
+        return open.isEmpty ? "全部\(closedWord)" : open.joined(separator: "、") + openWord
+    }
+
+    private var tireKpaText: String {
+        if status.tirePressureKpa.count == 4 {
+            return status.tirePressureKpa.map(String.init).joined(separator: " / ")
+        }
+        if status.tireWarning.count == 4 {
+            return status.tireWarning.contains(true) ? "有报警（接口无数值）" : "正常（接口无数值）"
+        }
+        return "--"
+    }
+
+    // 服务入口（小八功能矩阵：围栏/定时/轨迹/统计/小组件/数字钥匙）
+    private var serviceGrid: some View {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                  spacing: 12) {
+            functionTile("电子围栏", "location.circle.fill") { phase2("电子围栏") }
+            functionTile("定时任务", "clock.badge.checkmark.fill") { phase2("定时任务") }
+            functionTile("行程轨迹", "point.topleft.down.to.point.bottomright.curvepath") { tab = .trips }
+            functionTile("油耗统计", "chart.bar.fill") { tab = .fuel }
+            functionTile("车辆定位", "location.fill") { tab = .vehicle }
+            functionTile("预约出行", "calendar.badge.clock") { phase2("预约出行") }
+            functionTile("桌面小组件", "square.grid.2x2.fill") { showWidgetInfo = true }
+            functionTile("数字钥匙", "key.fill") { phase2("蓝牙数字钥匙") }
+            functionTile("健康诊断", "stethoscope") { phase2("健康诊断") }
+            functionTile("刷新车况", "arrow.clockwise") { Task { await refresh() } }
         }
     }
 
@@ -1061,6 +1227,36 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .glassSurface(radius: 26, interactive: true)
+    }
+}
+
+// MARK: - 小组件说明
+
+struct WidgetInfoView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Label("桌面小组件", systemImage: "square.grid.2x2.fill")
+                        .font(.title3.bold())
+                    Text("计划提供三种小组件：续航油量、快捷控车（锁车/空调）、车辆位置。")
+                    Text("小组件需要单独的 Widget Extension 目标和 App Group 共享车况数据，云端打包脚本也要跟着改，排在控车接通之后做。")
+                    Text("在此之前，可以把本 App 放到主屏幕第一页，打开即自动刷新车况。")
+                }
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
+            }
+            .navigationTitle("小组件")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
     }
 }
 

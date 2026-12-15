@@ -15,6 +15,8 @@
 		A10000000000000000000006 /* LynkAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000006 /* LynkAPIClient.swift */; };
 		A10000000000000000000007 /* Car3DView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000007 /* Car3DView.swift */; };
 		A10000000000000000000008 /* HeroImageData.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000008 /* HeroImageData.swift */; };
+		A10000000000000000000009 /* CarModelWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000009 /* CarModelWebView.swift */; };
+		A10000000000000000000011 /* CarModelData.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* CarModelData.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -26,6 +28,8 @@
 		B10000000000000000000006 /* LynkAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LynkAPIClient.swift; sourceTree = "<group>"; };
 		B10000000000000000000007 /* Car3DView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Car3DView.swift; sourceTree = "<group>"; };
 		B10000000000000000000008 /* HeroImageData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeroImageData.swift; sourceTree = "<group>"; };
+		B10000000000000000000009 /* CarModelWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarModelWebView.swift; sourceTree = "<group>"; };
+		B10000000000000000000011 /* CarModelData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarModelData.swift; sourceTree = "<group>"; };
 		B10000000000000000000010 /* Lynk03.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Lynk03.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -59,6 +63,8 @@
 				B10000000000000000000006 /* LynkAPIClient.swift */,
 				B10000000000000000000007 /* Car3DView.swift */,
 				B10000000000000000000008 /* HeroImageData.swift */,
+				B10000000000000000000009 /* CarModelWebView.swift */,
+				B10000000000000000000011 /* CarModelData.swift */,
 			);
 			path = Lynk03;
 			sourceTree = "<group>";
@@ -147,6 +153,8 @@
 				A10000000000000000000006 /* LynkAPIClient.swift in Sources */,
 				A10000000000000000000007 /* Car3DView.swift in Sources */,
 				A10000000000000000000008 /* HeroImageData.swift in Sources */,
+				A10000000000000000000009 /* CarModelWebView.swift in Sources */,
+				A10000000000000000000011 /* CarModelData.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -177,7 +185,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "领克03";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -189,7 +197,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.5.0;
+				MARKETING_VERSION = 0.6.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.zhi.lynk03;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -202,7 +210,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "领克03";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -214,7 +222,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.5.0;
+				MARKETING_VERSION = 0.6.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.zhi.lynk03;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
