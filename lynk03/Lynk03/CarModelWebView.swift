@@ -3,6 +3,8 @@ import WebKit
 import CryptoKit
 
 // v0.6：2023 款领克 03 官方 3D 车模（GLB 部件 + 目录材质）。
+// v0.6.3：贴图按文件去重（JS + 原生双层）、迟到贴图/部件照常应用并重新居中、
+// 原生下载超时放宽（request 30 秒 / resource 180 秒）。
 // WKWebView + three.js（CDN，jsdelivr 优先、unpkg 回退）渲染，
 // 支持拖动旋转、自动旋转、7 种车漆与配置切换。
 // 官方 OSS 无 CORS 头，GLB/贴图经自定义 scheme 由原生层下载并缓存到
@@ -143,6 +145,33 @@ struct CarModelWebView: UIViewRepresentable {
     var targetAngle=-0.65,angle=-0.65,tilt=0.17,targetTilt=0.17,dist=7.2,targetDist=7.2;
     var dragging=false,lastX=0,lastY=0,lastPinch=0,autoSpin=true,spinTimer=null;
     var currentTrim=CATALOG.trim,currentPaint=null;
+    var carFinished=false,carFailed=false,userInteracted=false;
+
+    // v0.6.3 贴图去重：171 个材质共引用贴图 172 次、唯一文件只有 47 张
+    // （如 INT_AO.jpg 被引用 28 次）。按 file 缓存，同一文件只发一次请求，
+    // 多个材质共享同一 Texture 对象；迟到贴图照常应用，不再超时丢弃。
+    // 已核对目录：同一文件不会同时用作 sRGB 与线性贴图，encoding 取首次请求者即可。
+    var texCache={};
+    function loadTexture(file,srgb,apply){
+      var entry=texCache[file];
+      if(entry){
+        if(entry.tex)apply(entry.tex);
+        else if(!entry.failed)entry.waiters.push(apply);
+        return;
+      }
+      entry={tex:null,failed:false,waiters:[apply]};
+      texCache[file]=entry;
+      new THREE.TextureLoader().load('lynkcar://app/'+file,function(tx){
+        tx.flipY=false;tx.wrapS=tx.wrapT=THREE.RepeatWrapping;
+        if(srgb)tx.encoding=THREE.sRGBEncoding;
+        entry.tex=tx;
+        var ws=entry.waiters;entry.waiters=[];
+        ws.forEach(function(w){w(tx)});
+      },undefined,function(){
+        entry.failed=true;entry.waiters=[];
+        post('texerror',0);
+      });
+    }
 
     function makeMaterial(def,isPaint){
       var p=def.pbrMetallicRoughness||{};
@@ -162,16 +191,10 @@ struct CarModelWebView: UIViewRepresentable {
       function tex(slot,field,srgb){
         if(!slot)return;
         var t=CATALOG.textures[slot.index];if(!t)return;
-        var url='lynkcar://app/'+t.file;
-        var texDone=false;
-        setTimeout(function(){if(!texDone){texDone=true;post('texerror',0)}},15000);
-        new THREE.TextureLoader().load(url,function(tx){
-          if(texDone)return;texDone=true;
-          tx.flipY=false;tx.wrapS=tx.wrapT=THREE.RepeatWrapping;
-          if(srgb)tx.encoding=THREE.sRGBEncoding;
+        loadTexture(t.file,srgb,function(tx){
           m[field]=tx;m.needsUpdate=true;
           (m.userData.clones||[]).forEach(function(c){c[field]=tx;c.needsUpdate=true});
-        },undefined,function(){if(!texDone){texDone=true;post('texerror',0)}});
+        });
       }
       tex(p.baseColorTexture,'map',true);
       tex(def.normalTexture,'normalMap',false);
@@ -250,6 +273,24 @@ struct CarModelWebView: UIViewRepresentable {
       carGroup.add(gltf.scene);
     }
 
+    // 按当前已加载部件的包围盒把车居中落到地面；recalcDist 为真时同时
+    // 重算相机距离。迟到部件（25 秒兜底后才到）会改变包围盒，必须重新
+    // 居中；但用户已拖动/缩放过时只重算位置、不动 dist 和角度，
+    // 避免把用户的视角打回去。
+    function frameCar(recalcDist){
+      var box=new THREE.Box3().setFromObject(carGroup);
+      if(box.isEmpty())return;
+      var center=box.getCenter(new THREE.Vector3());
+      var size=box.getSize(new THREE.Vector3());
+      carGroup.position.x=-center.x;carGroup.position.z=-center.z;
+      carGroup.position.y=-box.min.y;
+      if(!recalcDist)return;
+      var aspect=window.innerWidth/window.innerHeight;
+      var fitH=(size.y*1.9)/(2*Math.tan(camera.fov*Math.PI/360));
+      var fitW=(Math.max(size.x,size.z)*1.28)/(2*Math.tan(camera.fov*Math.PI/360)*aspect);
+      dist=targetDist=Math.max(fitH,fitW,5.2);
+    }
+
     function init(){
       renderer=new THREE.WebGLRenderer({antialias:true,alpha:true});
       renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
@@ -304,6 +345,7 @@ struct CarModelWebView: UIViewRepresentable {
         e.preventDefault();
       },{passive:false});
       el.addEventListener('touchmove',function(e){
+        userInteracted=true;
         if(e.touches.length===1){
           targetAngle+=(e.touches[0].clientX-lastX)*0.011;
           targetTilt=Math.max(0.03,Math.min(0.9,targetTilt+(e.touches[0].clientY-lastY)*0.005));
@@ -325,20 +367,12 @@ struct CarModelWebView: UIViewRepresentable {
       var parts=CATALOG.parts.slice().sort(function(a,b){
         return (a.role==='cabin'?1:0)-(b.role==='cabin'?1:0);
       });
-      var total=parts.length,done=0,loaded=0,finished=false;
+      var total=parts.length,done=0,loaded=0;
       function finish(){
-        if(finished)return;finished=true;
+        if(carFinished)return;carFinished=true;
         post('progress',1);
-        if(!loaded){post('error');return}
-        var box=new THREE.Box3().setFromObject(carGroup);
-        var center=box.getCenter(new THREE.Vector3());
-        var size=box.getSize(new THREE.Vector3());
-        carGroup.position.x=-center.x;carGroup.position.z=-center.z;
-        carGroup.position.y=-box.min.y;
-        var aspect=window.innerWidth/window.innerHeight;
-        var fitH=(size.y*1.9)/(2*Math.tan(camera.fov*Math.PI/360));
-        var fitW=(Math.max(size.x,size.z)*1.28)/(2*Math.tan(camera.fov*Math.PI/360)*aspect);
-        dist=targetDist=Math.max(fitH,fitW,5.2);
+        if(!loaded){carFailed=true;post('error');return}
+        frameCar(true);
         post('ready');
       }
       // 全局兜底：无论如何 25 秒后显示已加载部分，绝不无限卡进度
@@ -348,13 +382,17 @@ struct CarModelWebView: UIViewRepresentable {
         function settle(ok){
           if(settled)return;settled=true;
           if(ok)loaded++;
-          done++;post('progress',done/total);
+          done++;
+          if(!carFinished)post('progress',done/total);
           if(done===total)finish();
         }
         // 单部件 15 秒超时跳过（内饰等失败不阻塞整车）；迟到部件仍补上
         setTimeout(function(){settle(false)},15000);
         loader.load('lynkcar://app/'+part.file,function(gltf){
           applyPart(gltf,part);
+          // 兜底 finish 后才到的部件：包围盒变了，重新居中；
+          // 用户已交互则只动位置、不重置距离与角度
+          if(carFinished&&!carFailed)frameCar(!userInteracted);
           settle(true);
         },undefined,function(){settle(false)});
       });
@@ -377,15 +415,30 @@ struct CarModelWebView: UIViewRepresentable {
 }
 
 /// lynkcar://app/<官方 OSS 相对路径> → 原生下载 + 磁盘缓存后回给 WebView。
+/// v0.6.3：同一 path 的并发请求只发一个下载，完成后回给所有等待者
+/// （JS 层已按文件去重贴图，这里再兜一层，避免并发重复下载同一文件）。
 final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
     private static let ossBase =
         "https://activity-oss-prod.oss-cn-hangzhou.aliyuncs.com/lynkco-hall-web/v17/"
-    private var tasks: [ObjectIdentifier: URLSessionDataTask] = [:]
+
+    private struct Waiter {
+        let task: WKURLSchemeTask
+        let url: URL
+    }
+    private final class InFlight {
+        var waiters: [ObjectIdentifier: Waiter] = [:]
+        var download: URLSessionDataTask?
+    }
+    /// path → 进行中的下载；taskPath 反查等待者属于哪个 path（stop 时用）。
+    private var inFlight: [String: InFlight] = [:]
+    private var taskPath: [ObjectIdentifier: String] = [:]
     private let lock = NSLock()
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
+        // EXT 部件约 8.9 MB，慢网下旧的 resource 30 秒不够；放宽到 180 秒，
+        // request 30 秒为无数据到达的空闲超时，断网仍能较快失败。
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 180
         config.requestCachePolicy = .returnCacheDataElseLoad
         return URLSession(configuration: config)
     }()
@@ -406,25 +459,58 @@ final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         let key = ObjectIdentifier(task as AnyObject)
+        lock.lock()
+        if let existing = inFlight[path] {
+            // 已有同 path 下载在飞：只登记等待者，不再重复下载
+            existing.waiters[key] = Waiter(task: task, url: url)
+            taskPath[key] = path
+            lock.unlock()
+            return
+        }
+        let entry = InFlight()
+        entry.waiters[key] = Waiter(task: task, url: url)
+        inFlight[path] = entry
+        taskPath[key] = path
+        // 在锁内建好 download 并挂到 entry 上，避免 stop 在 resume 前
+        // 找不到 download、或完成回调与登记等待者竞态。
         let download = Self.session.dataTask(with: remote) { [weak self] data, response, error in
-            self?.lock.lock()
-            self?.tasks.removeValue(forKey: key)
-            self?.lock.unlock()
+            guard let self else { return }
             let statusOK = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
-            if let data, !data.isEmpty, error == nil, statusOK {
+            let okData = (error == nil && statusOK) ? data.flatMap { $0.isEmpty ? nil : $0 } : nil
+            if let okData {
+                // 先写缓存再摘除 inFlight：期间新来的同 path 请求要么
+                // 加入等待者、要么命中刚写好的缓存，不会再发一次下载。
+                // 即使等待者已全部 stop，缓存照写，下次直接命中。
                 try? FileManager.default.createDirectory(
                     at: cacheFile.deletingLastPathComponent(),
                     withIntermediateDirectories: true)
-                try? data.write(to: cacheFile, options: .atomic)
-                DispatchQueue.main.async { self?.respond(task, url: url, data: data) }
-            } else {
-                DispatchQueue.main.async {
-                    task.didFailWithError(error ?? URLError(.cannotLoadFromNetwork))
+                try? okData.write(to: cacheFile, options: .atomic)
+            }
+            self.lock.lock()
+            var waiters: [(ObjectIdentifier, Waiter)] = []
+            if self.inFlight[path] === entry {
+                waiters = Array(entry.waiters)
+                self.inFlight.removeValue(forKey: path)
+            }
+            self.lock.unlock()
+            guard !waiters.isEmpty else { return }
+            DispatchQueue.main.async {
+                for (waiterKey, waiter) in waiters {
+                    // stop 与完成回调竞态时，已 stop 的 task 不能再回数据：
+                    // taskPath 还在才算仍在等待（stop 也在主线程，与此处串行）。
+                    self.lock.lock()
+                    let stillWaiting = self.taskPath.removeValue(forKey: waiterKey) == path
+                    self.lock.unlock()
+                    guard stillWaiting else { continue }
+                    if let okData {
+                        self.respond(waiter.task, url: waiter.url, data: okData)
+                    } else {
+                        waiter.task.didFailWithError(error ?? URLError(.cannotLoadFromNetwork))
+                    }
                 }
             }
         }
-        lock.lock()
-        tasks[key] = download
+        entry.download = download
         lock.unlock()
         download.resume()
     }
@@ -432,8 +518,18 @@ final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
         let key = ObjectIdentifier(task as AnyObject)
         lock.lock()
-        tasks.removeValue(forKey: key)?.cancel()
+        var downloadToCancel: URLSessionDataTask?
+        if let path = taskPath.removeValue(forKey: key),
+           let entry = inFlight[path] {
+            entry.waiters.removeValue(forKey: key)
+            if entry.waiters.isEmpty {
+                // 没人等了才取消下载；还有等待者时继续下完回给他们
+                inFlight.removeValue(forKey: path)
+                downloadToCancel = entry.download
+            }
+        }
         lock.unlock()
+        downloadToCancel?.cancel()
     }
 
     private func respond(_ task: WKURLSchemeTask, url: URL, data: Data) {
