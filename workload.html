@@ -230,7 +230,18 @@
     </div>
     <div class="card">
       <h2>导出与导入</h2>
-      <button class="btn ghost" id="exportCsvBtn">导出全部记录（CSV 表格）</button>
+      <label>导出日期范围（不填 = 全部；只导某一天就把开始和结束选同一天）</label>
+      <div class="row">
+        <div><input type="date" id="expFrom"></div>
+        <div><input type="date" id="expTo"></div>
+      </div>
+      <div class="seg" id="expQuickSeg" style="margin-top:10px">
+        <button type="button" data-q="today">今天</button>
+        <button type="button" data-q="week">本周</button>
+        <button type="button" data-q="month">本月</button>
+        <button type="button" data-q="all" class="on">全部</button>
+      </div>
+      <button class="btn ghost" id="exportCsvBtn">导出记录（CSV 表格）</button>
       <button class="btn ghost" id="importLocalBtn">导入本机旧版记录</button>
       <p class="hint">旧版单机页面里录过的数据存在这台手机浏览器里，点上面按钮可一次性导入云端（记为手动补录）。</p>
       <button class="btn danger" id="logoutBtn">退出登录</button>
@@ -1253,10 +1264,45 @@
     v = String(v == null ? '' : v);
     return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
   }
+  $('expQuickSeg').querySelectorAll('button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      $('expQuickSeg').querySelectorAll('button').forEach(function (x) {
+        x.classList.toggle('on', x === b);
+      });
+      var today = parseDate(todayStr()), from = '', to = '';
+      if (b.dataset.q === 'today') {
+        from = to = todayStr();
+      } else if (b.dataset.q === 'week') {
+        var dow = (today.getDay() + 6) % 7;   // 周一为一周开始
+        from = toStr(addDays(today, -dow));
+        to = toStr(addDays(today, 6 - dow));
+      } else if (b.dataset.q === 'month') {
+        from = toStr(new Date(today.getFullYear(), today.getMonth(), 1));
+        to = toStr(new Date(today.getFullYear(), today.getMonth() + 1, 0));
+      }
+      $('expFrom').value = from;
+      $('expTo').value = to;
+    });
+  });
+  ['expFrom', 'expTo'].forEach(function (id) {
+    $(id).addEventListener('change', function () {
+      $('expQuickSeg').querySelectorAll('button').forEach(function (x) {
+        x.classList.remove('on');
+      });
+    });
+  });
   $('exportCsvBtn').addEventListener('click', function () {
-    rest('records', 'select=*&status=eq.done&order=date.asc,created_at.asc&limit=10000')
+    var from = $('expFrom').value, to = $('expTo').value;
+    if (from && to && from > to) { var t = from; from = to; to = t; }
+    var query = 'select=*&status=eq.done&order=date.asc,created_at.asc&limit=10000';
+    if (from) query += '&date=gte.' + from;
+    if (to) query += '&date=lte.' + to;
+    rest('records', query)
       .then(function (rows) {
-        if (!rows || !rows.length) { alert('还没有已完成的记录可导出'); return; }
+        if (!rows || !rows.length) {
+          alert(from || to ? '这个日期范围内没有已完成的记录' : '还没有已完成的记录可导出');
+          return;
+        }
         var lines = ['日期,治疗师,治疗师类型,患者姓名,性别,患者类型,住院科室,手法内容,手法费用,理疗内容,理疗费用,合计,来源'];
         rows.forEach(function (r) {
           lines.push([r.date, r.therapist, resolveRole(r), r.patient_name, r.gender,
@@ -1264,7 +1310,9 @@
             r.ll_item, r.ll_fee, Math.round(((+r.sf_fee || 0) + (+r.ll_fee || 0)) * 100) / 100,
             r.source === 'scan' ? '扫码签到' : '手动补录'].map(csvCell).join(','));
         });
-        download('治疗师工作量_' + todayStr() + '.csv', '\ufeff' + lines.join('\r\n'), 'text/csv;charset=utf-8');
+        var range = from && to ? (from === to ? from : from + '_至_' + to)
+          : (from ? from + '_起' : (to ? '至_' + to : '全部'));
+        download('治疗师工作量_' + range + '.csv', '\ufeff' + lines.join('\r\n'), 'text/csv;charset=utf-8');
       })
       .catch(function (e) { alert('导出失败：' + e.message); });
   });
