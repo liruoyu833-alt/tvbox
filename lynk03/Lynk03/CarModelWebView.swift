@@ -2,14 +2,11 @@ import SwiftUI
 import WebKit
 import CryptoKit
 
-// v0.6：2023 款领克 03 官方 3D 车模（GLB 部件 + 目录材质）。
-// v0.6.3：贴图按文件去重（JS + 原生双层）、迟到贴图/部件照常应用并重新居中、
-// 原生下载超时放宽（request 30 秒 / resource 180 秒）。
-// WKWebView + three.js（CDN，jsdelivr 优先、unpkg 回退）渲染，
-// 支持拖动旋转、自动旋转、7 种车漆与配置切换。
-// 官方 OSS 无 CORS 头，GLB/贴图经自定义 scheme 由原生层下载并缓存到
-// Caches/car3d（首次约 32 MB，之后离线可用）。加载失败时回调上层，
-// 回退到程序化 SceneKit 车模。
+// v0.7：改用用户建模转出的 car03.glb（2.8 MB，仓库 lynk03/car03.glb）。
+// WKWebView + three.js GLTFLoader 渲染，拖动旋转/缩放/自动旋转，
+// 车漆色点改 CarPaint 材质 baseColor。GLB 经自定义 scheme 由原生层
+// 下载并缓存到 Caches/car3d（首次约 2.8 MB，之后离线可用）。
+// 加载失败时回调上层，回退程序化 SceneKit 车模。
 
 struct CarPaint: Identifiable, Equatable {
     let name: String
@@ -118,17 +115,12 @@ struct CarModelWebView: UIViewRepresentable {
         }
     }
 
-    private static var html: String {
-        htmlTemplate.replacingOccurrences(of: "__CATALOG__", with: CarModelData.catalogJSON)
-    }
-
-    private static let htmlTemplate = """
+    private static let html = """
     <!DOCTYPE html><html><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
     <style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent}
     canvas{display:block;touch-action:none}</style></head><body>
     <script>
-    var CATALOG = __CATALOG__;
     function post(type,value){try{window.webkit.messageHandlers.carModel.postMessage({type:type,value:value||0})}catch(e){}}
     function loadScript(urls,done,fail){
       if(!urls.length){fail();return}
@@ -141,150 +133,29 @@ struct CarModelWebView: UIViewRepresentable {
       loadScript(CDNS.map(function(c){return c+'/examples/js/loaders/GLTFLoader.js'}),init,function(){post('error')});
     },function(){post('error')});
 
-    var renderer,scene,camera,carGroup,paintMats=[],trimMats=[];
+    var renderer,scene,camera,carGroup,paintMats=[];
     var targetAngle=-0.65,angle=-0.65,tilt=0.17,targetTilt=0.17,dist=7.2,targetDist=7.2;
     var dragging=false,lastX=0,lastY=0,lastPinch=0,autoSpin=true,spinTimer=null;
-    var currentTrim=CATALOG.trim,currentPaint=null;
-    var carFinished=false,carFailed=false,userInteracted=false;
+    var currentPaint=null,finished=false;
 
-    // v0.6.3 贴图去重：171 个材质共引用贴图 172 次、唯一文件只有 47 张
-    // （如 INT_AO.jpg 被引用 28 次）。按 file 缓存，同一文件只发一次请求，
-    // 多个材质共享同一 Texture 对象；迟到贴图照常应用，不再超时丢弃。
-    // 已核对目录：同一文件不会同时用作 sRGB 与线性贴图，encoding 取首次请求者即可。
-    var texCache={};
-    function loadTexture(file,srgb,apply){
-      var entry=texCache[file];
-      if(entry){
-        if(entry.tex)apply(entry.tex);
-        else if(!entry.failed)entry.waiters.push(apply);
-        return;
-      }
-      entry={tex:null,failed:false,waiters:[apply]};
-      texCache[file]=entry;
-      new THREE.TextureLoader().load('lynkcar://app/'+file,function(tx){
-        tx.flipY=false;tx.wrapS=tx.wrapT=THREE.RepeatWrapping;
-        if(srgb)tx.encoding=THREE.sRGBEncoding;
-        entry.tex=tx;
-        var ws=entry.waiters;entry.waiters=[];
-        ws.forEach(function(w){w(tx)});
-      },undefined,function(){
-        entry.failed=true;entry.waiters=[];
-        post('texerror',0);
-      });
-    }
-
-    function makeMaterial(def,isPaint){
-      var p=def.pbrMetallicRoughness||{};
-      var m=new THREE.MeshPhysicalMaterial({
-        metalness:(p.metallicFactor!=null?p.metallicFactor:1),
-        roughness:(p.roughnessFactor!=null?p.roughnessFactor:1)
-      });
-      var bc=p.baseColorFactor||[1,1,1,1];
-      m.color.setRGB(bc[0],bc[1],bc[2]);
-      if(bc[3]<1){m.transparent=true;m.opacity=bc[3]}
-      if(def.alphaMode==='BLEND'){m.transparent=true}
-      if(def.alphaCutoff!=null){m.alphaTest=def.alphaCutoff}
-      if(def.doubleSided){m.side=THREE.DoubleSide}
-      if(def.emissiveFactor){m.emissive.setRGB(def.emissiveFactor[0],def.emissiveFactor[1],def.emissiveFactor[2])}
-      var cc=def.extensions&&def.extensions.KHR_materials_clearcoat;
-      if(cc){m.clearcoat=cc.clearcoatFactor||0;m.clearcoatRoughness=cc.clearcoatRoughnessFactor||0}
-      function tex(slot,field,srgb){
-        if(!slot)return;
-        var t=CATALOG.textures[slot.index];if(!t)return;
-        loadTexture(t.file,srgb,function(tx){
-          m[field]=tx;m.needsUpdate=true;
-          (m.userData.clones||[]).forEach(function(c){c[field]=tx;c.needsUpdate=true});
-        });
-      }
-      tex(p.baseColorTexture,'map',true);
-      tex(def.normalTexture,'normalMap',false);
-      m.aoMapIntensity=0.75;tex(def.occlusionTexture,'aoMap',false);
-      tex(def.emissiveTexture,'emissiveMap',true);
-      if(isPaint)paintMats.push(m);
-      return m;
-    }
-    var baseMats=null;
-    function materialFor(index){
-      if(!baseMats){
-        baseMats=CATALOG.materials.map(function(def,i){
-          return makeMaterial(def,CATALOG.paint.indexOf(i)>=0);
-        });
-      }
-      return baseMats[index];
-    }
-    function applyTrim(){
-      trimMats.forEach(function(e){
-        e.obj.visible=(!e.trims||e.trims.indexOf(currentTrim)>=0);
-      });
-    }
-    window.setTrim=function(code){currentTrim=code;applyTrim()};
+    window.setTrim=function(code){};
     window.setPaint=function(hex){
       currentPaint=hex;
       paintMats.forEach(function(m){
         m.color.set(hex).convertSRGBToLinear();
-        m.metalness=0.55;m.roughness=0.32;m.clearcoat=1;m.clearcoatRoughness=0.03;
+        m.metalness=0.55;m.roughness=0.32;
+        if('clearcoat' in m){m.clearcoat=1;m.clearcoatRoughness=0.03}
+        m.needsUpdate=true;
       });
     };
 
-    function applyPart(gltf,part){
-      // prims[0] 是 GLB 节点索引（已实测：GLB 无材质、节点数>mesh数）。
-      // three r128 associations 格式 {type:'nodes',index}，挂在节点对象上；
-      // 多 primitive 时节点是 Group，子 mesh 顺序即 primitive 顺序。
-      var assoc=gltf.parser.associations;
-      var byNode={};
-      gltf.scene.traverse(function(o){
-        var a=assoc?assoc.get(o):null;
-        if(a&&a.type==='nodes'){
-          var meshes=[];
-          o.traverse(function(c){if(c.isMesh)meshes.push(c)});
-          byNode[a.index]=meshes.map(function(m,i){return {obj:m,prim:i}});
-        }
-        if(o.isMesh){
-          var g=o.geometry;
-          if(g&&g.attributes&&g.attributes.uv1&&!g.attributes.uv2){
-            g.setAttribute('uv2',g.attributes.uv1);
-          }
-        }
-      });
-      var matched=0;
-      part.prims.forEach(function(prim){
-        var nodeIdx=prim[0],primIdx=prim[1],matIdx=prim[2],trims=prim[3],over=prim[4];
-        if(over&&over[currentTrim]!=null)matIdx=over[currentTrim];
-        var entries=(byNode[nodeIdx]||[]).filter(function(e){return e.prim===primIdx});
-        if(!entries.length)entries=byNode[nodeIdx]||[];
-        entries.forEach(function(e){
-          matched++;
-          var o=e.obj;
-          var base=materialFor(matIdx);
-          var mat=base.clone();
-          (base.userData.clones=base.userData.clones||[]).push(mat);
-          ['map','normalMap','aoMap','emissiveMap'].forEach(function(f){
-            if(base[f])mat[f]=base[f];
-          });
-          if(CATALOG.paint.indexOf(matIdx)>=0)paintMats.push(mat);
-          trimMats.push({obj:o,trims:trims});
-          o.material=mat;
-          o.castShadow=false;o.receiveShadow=false;
-        });
-      });
-      if(!matched)post('texerror',0);
-      if(currentPaint)window.setPaint(currentPaint);
-      applyTrim();
-      carGroup.add(gltf.scene);
-    }
-
-    // 按当前已加载部件的包围盒把车居中落到地面；recalcDist 为真时同时
-    // 重算相机距离。迟到部件（25 秒兜底后才到）会改变包围盒，必须重新
-    // 居中；但用户已拖动/缩放过时只重算位置、不动 dist 和角度，
-    // 避免把用户的视角打回去。
-    function frameCar(recalcDist){
+    function frameCar(){
       var box=new THREE.Box3().setFromObject(carGroup);
       if(box.isEmpty())return;
       var center=box.getCenter(new THREE.Vector3());
       var size=box.getSize(new THREE.Vector3());
       carGroup.position.x=-center.x;carGroup.position.z=-center.z;
       carGroup.position.y=-box.min.y;
-      if(!recalcDist)return;
       var aspect=window.innerWidth/window.innerHeight;
       var fitH=(size.y*1.9)/(2*Math.tan(camera.fov*Math.PI/360));
       var fitW=(Math.max(size.x,size.z)*1.28)/(2*Math.tan(camera.fov*Math.PI/360)*aspect);
@@ -305,7 +176,6 @@ struct CarModelWebView: UIViewRepresentable {
       var key=new THREE.DirectionalLight(0xffffff,1.35);key.position.set(4,6,3);scene.add(key);
       var rim=new THREE.DirectionalLight(0xffa040,1.15);rim.position.set(-5,2.5,-4);scene.add(rim);
       var fill=new THREE.DirectionalLight(0x88aaff,0.5);fill.position.set(-3,1.5,5);scene.add(fill);
-      // 程序化环境贴图：金属/车漆没有 envmap 会发灰发白
       try{
         var envScene=new THREE.Scene();
         envScene.background=new THREE.Color(0x1a1d24);
@@ -314,15 +184,14 @@ struct CarModelWebView: UIViewRepresentable {
             new THREE.MeshBasicMaterial({color:new THREE.Color(color).multiplyScalar(intensity),side:THREE.DoubleSide}));
           m.position.set(x,y,z);m.rotation.set(rx,ry,0);envScene.add(m);
         }
-        panel(0xffffff,7,10,4,0,6,0,Math.PI/2,0);        // 顶部柔光箱
-        panel(0xffe2c4,3.2,9,2.2,0,2.2,-7,0,0);          // 后方暖光带
-        panel(0xbcd2ff,2.4,9,2.0,0,2.0,7,0,Math.PI);     // 前方冷光带
-        panel(0xff8c30,2.6,7,1.6,-7,1.6,0,0,Math.PI/2);  // 左侧橙轮廓
-        panel(0xffffff,1.6,7,1.6,7,1.6,0,0,-Math.PI/2);  // 右侧白光
+        panel(0xffffff,7,10,4,0,6,0,Math.PI/2,0);
+        panel(0xffe2c4,3.2,9,2.2,0,2.2,-7,0,0);
+        panel(0xbcd2ff,2.4,9,2.0,0,2.0,7,0,Math.PI);
+        panel(0xff8c30,2.6,7,1.6,-7,1.6,0,0,Math.PI/2);
+        panel(0xffffff,1.6,7,1.6,7,1.6,0,0,-Math.PI/2);
         var pmrem=new THREE.PMREMGenerator(renderer);
         scene.environment=pmrem.fromScene(envScene,0.04).texture;
       }catch(e){}
-      // 地面光晕
       var cnv=document.createElement('canvas');cnv.width=cnv.height=256;
       var ctx=cnv.getContext('2d');
       var grad=ctx.createRadialGradient(128,128,10,128,128,128);
@@ -345,7 +214,6 @@ struct CarModelWebView: UIViewRepresentable {
         e.preventDefault();
       },{passive:false});
       el.addEventListener('touchmove',function(e){
-        userInteracted=true;
         if(e.touches.length===1){
           targetAngle+=(e.touches[0].clientX-lastX)*0.011;
           targetTilt=Math.max(0.03,Math.min(0.9,targetTilt+(e.touches[0].clientY-lastY)*0.005));
@@ -363,39 +231,26 @@ struct CarModelWebView: UIViewRepresentable {
         spinTimer=setTimeout(function(){autoSpin=true},3500);
       });
 
-      var loader=new THREE.GLTFLoader();
-      var parts=CATALOG.parts.slice().sort(function(a,b){
-        return (a.role==='cabin'?1:0)-(b.role==='cabin'?1:0);
-      });
-      var total=parts.length,done=0,loaded=0;
-      function finish(){
-        if(carFinished)return;carFinished=true;
+      post('progress',0.05);
+      setTimeout(function(){if(!finished)post('error')},30000);
+      new THREE.GLTFLoader().load('lynkcar://app/car03.glb',function(gltf){
+        gltf.scene.traverse(function(o){
+          if(o.isMesh&&o.material){
+            var mats=Array.isArray(o.material)?o.material:[o.material];
+            mats.forEach(function(m){
+              if(m.name==='CarPaint'&&paintMats.indexOf(m)<0)paintMats.push(m);
+            });
+          }
+        });
+        carGroup.add(gltf.scene);
+        if(currentPaint)window.setPaint(currentPaint);
+        frameCar();
+        finished=true;
         post('progress',1);
-        if(!loaded){carFailed=true;post('error');return}
-        frameCar(true);
         post('ready');
-      }
-      // 全局兜底：无论如何 25 秒后显示已加载部分，绝不无限卡进度
-      setTimeout(finish,25000);
-      parts.forEach(function(part){
-        var settled=false;
-        function settle(ok){
-          if(settled)return;settled=true;
-          if(ok)loaded++;
-          done++;
-          if(!carFinished)post('progress',done/total);
-          if(done===total)finish();
-        }
-        // 单部件 15 秒超时跳过（内饰等失败不阻塞整车）；迟到部件仍补上
-        setTimeout(function(){settle(false)},15000);
-        loader.load('lynkcar://app/'+part.file,function(gltf){
-          applyPart(gltf,part);
-          // 兜底 finish 后才到的部件：包围盒变了，重新居中；
-          // 用户已交互则只动位置、不重置距离与角度
-          if(carFinished&&!carFailed)frameCar(!userInteracted);
-          settle(true);
-        },undefined,function(){settle(false)});
-      });
+      },function(ev){
+        if(ev&&ev.total)post('progress',Math.min(0.95,ev.loaded/ev.total));
+      },function(){if(!finished){finished=true;post('error')}});
       animate();
     }
     function animate(){
@@ -414,12 +269,11 @@ struct CarModelWebView: UIViewRepresentable {
     """
 }
 
-/// lynkcar://app/<官方 OSS 相对路径> → 原生下载 + 磁盘缓存后回给 WebView。
-/// v0.6.3：同一 path 的并发请求只发一个下载，完成后回给所有等待者
-/// （JS 层已按文件去重贴图，这里再兜一层，避免并发重复下载同一文件）。
+/// lynkcar://app/car03.glb → 从仓库直链下载 + 磁盘缓存后回给 WebView。
+/// 同一 path 的并发请求只发一个下载，完成后回给所有等待者。
 final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
     private static let ossBase =
-        "https://activity-oss-prod.oss-cn-hangzhou.aliyuncs.com/lynkco-hall-web/v17/"
+        "https://raw.githubusercontent.com/liruoyu833-alt/tvbox/main/lynk03/"
 
     private struct Waiter {
         let task: WKURLSchemeTask
@@ -435,8 +289,7 @@ final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
     private let lock = NSLock()
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
-        // EXT 部件约 8.9 MB，慢网下旧的 resource 30 秒不够；放宽到 180 秒，
-        // request 30 秒为无数据到达的空闲超时，断网仍能较快失败。
+        // car03.glb 约 2.8 MB；request 30 秒为空闲超时，resource 180 秒兜底慢网。
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 180
         config.requestCachePolicy = .returnCacheDataElseLoad

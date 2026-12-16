@@ -318,7 +318,7 @@ struct ContentView: View {
         ZStack {
             if heroMode == .model3D {
                 if carModelFailed {
-                    // 官方车模加载失败（无网/CDN 不通）回退程序化车模
+                    // 车模加载失败（无网/CDN 不通）回退程序化车模
                     Car3DView(angle: $carAngle)
                         .gesture(
                             DragGesture(minimumDistance: 2)
@@ -343,7 +343,7 @@ struct ContentView: View {
                                 ProgressView(value: carModelProgress)
                                     .tint(green)
                                     .frame(width: 150)
-                                Text("官方车模加载中 \(Int(carModelProgress * 100))% · 首次约 32 MB")
+                                Text("车模加载中 \(Int(carModelProgress * 100))% · 首次约 2.8 MB")
                                     .font(.caption2)
                                     .foregroundStyle(.white.opacity(0.65))
                             }
@@ -365,24 +365,11 @@ struct ContentView: View {
 
     private var paintTrimRow: some View {
         HStack(spacing: 10) {
-            Menu {
-                ForEach(CarTrim.all) { trim in
-                    Button {
-                        carTrim = trim
-                    } label: {
-                        Label(trim.name, systemImage: trim == carTrim ? "checkmark" : "car.side")
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(carTrim.name).font(.caption.bold()).lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down").font(.caption2.bold())
-                }
+            Text("2023 款 03").font(.caption.bold()).lineLimit(1)
                 .foregroundStyle(.white.opacity(0.9))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .glassSurface(radius: 18, interactive: true)
-            }
             Spacer()
             Text(carPaint.name)
                 .font(.caption)
