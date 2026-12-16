@@ -67,6 +67,10 @@
   .pend .who { font-size: 16px; font-weight: 600; }
   .pend .when { font-size: 13px; color: #5a6b73; margin-top: 2px; }
   .pend button { padding: 9px 18px; font-size: 14px; font-weight: 600; border: none; border-radius: 10px; background: #0e7c86; color: #fff; cursor: pointer; }
+  .pend .plan { font-size: 13px; color: #177245; margin-top: 3px; line-height: 1.5; }
+  .pend .ops { display: flex; flex-direction: column; gap: 6px; margin-left: 10px; flex-shrink: 0; }
+  .pend .ops button { padding: 8px 14px; white-space: nowrap; }
+  .pend .ops button.alt { background: #fff; color: #0e7c86; border: 1px solid #bcd8db; font-weight: 500; }
   .hint { font-size: 13px; color: #8a9aa1; line-height: 1.6; margin-top: 10px; }
   .link { display: block; text-align: center; margin-top: 14px; font-size: 14px; color: #0e7c86; cursor: pointer; }
   nav.tabs { position: fixed; left: 0; right: 0; bottom: 0; background: #fff; border-top: 1px solid #e2eaed; display: none; padding-bottom: env(safe-area-inset-bottom); }
@@ -512,12 +516,51 @@
 
   /* ---------- 签到待补全 ---------- */
   var pending = [];
+  var lastPlans = {};   // patient_id -> 该患者上次已完成记录（自动带出方案）
+  function pickPlan(rows) {
+    // rows 已按日期倒序；优先同 PT/OT 类型，其次本人做的，再其次最近一条
+    var best = null, bestScore = -1;
+    (rows || []).forEach(function (r) {
+      if (!r.sf_item && !r.ll_item && !+r.sf_fee && !+r.ll_fee) return;
+      var score = 0;
+      if ((myType === 'PT' || myType === 'OT') && r.therapist_type === myType) score += 2;
+      if (r.therapist === myName) score += 1;
+      if (score > bestScore) { bestScore = score; best = r; }
+    });
+    return best;
+  }
+  function planText(p) {
+    var parts = [];
+    if (p.sf_item || +p.sf_fee) parts.push('手法 ' + (p.sf_item || '') + ' ' + money(p.sf_fee));
+    if (p.ll_item || +p.ll_fee) parts.push('理疗 ' + (p.ll_item || '') + ' ' + money(p.ll_fee));
+    return parts.join(' · ') + '（合计 ' + money((+p.sf_fee || 0) + (+p.ll_fee || 0)) + '）';
+  }
   function loadPending() {
     if (!session) return;
     rest('records', 'select=*&status=eq.pending&order=created_at.asc')
       .then(function (rows) {
         pending = rows || [];
         renderPending();
+        // 查这些患者上次的治疗方案，待补全列表直接显示、可一键完成
+        var ids = [];
+        pending.forEach(function (r) {
+          if (r.patient_id && ids.indexOf(r.patient_id) < 0) ids.push(r.patient_id);
+        });
+        if (!ids.length) { lastPlans = {}; return; }
+        return rest('records', 'select=*&status=eq.done&patient_id=in.(' + ids.join(',') +
+          ')&order=date.desc,created_at.desc&limit=300').then(function (done) {
+          var byPatient = {};
+          (done || []).forEach(function (r) {
+            if (!byPatient[r.patient_id]) byPatient[r.patient_id] = [];
+            byPatient[r.patient_id].push(r);
+          });
+          lastPlans = {};
+          Object.keys(byPatient).forEach(function (pid) {
+            var p = pickPlan(byPatient[pid]);
+            if (p) lastPlans[pid] = p;
+          });
+          renderPending();
+        }).catch(function () {});
       })
       .catch(function () {
         $('pendingList').innerHTML = '<div class="empty">加载失败，点下面刷新重试</div>';
@@ -541,14 +584,49 @@
         var t = new Date(r.created_at);
         timeText = ' ' + pad(t.getHours()) + ':' + pad(t.getMinutes());
       }
+      var plan = r.patient_id ? lastPlans[r.patient_id] : null;
+      var planHtml = plan
+        ? '<div class="plan">上次方案：' + esc(planText(plan)) + '</div>' : '';
+      var btns = plan
+        ? '<div class="ops"><button data-quick="' + r.id + '">一键完成</button>' +
+          '<button class="alt" data-complete="' + r.id + '">修改</button></div>'
+        : '<button data-complete="' + r.id + '">补全</button>';
       return '<div class="pend"><div><div class="who">' + esc(r.patient_name) +
         ' <span style="font-size:13px;color:#5a6b73;font-weight:400">' + esc(r.gender || '') +
         ' · ' + typeText + '</span></div>' +
-        '<div class="when">' + fmtDateCN(r.date) + timeText + ' 签到</div></div>' +
-        '<button data-complete="' + r.id + '">补全</button></div>';
+        '<div class="when">' + fmtDateCN(r.date) + timeText + ' 签到</div>' + planHtml + '</div>' +
+        btns + '</div>';
     }).join('');
     $('pendingList').querySelectorAll('[data-complete]').forEach(function (b) {
       b.addEventListener('click', function () { startComplete(b.dataset.complete); });
+    });
+    $('pendingList').querySelectorAll('[data-quick]').forEach(function (b) {
+      b.addEventListener('click', function () { quickComplete(b.dataset.quick); });
+    });
+  }
+  function quickComplete(id) {
+    var r = null;
+    pending.forEach(function (x) { if (x.id === id) r = x; });
+    if (!r || !r.patient_id || !lastPlans[r.patient_id]) return;
+    var p = lastPlans[r.patient_id];
+    if (!confirm(r.patient_name + '\n' + planText(p) + '\n\n按上次方案完成这条记录？')) return;
+    var roleToSave = myType === 'PT/OT'
+      ? (p.therapist_type === 'OT' ? 'OT' : 'PT')
+      : (myType || p.therapist_type || null);
+    api('/rest/v1/records?id=eq.' + id, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        therapist: myName, therapist_type: roleToSave,
+        sf_item: p.sf_item || '', sf_fee: +p.sf_fee || 0,
+        ll_item: p.ll_item || '', ll_fee: +p.ll_fee || 0,
+        status: 'done', completed_by: session.user.id
+      })
+    }).then(function () {
+      showMsg('已按上次方案完成：' + r.patient_name, true);
+      loadPending();
+      refreshDatalists();
+    }).catch(function (e) {
+      showMsg('保存失败：' + e.message, false);
     });
   }
   $('refreshPendBtn').addEventListener('click', loadPending);
@@ -607,6 +685,7 @@
     $('fDept').value = '';
     $('fSfItem').value = ''; $('fSfFee').value = '';
     $('fLlItem').value = ''; $('fLlFee').value = '';
+    $('formHint').textContent = '手动录入的记录会标记“手动补录”，统计时单独计数。正常情况请让患者扫码签到后从上面补全。';
   }
   function startComplete(id) {
     var r = null;
@@ -625,6 +704,17 @@
     $('genderSeg').querySelectorAll('button').forEach(function (b) { b.disabled = true; });
     setType(r.patient_type || '门诊');
     $('fDept').value = r.department || '';
+    var plan = r.patient_id ? lastPlans[r.patient_id] : null;
+    if (plan) {
+      $('fSfItem').value = plan.sf_item || '';
+      $('fSfFee').value = +plan.sf_fee || '';
+      $('fLlItem').value = plan.ll_item || '';
+      $('fLlFee').value = +plan.ll_fee || '';
+      if (myType === 'PT/OT' && (plan.therapist_type === 'PT' || plan.therapist_type === 'OT')) {
+        setRole(plan.therapist_type);
+      }
+      $('formHint').textContent = '已自动带入该患者上次的方案，核对无误直接保存；项目或金额变了，改完再保存。';
+    }
     window.scrollTo(0, document.body.scrollHeight);
   }
   $('cancelEditBtn').addEventListener('click', resetForm);
@@ -663,6 +753,26 @@
   }
   autofillFee('fSfItem', 'fSfFee', 'sf_item', 'sf_fee');
   autofillFee('fLlItem', 'fLlFee', 'll_item', 'll_fee');
+  // 手动录入时填了老患者姓名，自动带入他上次的方案（项目栏为空时才带）
+  $('fPatient').addEventListener('change', function () {
+    var name = $('fPatient').value.trim();
+    if (!name || completingId || editingId) return;
+    if ($('fSfItem').value || $('fLlItem').value) return;
+    rest('records', 'select=*&status=eq.done&patient_name=eq.' + encodeURIComponent(name) +
+      '&order=date.desc,created_at.desc&limit=30').then(function (rows) {
+      var p = pickPlan(rows);
+      if (!p || $('fPatient').value.trim() !== name) return;
+      if ($('fSfItem').value || $('fLlItem').value) return;
+      $('fSfItem').value = p.sf_item || '';
+      $('fSfFee').value = +p.sf_fee || '';
+      $('fLlItem').value = p.ll_item || '';
+      $('fLlFee').value = +p.ll_fee || '';
+      if (p.gender) setGender(p.gender);
+      setType(p.patient_type || '门诊');
+      $('fDept').value = p.department || '';
+      $('formHint').textContent = '已自动带入 ' + name + ' 上次的方案，核对无误直接保存；有变化改完再保存。';
+    }).catch(function () {});
+  });
 
   $('saveBtn').addEventListener('click', function () {
     var date = $('fDate').value || todayStr();
