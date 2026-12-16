@@ -30,6 +30,8 @@ struct ContentView: View {
     @State private var carModelProgress: Double = 0
     @State private var carModelReady = false
     @State private var carModelFailed = false
+    @State private var carModelError = ""
+    @State private var carModelAttempt = 0
     @State private var showWidgetInfo = false
     @StateObject private var motion = MotionTilt()
 
@@ -318,7 +320,8 @@ struct ContentView: View {
         ZStack {
             if heroMode == .model3D {
                 if carModelFailed {
-                    // 车模加载失败（无网/CDN 不通）回退程序化车模
+                    // 车模加载失败回退程序化车模，并显示具体错误便于定位
+                    ZStack(alignment: .bottom) {
                     Car3DView(angle: $carAngle)
                         .gesture(
                             DragGesture(minimumDistance: 2)
@@ -332,12 +335,24 @@ struct ContentView: View {
                                     lastDragX = 0
                                 }
                         )
+                    VStack(spacing: 4) {
+                        Text(carModelError.isEmpty ? "车模加载失败" : carModelError)
+                            .font(.caption2).foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                            .background(.black.opacity(0.55), in: Capsule())
+                        Button("重试车模") {
+                            carModelFailed = false; carModelReady = false
+                            carModelProgress = 0; carModelAttempt += 1
+                        }.font(.caption.bold()).foregroundStyle(green)
+                    }.padding(.bottom, 6)
+                    }
                 } else {
                     ZStack {
                         CarModelWebView(paint: $carPaint, trim: $carTrim,
                                         onProgress: { carModelProgress = $0 },
                                         onReady: { carModelReady = true },
-                                        onFailure: { carModelFailed = true })
+                                        onFailure: { msg in carModelError = msg; carModelFailed = true })
+                            .id(carModelAttempt)
                         if !carModelReady {
                             VStack(spacing: 8) {
                                 ProgressView(value: carModelProgress)

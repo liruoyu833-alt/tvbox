@@ -50,13 +50,17 @@ struct CarModelWebView: UIViewRepresentable {
     @Binding var trim: CarTrim
     var onProgress: (Double) -> Void = { _ in }
     var onReady: () -> Void = {}
-    var onFailure: () -> Void = {}
+    var onFailure: (String) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.setURLSchemeHandler(CarModelSchemeHandler(), forURLScheme: "lynkcar")
+        let handler = CarModelSchemeHandler()
+        handler.onError = { [weak coordinator = context.coordinator] message in
+            DispatchQueue.main.async { coordinator?.parent.onFailure(message) }
+        }
+        config.setURLSchemeHandler(handler, forURLScheme: "lynkcar")
         config.userContentController.add(context.coordinator, name: "carModel")
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
@@ -108,7 +112,7 @@ struct CarModelWebView: UIViewRepresentable {
                 apply(paint: parent.paint, trim: parent.trim)
                 parent.onReady()
             case "error":
-                parent.onFailure()
+                parent.onFailure((body["message"] as? String) ?? "车模加载失败（未知错误）")
             default:
                 break
             }
@@ -121,17 +125,23 @@ struct CarModelWebView: UIViewRepresentable {
     <style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:transparent}
     canvas{display:block;touch-action:none}</style></head><body>
     <script>
-    function post(type,value){try{window.webkit.messageHandlers.carModel.postMessage({type:type,value:value||0})}catch(e){}}
+    function post(type,value,message){try{window.webkit.messageHandlers.carModel.postMessage({type:type,value:value||0,message:message||''})}catch(e){}}
+    window.onerror=function(m){if(!finished)post('error',0,'JS错误: '+m)};
     function loadScript(urls,done,fail){
       if(!urls.length){fail();return}
       var s=document.createElement('script');s.src=urls[0];
       s.onload=done;s.onerror=function(){loadScript(urls.slice(1),done,fail)};
       document.head.appendChild(s);
     }
-    var CDNS=['https://cdn.jsdelivr.net/npm/three@0.128.0','https://unpkg.com/three@0.128.0'];
-    loadScript(CDNS.map(function(c){return c+'/build/three.min.js'}),function(){
-      loadScript(CDNS.map(function(c){return c+'/examples/js/loaders/GLTFLoader.js'}),init,function(){post('error')});
-    },function(){post('error')});
+    var CDNS=['https://cdn.jsdelivr.net/npm/three@0.128.0','https://unpkg.com/three@0.128.0','https://cdn.bootcdn.net/ajax/libs/three.js/r128','https://cdnjs.cloudflare.com/ajax/libs/three.js/r128'];
+    loadScript(['https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js',
+      'https://unpkg.com/three@0.128.0/build/three.min.js',
+      'https://cdn.bootcdn.net/ajax/libs/three.js/r128/three.min.js',
+      'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js'],function(){
+      loadScript(['https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js',
+        'https://unpkg.com/three@0.128.0/examples/js/loaders/GLTFLoader.js'],init,
+        function(){post('error',0,'GLTFLoader 加载失败（CDN 不通）')});
+    },function(){post('error',0,'three.js 加载失败（CDN 不通）')});
 
     var renderer,scene,camera,carGroup,paintMats=[];
     var targetAngle=-0.65,angle=-0.65,tilt=0.17,targetTilt=0.17,dist=7.2,targetDist=7.2;
@@ -232,7 +242,7 @@ struct CarModelWebView: UIViewRepresentable {
       });
 
       post('progress',0.05);
-      setTimeout(function(){if(!finished)post('error')},30000);
+      setTimeout(function(){if(!finished)post('error',0,'车模加载超时（30秒）')},30000);
       new THREE.GLTFLoader().load('lynkcar://app/car03.glb',function(gltf){
         gltf.scene.traverse(function(o){
           if(o.isMesh&&o.material){
@@ -250,7 +260,7 @@ struct CarModelWebView: UIViewRepresentable {
         post('ready');
       },function(ev){
         if(ev&&ev.total)post('progress',Math.min(0.95,ev.loaded/ev.total));
-      },function(){if(!finished){finished=true;post('error')}});
+      },function(ev){if(!finished){finished=true;post('error',0,'模型解析失败: '+((ev&&ev.message)||ev||'未知'))}});
       animate();
     }
     function animate(){
@@ -272,6 +282,7 @@ struct CarModelWebView: UIViewRepresentable {
 /// lynkcar://app/car03.glb → 从仓库直链下载 + 磁盘缓存后回给 WebView。
 /// 同一 path 的并发请求只发一个下载，完成后回给所有等待者。
 final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
+    var onError: ((String) -> Void)?
     private static let ossBase =
         "https://raw.githubusercontent.com/liruoyu833-alt/tvbox/main/lynk03/"
 
@@ -292,7 +303,7 @@ final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
         // car03.glb 约 2.8 MB；request 30 秒为空闲超时，resource 180 秒兜底慢网。
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 180
-        config.requestCachePolicy = .returnCacheDataElseLoad
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
     }()
 
@@ -303,10 +314,11 @@ final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
         }
         let path = url.path.hasPrefix("/") ? String(url.path.dropFirst()) : url.path
         let cacheFile = Self.cacheURL(for: path)
-        if let data = try? Data(contentsOf: cacheFile), !data.isEmpty {
+        if let data = try? Data(contentsOf: cacheFile), Self.isValidGLB(data) {
             respond(task, url: url, data: data)
             return
         }
+        try? FileManager.default.removeItem(at: cacheFile)
         guard let remote = URL(string: Self.ossBase + path) else {
             task.didFailWithError(URLError(.badURL))
             return
@@ -329,7 +341,11 @@ final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
         let download = Self.session.dataTask(with: remote) { [weak self] data, response, error in
             guard let self else { return }
             let statusOK = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
-            let okData = (error == nil && statusOK) ? data.flatMap { $0.isEmpty ? nil : $0 } : nil
+            let okData = (error == nil && statusOK) ? data.flatMap { Self.isValidGLB($0) ? $0 : nil } : nil
+            if okData == nil {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                self.onError?("模型下载失败 HTTP \(code) 大小 \(data?.count ?? 0) \(error?.localizedDescription ?? "")")
+            }
             if let okData {
                 // 先写缓存再摘除 inFlight：期间新来的同 path 请求要么
                 // 加入等待者、要么命中刚写好的缓存，不会再发一次下载。
@@ -401,12 +417,19 @@ final class CarModelSchemeHandler: NSObject, WKURLSchemeHandler {
         task.didFinish()
     }
 
+    /// 校验 GLB 文件头 glTF、版本 2、长度字段与实际大小一致。
+    static func isValidGLB(_ data: Data) -> Bool {
+        guard data.count > 1024, data.prefix(4) == Data("glTF".utf8) else { return false }
+        let declared = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) }
+        return Int(UInt32(littleEndian: declared)) == data.count
+    }
+
     private static func cacheURL(for path: String) -> URL {
         let digest = SHA256.hash(data: Data(path.utf8))
             .map { String(format: "%02x", $0) }.joined()
         let ext = (path as NSString).pathExtension
         return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("car3d", isDirectory: true)
+            .appendingPathComponent("car3d-v2", isDirectory: true)
             .appendingPathComponent(ext.isEmpty ? digest : "\(digest).\(ext)")
     }
 }
