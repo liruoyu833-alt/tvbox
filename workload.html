@@ -17,7 +17,7 @@
   .card h2 { margin: 0 0 12px; font-size: 16px; }
   label { display: block; font-size: 13px; color: #5a6b73; margin: 12px 0 6px; }
   label:first-of-type { margin-top: 0; }
-  input[type="text"], input[type="number"], input[type="date"], input[type="email"], input[type="password"] {
+  input[type="text"], input[type="number"], input[type="date"], input[type="email"], input[type="password"], select {
     width: 100%; padding: 12px; font-size: 16px; border: 1px solid #d7e0e5; border-radius: 10px; background: #fbfcfd; color: #1c2b33;
   }
   input:disabled { background: #eef2f4; color: #7b8c93; }
@@ -149,8 +149,20 @@
       </div>
       <div id="deptRow" style="display:none">
         <label>住院科室</label>
-        <input type="text" id="fDept" list="deptList" placeholder="如：骨科、神经内科" autocomplete="off">
-        <datalist id="deptList"></datalist>
+        <select id="fDept">
+          <option value="">请选择住院科室</option>
+          <option>康复科</option>
+          <option>骨一科</option>
+          <option>骨二科</option>
+          <option>内一科</option>
+          <option>内二科</option>
+          <option>老年病科</option>
+          <option>内四科</option>
+          <option>内五科</option>
+          <option>脑外科</option>
+          <option>五官科</option>
+          <option>儿科</option>
+        </select>
       </div>
       <label>手法治疗</label>
       <div class="row">
@@ -746,7 +758,6 @@
         }
         fill('sfList', 'sf_item');
         fill('llList', 'll_item');
-        fill('deptList', 'department');
       }).catch(function () {});
   }
   function autofillFee(itemId, feeId, itemKey, feeKey) {
@@ -794,7 +805,7 @@
     var llFee = parseFloat($('fLlFee').value) || 0;
     if (!patient) { showMsg('请填写患者姓名', false); return; }
     var dept = curType === '住院' ? $('fDept').value.trim() : '';
-    if (curType === '住院' && !dept) { showMsg('住院患者请填写科室', false); return; }
+    if (curType === '住院' && !dept) { showMsg('住院患者请选择科室', false); return; }
     if (!sfItem && !llItem && !sfFee && !llFee) { showMsg('手法和理疗至少填写一项', false); return; }
     if (sfFee < 0 || llFee < 0) { showMsg('费用不能为负数', false); return; }
     var btn = $('saveBtn');
