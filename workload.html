@@ -540,6 +540,7 @@
   /* ---------- 签到待补全 ---------- */
   var pending = [];
   var lastPlans = {};   // patient_id -> 该患者上次已完成记录（自动带出方案）
+  var patientPhones = {};   // patient_id -> 手机号（治疗师可见）
   function pickPlan(rows) {
     // rows 已按日期倒序；优先同 PT/OT 类型，其次本人做的，再其次最近一条
     var best = null, bestScore = -1;
@@ -569,7 +570,13 @@
         pending.forEach(function (r) {
           if (r.patient_id && ids.indexOf(r.patient_id) < 0) ids.push(r.patient_id);
         });
-        if (!ids.length) { lastPlans = {}; return; }
+        if (!ids.length) { lastPlans = {}; patientPhones = {}; return; }
+        rest('patients', 'select=id,phone&id=in.(' + ids.join(',') + ')')
+          .then(function (ps) {
+            patientPhones = {};
+            (ps || []).forEach(function (p) { patientPhones[p.id] = p.phone || ''; });
+            renderPending();
+          }).catch(function () {});
         return rest('records', 'select=*&status=eq.done&patient_id=in.(' + ids.join(',') +
           ')&order=date.desc,created_at.desc&limit=300').then(function (done) {
           var byPatient = {};
@@ -614,10 +621,14 @@
         ? '<div class="ops"><button data-quick="' + r.id + '">一键完成</button>' +
           '<button class="alt" data-complete="' + r.id + '">修改</button></div>'
         : '<button data-complete="' + r.id + '">补全</button>';
+      var phone = r.patient_id ? patientPhones[r.patient_id] : '';
+      var phoneHtml = phone
+        ? '<div class="when">手机号：<a href="tel:' + esc(phone) + '" style="color:#0e7c86;text-decoration:none">' +
+          esc(phone) + '</a>（点号码可拨打）</div>' : '';
       return '<div class="pend"><div><div class="who">' + esc(r.patient_name) +
         ' <span style="font-size:13px;color:#5a6b73;font-weight:400">' + esc(r.gender || '') +
         ' · ' + typeText + '</span></div>' +
-        '<div class="when">' + fmtDateCN(r.date) + timeText + ' 签到</div>' + planHtml + '</div>' +
+        '<div class="when">' + fmtDateCN(r.date) + timeText + ' 签到</div>' + phoneHtml + planHtml + '</div>' +
         btns + '</div>';
     }).join('');
     $('pendingList').querySelectorAll('[data-complete]').forEach(function (b) {
@@ -627,12 +638,28 @@
       b.addEventListener('click', function () { quickComplete(b.dataset.quick); });
     });
   }
+  // 住院科室只能是下拉里的 11 个；以前手填的“康复/康复中心”自动对应到“康复科”
+  var DEPTS = ['康复科','骨一科','骨二科','内一科','内二科','老年病科','内四科','内五科','脑外科','五官科','儿科'];
+  function normalizeDept(d) {
+    d = (d || '').trim();
+    if (d === '康复' || d === '康复中心') return '康复科';
+    return DEPTS.indexOf(d) >= 0 ? d : '';
+  }
   function quickComplete(id) {
     var r = null;
     pending.forEach(function (x) { if (x.id === id) r = x; });
     if (!r || !r.patient_id || !lastPlans[r.patient_id]) return;
     var p = lastPlans[r.patient_id];
-    if (!confirm(r.patient_name + '\n' + planText(p) + '\n\n按上次方案完成这条记录？')) return;
+    // 一键完成不经过表单：科室不规范的不能直接完成，否则统计还是分开的
+    var dept = r.patient_type === '住院' ? normalizeDept(r.department) : '';
+    if (r.patient_type === '住院' && !dept) {
+      startComplete(id);
+      showMsg('这个患者以前填的住院科室不规范，请在下面选好科室再保存（方案已带好）。', false);
+      return;
+    }
+    var deptNote = (r.patient_type === '住院' && dept !== (r.department || '').trim())
+      ? '\n住院科室：' + r.department + ' → ' + dept : '';
+    if (!confirm(r.patient_name + '\n' + planText(p) + deptNote + '\n\n按上次方案完成这条记录？')) return;
     var roleToSave = myType === 'PT/OT'
       ? (p.therapist_type === 'OT' ? 'OT' : 'PT')
       : (myType || p.therapist_type || null);
@@ -642,8 +669,17 @@
         therapist: myName, therapist_type: roleToSave,
         sf_item: p.sf_item || '', sf_fee: +p.sf_fee || 0,
         ll_item: p.ll_item || '', ll_fee: +p.ll_fee || 0,
+        department: dept,
         status: 'done', completed_by: session.user.id
       })
+    }).then(function () {
+      // 科室被纠正过时同步回患者档案，下次签到直接带正确的
+      if (r.patient_type === '住院' && dept !== (r.department || '').trim()) {
+        return api('/rest/v1/patients?id=eq.' + r.patient_id, {
+          method: 'PATCH',
+          body: JSON.stringify({ patient_type: '住院', department: dept })
+        }).catch(function () {});
+      }
     }).then(function () {
       showMsg('已按上次方案完成：' + r.patient_name, true);
       loadPending();
@@ -726,7 +762,7 @@
     setGender(r.gender || '男');
     $('genderSeg').querySelectorAll('button').forEach(function (b) { b.disabled = true; });
     setType(r.patient_type || '门诊');
-    $('fDept').value = r.department || '';
+    $('fDept').value = normalizeDept(r.department);
     var plan = r.patient_id ? lastPlans[r.patient_id] : null;
     if (plan) {
       $('fSfItem').value = plan.sf_item || '';
@@ -791,7 +827,7 @@
       $('fLlFee').value = +p.ll_fee || '';
       if (p.gender) setGender(p.gender);
       setType(p.patient_type || '门诊');
-      $('fDept').value = p.department || '';
+      $('fDept').value = normalizeDept(p.department);
       $('formHint').textContent = '已自动带入 ' + name + ' 上次的方案，核对无误直接保存；有变化改完再保存。';
     }).catch(function () {});
   });
@@ -1148,7 +1184,7 @@
       }
       $('listSummary').innerHTML = pOrder.map(function (name) {
         var p = byPatient[name];
-        var lines = ['<b>' + esc(name) + '</b>：共 ' + p.n + ' 条记录，已完成合计 ' + money(p.sum)];
+        var lines = ['<b>' + esc(name) + '</b><span data-phone-name="' + esc(name) + '"></span>：共 ' + p.n + ' 条记录，已完成合计 ' + money(p.sum)];
         ['PT', 'OT', '未分类'].forEach(function (role) {
           if (!p.roles[role]) return;
           var f = fmtDates(p.roles[role].days);
@@ -1157,6 +1193,22 @@
         });
         return lines.join('<br>');
       }).join('<br>');
+      // 搜索结果里带出患者手机号（治疗师可见，点号码可拨打）
+      var nameList = pOrder.map(function (n) {
+        return '"' + n.replace(/"/g, '') + '"';
+      }).join(',');
+      rest('patients', 'select=name,phone&name=in.(' + encodeURIComponent(nameList) + ')')
+        .then(function (ps) {
+          (ps || []).forEach(function (p) {
+            if (!p.phone) return;
+            $('listSummary').querySelectorAll('[data-phone-name]').forEach(function (s) {
+              if (s.dataset.phoneName === p.name) {
+                s.innerHTML = '（<a href="tel:' + esc(p.phone) +
+                  '" style="color:#0e7c86;text-decoration:none">' + esc(p.phone) + '</a>）';
+              }
+            });
+          });
+        }).catch(function () {});
     } else {
       $('listSummary').textContent = '共 ' + list.length + ' 条，已完成 ' + doneN + ' 条，合计 ' + money(total);
     }
@@ -1216,7 +1268,7 @@
     }
     setGender(r.gender || '男');
     setType(r.patient_type || '门诊');
-    $('fDept').value = r.department || '';
+    $('fDept').value = normalizeDept(r.department);
     if (r.therapist_type === 'PT' || r.therapist_type === 'OT') setRole(r.therapist_type);
     $('fSfItem').value = r.sf_item || ''; $('fSfFee').value = +r.sf_fee || '';
     $('fLlItem').value = r.ll_item || ''; $('fLlFee').value = +r.ll_fee || '';
