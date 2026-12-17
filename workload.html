@@ -1433,10 +1433,15 @@
         var rangeText = from && to ? (from === to ? from : from + ' 至 ' + to)
           : (from ? from + ' 起' : (to ? '至 ' + to : '全部日期'));
         function round2(n) { return Math.round(n * 100) / 100; }
-        // 按治疗师分组：同一治疗师的患者放一起，组内按日期排
+        // 按治疗师分组：同一治疗师的患者放一起；兼任 PT/OT 的再按类型细分，组内按日期排
+        function roleOrder(r) {
+          var role = resolveRole(r);
+          return role === 'PT' ? 0 : (role === 'OT' ? 1 : 2);
+        }
         rows.sort(function (a, b) {
           var ta = a.therapist || '未署名', tb = b.therapist || '未署名';
           if (ta !== tb) return ta.localeCompare(tb, 'zh');
+          if (roleOrder(a) !== roleOrder(b)) return roleOrder(a) - roleOrder(b);
           if (a.date !== b.date) return a.date < b.date ? -1 : 1;
           return String(a.created_at || '') < String(b.created_at || '') ? -1 : 1;
         });
@@ -1446,25 +1451,48 @@
           '日期,治疗师,治疗师类型,患者姓名,性别,患者类型,住院科室,手法内容,手法费用,理疗内容,理疗费用,合计,来源,带次数'
         ];
         var grand = { n: 0, sf: 0, ll: 0 };
+        function detailLine(r) {
+          return [r.date, r.therapist, resolveRole(r), r.patient_name, r.gender,
+            r.patient_type || '门诊', r.department || '', r.sf_item, r.sf_fee,
+            r.ll_item, r.ll_fee, round2((+r.sf_fee || 0) + (+r.ll_fee || 0)),
+            r.source === 'scan' ? '扫码签到' : '手动补录',
+            r.session_charge ? '是' : ''].map(csvCell).join(',');
+        }
+        function sumLine(label, s) {
+          return ['', label, '', '共 ' + s.n + ' 条', '', '', '', '',
+            round2(s.sf), '', round2(s.ll), round2(s.sf + s.ll), '', '']
+            .map(csvCell).join(',');
+        }
         var i = 0;
         while (i < rows.length) {
           var tName = rows[i].therapist || '未署名';
-          var sub = { n: 0, sf: 0, ll: 0 };
-          while (i < rows.length && (rows[i].therapist || '未署名') === tName) {
-            var r = rows[i];
-            lines.push([r.date, r.therapist, resolveRole(r), r.patient_name, r.gender,
-              r.patient_type || '门诊', r.department || '', r.sf_item, r.sf_fee,
-              r.ll_item, r.ll_fee, round2((+r.sf_fee || 0) + (+r.ll_fee || 0)),
-              r.source === 'scan' ? '扫码签到' : '手动补录',
-              r.session_charge ? '是' : ''].map(csvCell).join(','));
-            sub.n++; sub.sf += +r.sf_fee || 0; sub.ll += +r.ll_fee || 0;
-            i++;
-          }
-          lines.push(['', tName + ' 小计', '', '共 ' + sub.n + ' 条', '', '', '', '',
-            round2(sub.sf), '', round2(sub.ll), round2(sub.sf + sub.ll), '', '']
-            .map(csvCell).join(','));
+          var j = i;
+          while (j < rows.length && (rows[j].therapist || '未署名') === tName) j++;
+          var tRows = rows.slice(i, j);
+          i = j;
+          // 该治疗师涉及的类型（PT / OT / 未分类），多于一种才细分
+          var roles = [];
+          tRows.forEach(function (r) {
+            var role = resolveRole(r) || '未分类';
+            if (roles.indexOf(role) < 0) roles.push(role);
+          });
+          var tSub = { n: 0, sf: 0, ll: 0 };
+          roles.forEach(function (role) {
+            var sub = { n: 0, sf: 0, ll: 0 };
+            tRows.forEach(function (r) {
+              if ((resolveRole(r) || '未分类') !== role) return;
+              lines.push(detailLine(r));
+              sub.n++; sub.sf += +r.sf_fee || 0; sub.ll += +r.ll_fee || 0;
+            });
+            if (roles.length > 1) {
+              lines.push(sumLine(tName + '（' + role + '）小计', sub));
+              lines.push('');
+            }
+            tSub.n += sub.n; tSub.sf += sub.sf; tSub.ll += sub.ll;
+          });
+          lines.push(sumLine(roles.length > 1 ? tName + ' 合计' : tName + ' 小计', tSub));
           lines.push('');
-          grand.n += sub.n; grand.sf += sub.sf; grand.ll += sub.ll;
+          grand.n += tSub.n; grand.sf += tSub.sf; grand.ll += tSub.ll;
         }
         lines.push(['', '全体治疗师合计', '', '共 ' + grand.n + ' 条', '', '', '', '',
           round2(grand.sf), '', round2(grand.ll), round2(grand.sf + grand.ll), '', '']
