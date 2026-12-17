@@ -62,6 +62,7 @@
   .badge.scan { background: #e6f6ee; color: #177245; }
   .badge.manual { background: #fdf3e3; color: #b26a00; }
   .badge.pending { background: #fdecec; color: #c0392b; }
+  .badge.session { background: #f0e8fb; color: #6c3fb5; }
   .pend { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid #edf2f4; }
   .pend:last-child { border-bottom: none; }
   .pend .who { font-size: 16px; font-weight: 600; }
@@ -177,6 +178,13 @@
         <div class="fee"><input type="number" id="fLlFee" placeholder="费用 ¥" inputmode="decimal" min="0" step="0.01"></div>
       </div>
       <datalist id="llList"></datalist>
+      <div id="sessionRow">
+        <label>带次数标记（周日等非工作日也要收费的患者选“带次数”）</label>
+        <div class="seg" id="sessionSeg">
+          <button type="button" data-s="0" class="on">不带次数</button>
+          <button type="button" data-s="1">带次数</button>
+        </div>
+      </div>
       <button class="btn" id="saveBtn">保存记录</button>
       <button class="btn ghost" id="cancelEditBtn" style="display:none">取消</button>
       <div class="msg" id="formMsg"></div>
@@ -723,6 +731,16 @@
   $('typeSeg').querySelectorAll('button').forEach(function (b) {
     b.addEventListener('click', function () { setType(b.dataset.t); });
   });
+  var curSession = false;   // 带次数标记（周日等非工作日收费）
+  function setSession(v) {
+    curSession = !!v;
+    $('sessionSeg').querySelectorAll('button').forEach(function (x) {
+      x.classList.toggle('on', (x.dataset.s === '1') === curSession);
+    });
+  }
+  $('sessionSeg').querySelectorAll('button').forEach(function (b) {
+    b.addEventListener('click', function () { setSession(b.dataset.s === '1'); });
+  });
   $('roleSeg').querySelectorAll('button').forEach(function (b) {
     b.addEventListener('click', function () { setRole(b.dataset.r); });
   });
@@ -743,6 +761,8 @@
     $('genderSeg').querySelectorAll('button').forEach(function (b) { b.disabled = false; });
     setType('门诊');
     $('fDept').value = '';
+    setSession(false);
+    $('sessionRow').style.display = 'block';
     $('fSfItem').value = ''; $('fSfFee').value = '';
     $('fLlItem').value = ''; $('fLlFee').value = '';
     $('formHint').textContent = '手动录入的记录会标记“手动补录”，统计时单独计数。正常情况请让患者扫码签到后从上面补全。';
@@ -753,6 +773,7 @@
     if (!r) return;
     resetForm();
     completingId = id;
+    $('sessionRow').style.display = 'none';
     $('formTitle').textContent = '补全签到记录';
     $('saveBtn').textContent = '保存并完成';
     $('cancelEditBtn').style.display = 'block';
@@ -829,7 +850,9 @@
       if (p.gender) setGender(p.gender);
       setType(p.patient_type || '门诊');
       $('fDept').value = normalizeDept(p.department);
-      $('formHint').textContent = '已自动带入 ' + name + ' 上次的方案，核对无误直接保存；有变化改完再保存。';
+      $('formHint').textContent = '已自动带入 ' + name + ' 上次的方案' +
+        (p.session_charge ? '（上次带次数，已自动选上）' : '') + '，核对无误直接保存；有变化改完再保存。';
+      setSession(!!p.session_charge);
     }).catch(function () {});
   });
 
@@ -881,7 +904,8 @@
         body: JSON.stringify({
           date: date, patient_name: patient, gender: curGender,
           sf_item: sfItem, sf_fee: sfFee, ll_item: llItem, ll_fee: llFee,
-          patient_type: curType, department: dept, therapist_type: roleToSave
+          patient_type: curType, department: dept, therapist_type: roleToSave,
+          session_charge: curSession
         })
       });
     } else {
@@ -893,6 +917,7 @@
           patient_name: patient, gender: curGender,
           sf_item: sfItem, sf_fee: sfFee, ll_item: llItem, ll_fee: llFee,
           patient_type: curType, department: dept,
+          session_charge: curSession,
           source: 'manual', status: 'done', created_by: uid, completed_by: uid
         })
       });
@@ -906,7 +931,9 @@
       refreshDatalists();
     }).catch(function (e) {
       btn.disabled = false;
-      showMsg('保存失败：' + e.message, false);
+      showMsg(/session_charge/.test(e.message)
+        ? '保存失败：带次数的 SQL 还没运行，请先在 Supabase 运行 supabase-patch-5-带次数.sql'
+        : '保存失败：' + e.message, false);
     });
   });
 
@@ -955,7 +982,7 @@
     $('statTitle').textContent = range.title;
     $('statBody').innerHTML = '<div class="empty">加载中…</div>';
     $('statBreakdown').innerHTML = '';
-    rest('records', 'select=therapist,therapist_type,sf_fee,ll_fee,source,patient_type,department&status=eq.done' +
+    rest('records', 'select=therapist,therapist_type,sf_fee,ll_fee,source,patient_type,department,session_charge&status=eq.done' +
       '&date=gte.' + range.from + '&date=lte.' + range.to + '&limit=10000')
       .then(function (rows) {
         var map = {}, order = [];
@@ -992,9 +1019,11 @@
         var byType = { '门诊': { n: 0, sum: 0 }, '住院': { n: 0, sum: 0 } };
         var byRole = { 'PT': { n: 0, sum: 0 }, 'OT': { n: 0, sum: 0 }, '未分类': { n: 0, sum: 0 } };
         var byDept = {}, deptOrder = [];
+        var sessionN = 0, sessionSum = 0;
         (rows || []).forEach(function (r) {
           var t = r.patient_type === '住院' ? '住院' : '门诊';
           var sum = (+r.sf_fee || 0) + (+r.ll_fee || 0);
+          if (r.session_charge) { sessionN++; sessionSum += sum; }
           byType[t].n++; byType[t].sum += sum;
           var role = resolveRole(r) || '未分类';
           byRole[role].n++; byRole[role].sum += sum;
@@ -1034,6 +1063,13 @@
             }).join('') +
             '<tr class="grand"><td>其他科室合计（不含康复科）</td><td>' + otherN +
             '</td><td class="total">' + money(otherSum) + '</td></tr>' +
+            '</tbody></table>';
+        }
+        if (sessionN) {
+          bd += '<h2 style="margin:18px 0 12px;font-size:16px">带次数记录</h2>' +
+            '<table><thead><tr><th>类型</th><th>条数</th><th>总收入</th></tr></thead><tbody>' +
+            '<tr><td>带次数（周日等非工作日收费）</td><td>' + sessionN +
+            '</td><td class="total">' + money(sessionSum) + '</td></tr>' +
             '</tbody></table>';
         }
         $('statBreakdown').innerHTML = bd;
@@ -1170,7 +1206,7 @@
       var byPatient = {}, pOrder = [];
       list.forEach(function (r) {
         if (!byPatient[r.patient_name]) {
-          byPatient[r.patient_name] = { roles: {}, n: 0, sum: 0 };
+          byPatient[r.patient_name] = { roles: {}, n: 0, sum: 0, sessionN: 0, sessionSum: 0 };
           pOrder.push(r.patient_name);
         }
         var p = byPatient[r.patient_name];
@@ -1183,6 +1219,7 @@
           var s = (+r.sf_fee || 0) + (+r.ll_fee || 0);
           p.roles[role].sum += s;
           p.sum += s;
+          if (r.session_charge) { p.sessionN++; p.sessionSum += s; }
         }
       });
       function fmtDates(daysObj) {
@@ -1195,7 +1232,8 @@
       }
       $('listSummary').innerHTML = pOrder.map(function (name) {
         var p = byPatient[name];
-        var lines = ['<b>' + esc(name) + '</b><span data-phone-name="' + esc(name) + '"></span>：共 ' + p.n + ' 条记录，已完成合计 ' + money(p.sum)];
+        var lines = ['<b>' + esc(name) + '</b><span data-phone-name="' + esc(name) + '"></span>：共 ' + p.n + ' 条记录，已完成合计 ' + money(p.sum) +
+          (p.sessionN ? '，其中带次数 ' + p.sessionN + ' 条、' + money(p.sessionSum) : '')];
         ['PT', 'OT', '未分类'].forEach(function (role) {
           if (!p.roles[role]) return;
           var f = fmtDates(p.roles[role].days);
@@ -1234,6 +1272,7 @@
       badges += r.source === 'scan'
         ? '<span class="badge scan">扫码签到</span>'
         : '<span class="badge manual">手动补录</span>';
+      if (r.session_charge) badges += '<span class="badge session">带次数</span>';
       var canEdit = r.status === 'done' && (r.created_by === uid || r.completed_by === uid);
       var canDelete = r.status === 'pending' || r.created_by === uid || r.completed_by === uid;
       var ops = '';
@@ -1280,6 +1319,7 @@
     setGender(r.gender || '男');
     setType(r.patient_type || '门诊');
     $('fDept').value = normalizeDept(r.department);
+    setSession(!!r.session_charge);
     if (r.therapist_type === 'PT' || r.therapist_type === 'OT') setRole(r.therapist_type);
     $('fSfItem').value = r.sf_item || ''; $('fSfFee').value = +r.sf_fee || '';
     $('fLlItem').value = r.ll_item || ''; $('fLlFee').value = +r.ll_fee || '';
@@ -1377,12 +1417,13 @@
           alert(from || to ? '这个日期范围内没有已完成的记录' : '还没有已完成的记录可导出');
           return;
         }
-        var lines = ['日期,治疗师,治疗师类型,患者姓名,性别,患者类型,住院科室,手法内容,手法费用,理疗内容,理疗费用,合计,来源'];
+        var lines = ['日期,治疗师,治疗师类型,患者姓名,性别,患者类型,住院科室,手法内容,手法费用,理疗内容,理疗费用,合计,来源,带次数'];
         rows.forEach(function (r) {
           lines.push([r.date, r.therapist, resolveRole(r), r.patient_name, r.gender,
             r.patient_type || '门诊', r.department || '', r.sf_item, r.sf_fee,
             r.ll_item, r.ll_fee, Math.round(((+r.sf_fee || 0) + (+r.ll_fee || 0)) * 100) / 100,
-            r.source === 'scan' ? '扫码签到' : '手动补录'].map(csvCell).join(','));
+            r.source === 'scan' ? '扫码签到' : '手动补录',
+            r.session_charge ? '是' : ''].map(csvCell).join(','));
         });
         var range = from && to ? (from === to ? from : from + '_至_' + to)
           : (from ? from + '_起' : (to ? '至_' + to : '全部'));
