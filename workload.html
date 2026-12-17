@@ -1417,14 +1417,58 @@
           alert(from || to ? '这个日期范围内没有已完成的记录' : '还没有已完成的记录可导出');
           return;
         }
-        var lines = ['日期,治疗师,治疗师类型,患者姓名,性别,患者类型,住院科室,手法内容,手法费用,理疗内容,理疗费用,合计,来源,带次数'];
-        rows.forEach(function (r) {
-          lines.push([r.date, r.therapist, resolveRole(r), r.patient_name, r.gender,
-            r.patient_type || '门诊', r.department || '', r.sf_item, r.sf_fee,
-            r.ll_item, r.ll_fee, Math.round(((+r.sf_fee || 0) + (+r.ll_fee || 0)) * 100) / 100,
-            r.source === 'scan' ? '扫码签到' : '手动补录',
-            r.session_charge ? '是' : ''].map(csvCell).join(','));
+        // 判断导出类型（日导 / 周导 / 月导 / 全部 / 自选）
+        var todayD = parseDate(todayStr());
+        var dow = (todayD.getDay() + 6) % 7;
+        var weekFrom = toStr(addDays(todayD, -dow));
+        var weekTo = toStr(addDays(todayD, 6 - dow));
+        var monthFrom = toStr(new Date(todayD.getFullYear(), todayD.getMonth(), 1));
+        var monthTo = toStr(new Date(todayD.getFullYear(), todayD.getMonth() + 1, 0));
+        var expType = '自选日期导出';
+        if (!from && !to) expType = '全部导出';
+        else if (from === to && from === todayStr()) expType = '日导出';
+        else if (from === weekFrom && to === weekTo) expType = '周导出';
+        else if (from === monthFrom && to === monthTo) expType = '月导出';
+        else if (from && from === to) expType = '日导出';
+        var rangeText = from && to ? (from === to ? from : from + ' 至 ' + to)
+          : (from ? from + ' 起' : (to ? '至 ' + to : '全部日期'));
+        function round2(n) { return Math.round(n * 100) / 100; }
+        // 按治疗师分组：同一治疗师的患者放一起，组内按日期排
+        rows.sort(function (a, b) {
+          var ta = a.therapist || '未署名', tb = b.therapist || '未署名';
+          if (ta !== tb) return ta.localeCompare(tb, 'zh');
+          if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+          return String(a.created_at || '') < String(b.created_at || '') ? -1 : 1;
         });
+        var lines = [
+          ['治疗师工作量导出（' + expType + '）', '导出范围：' + rangeText].map(csvCell).join(','),
+          '',
+          '日期,治疗师,治疗师类型,患者姓名,性别,患者类型,住院科室,手法内容,手法费用,理疗内容,理疗费用,合计,来源,带次数'
+        ];
+        var grand = { n: 0, sf: 0, ll: 0 };
+        var i = 0;
+        while (i < rows.length) {
+          var tName = rows[i].therapist || '未署名';
+          var sub = { n: 0, sf: 0, ll: 0 };
+          while (i < rows.length && (rows[i].therapist || '未署名') === tName) {
+            var r = rows[i];
+            lines.push([r.date, r.therapist, resolveRole(r), r.patient_name, r.gender,
+              r.patient_type || '门诊', r.department || '', r.sf_item, r.sf_fee,
+              r.ll_item, r.ll_fee, round2((+r.sf_fee || 0) + (+r.ll_fee || 0)),
+              r.source === 'scan' ? '扫码签到' : '手动补录',
+              r.session_charge ? '是' : ''].map(csvCell).join(','));
+            sub.n++; sub.sf += +r.sf_fee || 0; sub.ll += +r.ll_fee || 0;
+            i++;
+          }
+          lines.push(['', tName + ' 小计', '', '共 ' + sub.n + ' 条', '', '', '', '',
+            round2(sub.sf), '', round2(sub.ll), round2(sub.sf + sub.ll), '', '']
+            .map(csvCell).join(','));
+          lines.push('');
+          grand.n += sub.n; grand.sf += sub.sf; grand.ll += sub.ll;
+        }
+        lines.push(['', '全体治疗师合计', '', '共 ' + grand.n + ' 条', '', '', '', '',
+          round2(grand.sf), '', round2(grand.ll), round2(grand.sf + grand.ll), '', '']
+          .map(csvCell).join(','));
         var range = from && to ? (from === to ? from : from + '_至_' + to)
           : (from ? from + '_起' : (to ? '至_' + to : '全部'));
         download('治疗师工作量_' + range + '.csv', '\ufeff' + lines.join('\r\n'), 'text/csv;charset=utf-8');
