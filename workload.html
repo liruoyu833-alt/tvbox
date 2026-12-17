@@ -1019,12 +1019,22 @@
           '<tr><td>住院</td><td>' + byType['住院'].n + '</td><td class="total">' + money(byType['住院'].sum) + '</td></tr>' +
           '</tbody></table>';
         if (deptOrder.length) {
+          var otherN = 0, otherSum = 0;
+          deptOrder.forEach(function (d) {
+            if (d !== '康复科' && d !== '康复' && d !== '康复中心') {
+              otherN += byDept[d].n;
+              otherSum += byDept[d].sum;
+            }
+          });
           bd += '<h2 style="margin:18px 0 12px;font-size:16px">住院患者科室分布</h2>' +
             '<table><thead><tr><th>科室</th><th>患者数</th><th>总收入</th></tr></thead><tbody>' +
             deptOrder.map(function (d) {
               return '<tr><td>' + esc(d) + '</td><td>' + byDept[d].n +
                 '</td><td class="total">' + money(byDept[d].sum) + '</td></tr>';
-            }).join('') + '</tbody></table>';
+            }).join('') +
+            '<tr class="grand"><td>其他科室合计（不含康复科）</td><td>' + otherN +
+            '</td><td class="total">' + money(otherSum) + '</td></tr>' +
+            '</tbody></table>';
         }
         $('statBreakdown').innerHTML = bd;
       })
