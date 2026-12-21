@@ -348,9 +348,11 @@
     }
     return h;
   }
+  var refreshing = null;
   function refreshSession() {
     if (!session || !session.refresh_token) return Promise.reject(new Error('no session'));
-    return fetch(SUPABASE_URL + '/auth/v1/token?grant_type=refresh_token', {
+    if (refreshing) return refreshing;   // 多个请求同时过期时只刷新一次，避免旧刷新令牌重复使用被服务器作废
+    refreshing = fetch(SUPABASE_URL + '/auth/v1/token?grant_type=refresh_token', {
       method: 'POST',
       headers: { 'apikey': SUPABASE_ANON, 'Content-Type': 'application/json' },
       body: JSON.stringify({ refresh_token: session.refresh_token })
@@ -363,12 +365,13 @@
         refresh_token: data.refresh_token,
         user: data.user
       });
-    });
+    }).then(function () { refreshing = null; }, function (e) { refreshing = null; throw e; });
+    return refreshing;
   }
   function api(path, options, retried) {
     options = options || {};
-    // 合并调用方传入的请求头（如 Prefer），不能直接覆盖
-    options.headers = Object.assign(authHeaders(), options.headers || {});
+    // 合并调用方传入的请求头（如 Prefer），但认证头必须用最新的，不能被旧的覆盖
+    options.headers = Object.assign({}, options.headers || {}, authHeaders());
     return fetch(SUPABASE_URL + path, options).then(function (r) {
       if (r.status === 401 && session && !retried) {
         return refreshSession().then(function () { return api(path, options, true); });
