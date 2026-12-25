@@ -1,0 +1,113 @@
+import Foundation
+import Network
+
+/// 领克官方行车记录仪本地协议（与车机版小智记录仪同一套）
+/// 7878 控制口：帧 = "ABBC" + 4字节 + 4字节大端JSON长度 + JSON
+final class DVRClient {
+    static let host = "192.168.42.1"
+    static let dirs = ["/SD/DCIM/", "/SD/EVENT/", "/SD/CUSTOM/"]
+    private var conn: NWConnection?
+    private var token = 0
+    private var buffer = Data()
+
+    func connect(completion: @escaping (Bool) -> Void) {
+        let c = NWConnection(host: NWEndpoint.Host(Self.host),
+                             port: 7878, using: .tcp)
+        conn = c
+        c.stateUpdateHandler = { state in
+            if case .ready = state {
+                self.cmd(#"{"msg_id":257,"token":0}"#) { resp in
+                    if let r = resp,
+                       let m = r.range(of: #""param":\s*(\d+)"#,
+                                       options: .regularExpression) {
+                        self.token = Int(r[m].split(separator: ":").last?
+                            .trimmingCharacters(in: .whitespaces) ?? "0") ?? 0
+                    }
+                    // 连接即校时
+                    let f = DateFormatter()
+                    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+                    let now = f.string(from: Date())
+                    self.cmd("{\"msg_id\":2,\"token\":\(self.token),\"type\":\"date_time\",\"param\":\"\(now)\"}") { _ in
+                        completion(self.token != 0)
+                    }
+                }
+            } else if case .failed = state {
+                completion(false)
+            }
+        }
+        c.start(queue: .global())
+    }
+
+    func cmd(_ json: String, completion: @escaping (String?) -> Void) {
+        guard let conn else { completion(nil); return }
+        var frame = Data("ABBC".utf8)
+        frame.append(contentsOf: [0x43, 0, 0, 0])
+        let body = Data(json.utf8)
+        var len = UInt32(body.count).bigEndian
+        frame.append(Data(bytes: &len, count: 4))
+        frame.append(body)
+        conn.send(content: frame, completion: .contentProcessed { _ in
+            self.readFrame(completion: completion)
+        })
+    }
+
+    private func readFrame(completion: @escaping (String?) -> Void) {
+        guard let conn else { completion(nil); return }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+            data, _, _, _ in
+            if let data { self.buffer.append(data) }
+            // 解析完整帧，跳过 msg_id=7 推送
+            while self.buffer.count >= 12 {
+                let lenBytes = [UInt8](self.buffer[8..<12])
+                let len = Int(UInt32(lenBytes[0]) << 24 | UInt32(lenBytes[1]) << 16
+                              | UInt32(lenBytes[2]) << 8 | UInt32(lenBytes[3]))
+                guard self.buffer.count >= 12 + len else { break }
+                let body = self.buffer.subdata(in: 12..<(12 + len))
+                self.buffer.removeSubrange(0..<(12 + len))
+                let text = String(data: body, encoding: .utf8) ?? ""
+                if text.contains("\"msg_id\":7") { continue }
+                completion(text)
+                return
+            }
+            self.readFrame(completion: completion)
+        }
+    }
+
+    func listFiles(tab: Int, completion: @escaping ([String]) -> Void) {
+        let msg = [1288, 1289, 1290][tab]
+        var all: [String] = []
+        func page(_ offset: Int) {
+            cmd("{\"msg_id\":\(msg),\"token\":\(token),\"param\":\"\(offset)\"}") { resp in
+                guard let r = resp else { completion(all); return }
+                let names = r.components(separatedBy: "\"")
+                    .filter { $0.hasSuffix(".mp4") || $0.hasSuffix(".jpg") }
+                all.append(contentsOf: names)
+                if names.count >= 20 { page(offset + 20) } else { completion(all) }
+            }
+        }
+        page(0)
+    }
+
+    func config(completion: @escaping (String) -> Void) {
+        cmd("{\"msg_id\":3,\"token\":\(token)}") { completion($0 ?? "") }
+    }
+
+    func writeSetting(key: String, value: String,
+                      completion: @escaping (String) -> Void) {
+        cmd("{\"msg_id\":2,\"token\":\(token),\"type\":\"\(key)\",\"param\":\"\(value)\"}") { _ in
+            self.config(completion: completion)
+        }
+    }
+
+    func action(_ msgId: Int, completion: @escaping (String?) -> Void) {
+        cmd("{\"msg_id\":\(msgId),\"token\":\(token)}", completion: completion)
+    }
+
+    static func fileURL(tab: Int, name: String) -> URL {
+        URL(string: "http://\(host)\(dirs[tab])\(name)")!
+    }
+    static func thumbURL(tab: Int, name: String) -> URL {
+        let thm = (name as NSString).deletingPathExtension + ".thm"
+        return URL(string: "http://\(host)\(dirs[tab])\(thm)")!
+    }
+}

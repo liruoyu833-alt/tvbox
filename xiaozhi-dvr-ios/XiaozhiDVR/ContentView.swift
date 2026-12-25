@@ -1,0 +1,287 @@
+import SwiftUI
+import AVKit
+
+struct ContentView: View {
+    @AppStorage("darkMode") private var darkMode = false
+    @State private var tab = 0
+    @State private var files: [[String]] = [[], [], []]
+    @State private var status = "未连接，手机 WiFi 先连记录仪热点"
+    @State private var config = ""
+    @State private var playing: PlayItem?
+    private let client = DVRClient()
+    private let tabs = ["普通录像", "紧急录像", "图片", "设置"]
+    private let icons = ["video.fill", "exclamationmark.triangle.fill",
+                         "photo.fill", "gearshape.fill"]
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: darkMode
+                    ? [Color(red: 0.05, green: 0.07, blue: 0.13),
+                       Color(red: 0.08, green: 0.12, blue: 0.22)]
+                    : [Color(red: 0.95, green: 0.97, blue: 1.0),
+                       Color(red: 0.88, green: 0.92, blue: 0.98)],
+                startPoint: .topLeading, endPoint: .bottomTrailing)
+                .ignoresSafeArea()
+
+            VStack(spacing: 14) {
+                header
+                if tab < 3 { fileGrid } else { settingsList }
+                tabBar
+            }
+            .padding(.horizontal, 16)
+        }
+        .preferredColorScheme(darkMode ? .dark : .light)
+        .onAppear { refresh() }
+        .sheet(item: $playing) { item in
+            VideoPlayer(player: AVPlayer(url: item.url))
+                .ignoresSafeArea()
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(tabs[tab]).font(.largeTitle.bold())
+                Text(status).font(.footnote).foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button {
+                darkMode.toggle()
+            } label: {
+                Image(systemName: darkMode ? "sun.max.fill" : "moon.fill")
+                    .font(.title3)
+                    .frame(width: 46, height: 46)
+            }
+            .glassButton()
+            Button { refresh() } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.title3)
+                    .frame(width: 46, height: 46)
+            }
+            .glassButton()
+        }
+        .padding(.top, 8)
+    }
+
+    private var fileGrid: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
+                                GridItem(.flexible(), spacing: 14)],
+                      spacing: 14) {
+                ForEach(files[tab], id: \.self) { name in
+                    VStack(alignment: .leading, spacing: 8) {
+                        AsyncImage(url: DVRClient.thumbURL(tab: tab, name: name)) {
+                            img in img.resizable().scaledToFill()
+                        } placeholder: {
+                            Color.gray.opacity(0.25)
+                                .overlay(Image(systemName: "play.circle.fill")
+                                    .font(.largeTitle).foregroundStyle(.white))
+                        }
+                        .frame(height: 104)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        Text(pretty(name)).font(.subheadline)
+                    }
+                    .padding(10)
+                    .glassCard()
+                    .onTapGesture {
+                        playing = PlayItem(
+                            url: DVRClient.fileURL(tab: tab, name: name))
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var settingsList: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                ForEach(settingDefs, id: \.0) { def in
+                    Button {
+                        cycle(def)
+                    } label: {
+                        HStack {
+                            Text(def.1)
+                            Spacer()
+                            Text(value(def.0) ?? "未知")
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(18)
+                    }
+                    .buttonStyle(.plain)
+                    .glassCard()
+                }
+                actionRow("立即抓拍", 769)
+                actionRow("立即录紧急视频", 517)
+                Button {
+                    client.action(100) { r in
+                        status = "存储：" + prettyCapacity(r ?? "")
+                    }
+                } label: {
+                    HStack { Text("存储容量"); Spacer()
+                        Image(systemName: "chevron.right")
+                            .foregroundStyle(.tertiary) }
+                    .padding(18)
+                }
+                .buttonStyle(.plain).glassCard()
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func actionRow(_ title: String, _ msg: Int) -> some View {
+        Button {
+            client.action(msg) { r in
+                status = (r?.contains("\"rval\":0") ?? false)
+                    ? "\(title) 已执行" : "\(title) 结果未知"
+            }
+        } label: {
+            HStack { Spacer(); Text(title); Spacer() }.padding(18)
+        }
+        .buttonStyle(.plain).glassCard()
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 6) {
+            ForEach(0..<4, id: \.self) { i in
+                Button {
+                    tab = i
+                    if i == 3 { loadConfig() }
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: icons[i])
+                        Text(tabs[i]).font(.caption2)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .foregroundStyle(tab == i ? .white : .primary)
+                    .background(tab == i
+                        ? AnyShapeStyle(LinearGradient(
+                            colors: [.orange, Color(red: 1, green: 0.42, blue: 0.12)],
+                            startPoint: .leading, endPoint: .trailing))
+                        : AnyShapeStyle(Color.clear))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(6)
+        .glassCard(corner: 32)
+        .padding(.bottom, 6)
+    }
+
+    // MARK: - 数据
+
+    private let settingDefs: [(String, String, [String])] = [
+        ("video_resolution", "录像分辨率", ["1080P@30fps", "720P@30fps"]),
+        ("video_log_duration", "分段时长", ["1minute", "3minute", "5minute"]),
+        ("g_sensor_sensitivity", "紧急录像灵敏度", ["low", "mid", "high", "off"]),
+        ("sound_switch", "录像录音", ["on", "off"]),
+        ("record_switch", "录像开关", ["on", "off"]),
+        ("wdr_switch", "宽动态 WDR", ["on", "off"]),
+    ]
+
+    private func refresh() {
+        status = "连接记录仪中…"
+        client.connect { ok in
+            DispatchQueue.main.async {
+                guard ok else {
+                    status = "连接失败，手机 WiFi 先连记录仪热点"
+                    return
+                }
+                status = "已连接"
+                for t in 0..<3 {
+                    client.listFiles(tab: t) { names in
+                        DispatchQueue.main.async { files[t] = names }
+                    }
+                }
+                loadConfig()
+            }
+        }
+    }
+
+    private func loadConfig() {
+        client.config { c in
+            DispatchQueue.main.async { config = c }
+        }
+    }
+
+    private func value(_ key: String) -> String? {
+        guard let i = config.range(of: key),
+              let colon = config[i.upperBound...].firstIndex(of: ":"),
+              let q1 = config[colon...].firstIndex(of: "\""),
+              let q2 = config[config.index(after: q1)...].firstIndex(of: "\"")
+        else { return nil }
+        return String(config[config.index(after: q1)..<q2])
+    }
+
+    private func cycle(_ def: (String, String, [String])) {
+        let cur = value(def.0)
+        let idx = def.2.firstIndex(of: cur ?? "") ?? -1
+        let next = def.2[(idx + 1) % def.2.count]
+        status = "写入 \(def.1)=\(next)…"
+        client.writeSetting(key: def.0, value: next) { c in
+            DispatchQueue.main.async {
+                config = c
+                status = "\(def.1) 当前：\(value(def.0) ?? "未知")"
+            }
+        }
+    }
+
+    private func prettyCapacity(_ r: String) -> String {
+        func num(_ key: String) -> Double {
+            guard let i = r.range(of: key) else { return 0 }
+            let digits = r[i.upperBound...].prefix {
+                $0.isNumber || $0 == ":" || $0 == " "
+            }.filter { $0.isNumber }
+            return Double(digits) ?? 0
+        }
+        let total = num("total_space") / 1024
+        let free = num("free_space") / 1024
+        return String(format: "总 %.1f GB，空闲 %.1f GB", total, free)
+    }
+
+    private func pretty(_ name: String) -> String {
+        let parts = name.split(separator: "_")
+        guard parts.count >= 3, parts[1].count == 8, parts[2].count == 6
+        else { return name }
+        let d = parts[1], t = parts[2]
+        return "\(d.dropFirst(4).prefix(2))-\(d.suffix(2)) "
+            + "\(t.prefix(2)):\(t.dropFirst(2).prefix(2)):\(t.suffix(2))"
+    }
+}
+
+struct PlayItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+// MARK: - 液态玻璃
+
+extension View {
+    @ViewBuilder
+    func glassCard(corner: CGFloat = 24) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: corner))
+        } else {
+            self.background(.ultraThinMaterial,
+                            in: RoundedRectangle(cornerRadius: corner))
+                .overlay(RoundedRectangle(cornerRadius: corner)
+                    .stroke(.white.opacity(0.35), lineWidth: 1))
+        }
+    }
+
+    @ViewBuilder
+    func glassButton() -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            self.background(.ultraThinMaterial, in: Circle())
+        }
+    }
+}
