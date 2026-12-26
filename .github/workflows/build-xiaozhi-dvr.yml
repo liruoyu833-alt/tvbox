@@ -1,0 +1,24 @@
+name: Build XiaozhiDVR IPA
+on:
+  push:
+    paths: ['xiaozhi-dvr-ios/**', '.github/workflows/build-xiaozhi-dvr.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore icon
+        run: base64 -d xiaozhi-dvr-ios/icon.b64 > xiaozhi-dvr-ios/XiaozhiDVR/Assets.xcassets/AppIcon.appiconset/icon1024.png
+      - name: Build unsigned
+        run: |
+          xcodebuild -project xiaozhi-dvr-ios/XiaozhiDVR.xcodeproj -target XiaozhiDVR -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/XiaozhiDVR.app Payload/
+          zip -qr XiaozhiDVR-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XiaozhiDVR-unsigned-ipa
+          path: XiaozhiDVR-unsigned.ipa
