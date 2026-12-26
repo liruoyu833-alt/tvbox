@@ -120,7 +120,9 @@ struct ContentView: View {
                 actionRow("立即录紧急视频", 517)
                 Button {
                     client.action(100) { r in
-                        status = "存储：" + prettyCapacity(r ?? "")
+                        DispatchQueue.main.async {
+                            status = "存储：" + prettyCapacity(r ?? "")
+                        }
                     }
                 } label: {
                     HStack { Text("存储容量"); Spacer()
@@ -137,8 +139,10 @@ struct ContentView: View {
     private func actionRow(_ title: String, _ msg: Int) -> some View {
         Button {
             client.action(msg) { r in
-                status = (r?.contains("\"rval\":0") ?? false)
-                    ? "\(title) 已执行" : "\(title) 结果未知"
+                DispatchQueue.main.async {
+                    status = (r?.contains("\"rval\":0") ?? false)
+                        ? "\(title) 已执行" : "\(title) 结果未知"
+                }
             }
         } label: {
             HStack { Spacer(); Text(title); Spacer() }.padding(18)

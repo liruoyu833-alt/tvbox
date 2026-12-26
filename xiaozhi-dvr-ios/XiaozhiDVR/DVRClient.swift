@@ -9,13 +9,21 @@ final class DVRClient {
     private var conn: NWConnection?
     private var token = 0
     private var buffer = Data()
+    // 同一条连接上命令必须串行：并行发会让回包串到别的请求上
+    private let queue = DispatchQueue(label: "dvr.cmd")
+    private var pending: [(String, (String?) -> Void)] = []
+    private var busy = false
+    private var connectDone = false
 
     func connect(completion: @escaping (Bool) -> Void) {
         let c = NWConnection(host: NWEndpoint.Host(Self.host),
                              port: 7878, using: .tcp)
         conn = c
+        connectDone = false
         c.stateUpdateHandler = { state in
             if case .ready = state {
+                guard !self.connectDone else { return }
+                self.connectDone = true
                 self.cmd(#"{"msg_id":257,"token":0}"#) { resp in
                     if let r = resp,
                        let m = r.range(of: #""param":\s*(\d+)"#,
@@ -32,6 +40,8 @@ final class DVRClient {
                     }
                 }
             } else if case .failed = state {
+                guard !self.connectDone else { return }
+                self.connectDone = true
                 completion(false)
             }
         }
@@ -39,6 +49,26 @@ final class DVRClient {
     }
 
     func cmd(_ json: String, completion: @escaping (String?) -> Void) {
+        queue.async {
+            self.pending.append((json, completion))
+            self.pump()
+        }
+    }
+
+    private func pump() {
+        guard !busy, !pending.isEmpty else { return }
+        busy = true
+        let (json, completion) = pending.removeFirst()
+        send(json) { resp in
+            self.queue.async {
+                self.busy = false
+                completion(resp)
+                self.pump()
+            }
+        }
+    }
+
+    private func send(_ json: String, completion: @escaping (String?) -> Void) {
         guard let conn else { completion(nil); return }
         var frame = Data("ABBC".utf8)
         frame.append(contentsOf: [0x43, 0, 0, 0])
@@ -54,7 +84,11 @@ final class DVRClient {
     private func readFrame(completion: @escaping (String?) -> Void) {
         guard let conn else { completion(nil); return }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
-            data, _, _, _ in
+            data, _, isComplete, error in
+            if error != nil || (isComplete && (data == nil || data!.isEmpty)) {
+                completion(nil)
+                return
+            }
             if let data { self.buffer.append(data) }
             // 解析完整帧，跳过 msg_id=7 推送
             while self.buffer.count >= 12 {
