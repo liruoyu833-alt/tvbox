@@ -11,8 +11,7 @@ jobs:
       - name: Restore icon
         run: base64 -D -i xiaozhi-dvr-ios/icon.b64 -o xiaozhi-dvr-ios/XiaozhiDVR/Assets.xcassets/AppIcon.appiconset/icon1024.png
       - name: Build unsigned
-        run: |
-          xcodebuild -project xiaozhi-dvr-ios/XiaozhiDVR.xcodeproj -target XiaozhiDVR -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+        run: bash xiaozhi-dvr-ios/build.sh
       - name: Package IPA
         run: |
           mkdir -p Payload
