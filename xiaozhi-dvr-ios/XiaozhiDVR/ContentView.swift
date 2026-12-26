@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var status = "未连接，手机 WiFi 先连记录仪热点"
     @State private var config = ""
     @State private var playing: PlayItem?
+    @State private var dragPos: CGFloat?
     private let client = DVRClient()
     private let tabs = ["实时画面", "普通录像", "紧急录像", "图片", "设置"]
     private let icons = ["eye.fill", "video.fill", "exclamationmark.triangle.fill",
@@ -167,25 +168,35 @@ struct ContentView: View {
                             startPoint: .leading, endPoint: .trailing))
                         : AnyShapeStyle(Color.clear))
                     .clipShape(Capsule())
+                    .scaleEffect(dragScale(i))
                     .contentShape(Rectangle())
                 }
             }
             .padding(6)
             .glassCard(corner: 32)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: dragPos)
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { v in
                         let w = geo.size.width / 5
                         let i = min(4, max(0, Int(v.location.x / w)))
+                        dragPos = v.location.x / w - 0.5
                         if tab != i {
                             tab = i
                             if i == 4 { loadConfig() }
                         }
                     }
+                    .onEnded { _ in dragPos = nil }
             )
         }
         .frame(height: 64)
         .padding(.bottom, 6)
+    }
+
+    private func dragScale(_ i: Int) -> CGFloat {
+        guard let p = dragPos else { return 1 }
+        let d = abs(CGFloat(i) - p)
+        return 1 + 0.22 * max(0, 1 - d)
     }
 
     // MARK: - 数据
