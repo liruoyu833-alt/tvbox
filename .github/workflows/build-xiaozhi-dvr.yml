@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Restore icon
-        run: base64 -d xiaozhi-dvr-ios/icon.b64 > xiaozhi-dvr-ios/XiaozhiDVR/Assets.xcassets/AppIcon.appiconset/icon1024.png
+        run: base64 -D xiaozhi-dvr-ios/icon.b64 > xiaozhi-dvr-ios/XiaozhiDVR/Assets.xcassets/AppIcon.appiconset/icon1024.png
       - name: Build unsigned
         run: |
           xcodebuild -project xiaozhi-dvr-ios/XiaozhiDVR.xcodeproj -target XiaozhiDVR -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
