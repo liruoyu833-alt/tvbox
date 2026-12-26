@@ -9,9 +9,9 @@ struct ContentView: View {
     @State private var config = ""
     @State private var playing: PlayItem?
     private let client = DVRClient()
-    private let tabs = ["普通录像", "紧急录像", "图片", "实时画面", "设置"]
-    private let icons = ["video.fill", "exclamationmark.triangle.fill",
-                         "photo.fill", "eye.fill", "gearshape.fill"]
+    private let tabs = ["实时画面", "普通录像", "紧急录像", "图片", "设置"]
+    private let icons = ["eye.fill", "video.fill", "exclamationmark.triangle.fill",
+                         "photo.fill", "gearshape.fill"]
 
     var body: some View {
         ZStack {
@@ -26,7 +26,7 @@ struct ContentView: View {
 
             VStack(spacing: 14) {
                 header
-                if tab < 3 { fileGrid } else if tab == 3 { RTSPPreviewView(status: $status).clipShape(RoundedRectangle(cornerRadius: 20)) } else { settingsList }
+                if tab == 0 { RTSPPreviewView(status: $status).clipShape(RoundedRectangle(cornerRadius: 20)) } else if tab < 4 { fileGrid } else { settingsList }
                 tabBar
             }
             .padding(.horizontal, 16)
@@ -70,9 +70,9 @@ struct ContentView: View {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
                                 GridItem(.flexible(), spacing: 14)],
                       spacing: 14) {
-                ForEach(files[tab], id: \.self) { name in
+                ForEach(files[tab - 1], id: \.self) { name in
                     VStack(alignment: .leading, spacing: 8) {
-                        AsyncImage(url: DVRClient.thumbURL(tab: tab, name: name)) {
+                        AsyncImage(url: DVRClient.thumbURL(tab: tab - 1, name: name)) {
                             img in img.resizable().scaledToFill()
                         } placeholder: {
                             Color.gray.opacity(0.25)
@@ -88,7 +88,7 @@ struct ContentView: View {
                     .glassCard()
                     .onTapGesture {
                         playing = PlayItem(
-                            url: DVRClient.fileURL(tab: tab, name: name))
+                            url: DVRClient.fileURL(tab: tab - 1, name: name))
                     }
                 }
             }
@@ -151,12 +151,9 @@ struct ContentView: View {
     }
 
     private var tabBar: some View {
-        HStack(spacing: 6) {
-            ForEach(0..<5, id: \.self) { i in
-                Button {
-                    tab = i
-                    if i == 4 { loadConfig() }
-                } label: {
+        GeometryReader { geo in
+            HStack(spacing: 6) {
+                ForEach(0..<5, id: \.self) { i in
                     VStack(spacing: 3) {
                         Image(systemName: icons[i])
                         Text(tabs[i]).font(.caption2)
@@ -170,12 +167,24 @@ struct ContentView: View {
                             startPoint: .leading, endPoint: .trailing))
                         : AnyShapeStyle(Color.clear))
                     .clipShape(Capsule())
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
             }
+            .padding(6)
+            .glassCard(corner: 32)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        let w = geo.size.width / 5
+                        let i = min(4, max(0, Int(v.location.x / w)))
+                        if tab != i {
+                            tab = i
+                            if i == 4 { loadConfig() }
+                        }
+                    }
+            )
         }
-        .padding(6)
-        .glassCard(corner: 32)
+        .frame(height: 64)
         .padding(.bottom, 6)
     }
 
