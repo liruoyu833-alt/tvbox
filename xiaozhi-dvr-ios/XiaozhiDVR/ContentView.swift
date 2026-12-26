@@ -9,9 +9,9 @@ struct ContentView: View {
     @State private var config = ""
     @State private var playing: PlayItem?
     private let client = DVRClient()
-    private let tabs = ["普通录像", "紧急录像", "图片", "设置"]
+    private let tabs = ["普通录像", "紧急录像", "图片", "实时画面", "设置"]
     private let icons = ["video.fill", "exclamationmark.triangle.fill",
-                         "photo.fill", "gearshape.fill"]
+                         "photo.fill", "eye.fill", "gearshape.fill"]
 
     var body: some View {
         ZStack {
@@ -26,7 +26,7 @@ struct ContentView: View {
 
             VStack(spacing: 14) {
                 header
-                if tab < 3 { fileGrid } else { settingsList }
+                if tab < 3 { fileGrid } else if tab == 3 { RTSPPreviewView(status: $status).clipShape(RoundedRectangle(cornerRadius: 20)) } else { settingsList }
                 tabBar
             }
             .padding(.horizontal, 16)
@@ -152,10 +152,10 @@ struct ContentView: View {
 
     private var tabBar: some View {
         HStack(spacing: 6) {
-            ForEach(0..<4, id: \.self) { i in
+            ForEach(0..<5, id: \.self) { i in
                 Button {
                     tab = i
-                    if i == 3 { loadConfig() }
+                    if i == 4 { loadConfig() }
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: icons[i])
