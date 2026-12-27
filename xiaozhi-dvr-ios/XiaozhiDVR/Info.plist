@@ -19,5 +19,7 @@
     <array><string>UIInterfaceOrientationPortrait</string>
     <string>UIInterfaceOrientationLandscapeLeft</string>
     <string>UIInterfaceOrientationLandscapeRight</string></array>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>把行车记录视频保存到相册</string>
 </dict>
 </plist>

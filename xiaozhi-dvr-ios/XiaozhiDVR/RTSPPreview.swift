@@ -23,6 +23,9 @@ struct RTSPPreviewView: UIViewRepresentable {
 final class PreviewUIView: UIView {
     var onStatus: ((String) -> Void)?
     private let displayLayer = AVSampleBufferDisplayLayer()
+    private let diagLabel = UILabel()
+    private var bytesReceived = 0
+    private var rtpPackets = 0
     private var conn: NWConnection?
     private var buffer = Data()
     private var cseq = 0
@@ -42,12 +45,27 @@ final class PreviewUIView: UIView {
         super.init(frame: frame)
         backgroundColor = .black
         displayLayer.videoGravity = .resizeAspect
+        var tb: CMTimebase?
+        CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb)
+        if let tb {
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+        }
         layer.addSublayer(displayLayer)
+        diagLabel.textColor = .white
+        diagLabel.font = .systemFont(ofSize: 13)
+        diagLabel.numberOfLines = 3
+        diagLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        diagLabel.text = "实时画面连接中…"
+        addSubview(diagLabel)
     }
     required init?(coder: NSCoder) { fatalError() }
     override func layoutSubviews() {
         super.layoutSubviews()
         displayLayer.frame = bounds
+        diagLabel.frame = CGRect(x: 10, y: bounds.height - 64,
+                                 width: bounds.width - 20, height: 54)
     }
 
     func start() {
@@ -86,6 +104,7 @@ final class PreviewUIView: UIView {
         conn?.receive(minimumIncompleteLength: 1, maximumLength: 262144) { [weak self] data, _, isComplete, _ in
             guard let self, !self.stopped else { return }
             if let data, !data.isEmpty {
+                self.bytesReceived += data.count
                 self.buffer.append(data)
                 self.process()
             }
@@ -131,6 +150,7 @@ final class PreviewUIView: UIView {
     }
 
     private func handleResponse(head: String, body: Data) {
+        diag(String(head.prefix(40)).replacingOccurrences(of: "\r\n", with: " "))
         switch stage {
         case 0:
             stage = 1
@@ -149,6 +169,7 @@ final class PreviewUIView: UIView {
         case 3:
             stage = 4
             onStatus?("实时画面已连接，等待画面…")
+            diag("PLAY已发")
         default: break
         }
     }
@@ -193,7 +214,14 @@ final class PreviewUIView: UIView {
         if status == noErr { formatDesc = desc }
     }
 
+    private func diag(_ extra: String = "") {
+        let text = "阶段\(stage) 收到\(bytesReceived / 1024)KB RTP包\(rtpPackets) 帧\(frameCount) \(extra)"
+        DispatchQueue.main.async { [weak self] in self?.diagLabel.text = text }
+    }
+
     private func handleRTP(_ pkt: Data) {
+        rtpPackets += 1
+        if rtpPackets % 30 == 0 { diag() }
         guard pkt.count > 12 else { return }
         let cc = Int(pkt[pkt.startIndex] & 0x0F)
         let marker = pkt[pkt.startIndex + 1] & 0x80 != 0

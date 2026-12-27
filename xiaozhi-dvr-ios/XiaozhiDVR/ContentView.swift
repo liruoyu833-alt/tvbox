@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import Photos
 
 struct ContentView: View {
     @AppStorage("darkMode") private var darkMode = false
@@ -35,8 +36,18 @@ struct ContentView: View {
         .preferredColorScheme(darkMode ? .dark : .light)
         .onAppear { refresh() }
         .sheet(item: $playing) { item in
-            VideoPlayer(player: AVPlayer(url: item.url))
-                .ignoresSafeArea()
+            ZStack(alignment: .bottom) {
+                VideoPlayer(player: AVPlayer(url: item.url))
+                    .ignoresSafeArea()
+                Button {
+                    saveToAlbum(url: item.url, name: item.name)
+                } label: {
+                    Label("保存到相册", systemImage: "square.and.arrow.down")
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                }
+                .glassButton()
+                .padding(.bottom, 90)
+            }
         }
     }
 
@@ -89,7 +100,15 @@ struct ContentView: View {
                     .glassCard()
                     .onTapGesture {
                         playing = PlayItem(
-                            url: DVRClient.fileURL(tab: tab - 1, name: name))
+                            url: DVRClient.fileURL(tab: tab - 1, name: name),
+                            name: name)
+                    }
+                    .contextMenu {
+                        Button {
+                            saveToAlbum(tab: tab - 1, name: name)
+                        } label: {
+                            Label("保存到相册", systemImage: "square.and.arrow.down")
+                        }
                     }
                 }
             }
@@ -236,12 +255,12 @@ struct ContentView: View {
     }
 
     private func value(_ key: String) -> String? {
-        guard let i = config.range(of: key),
-              let colon = config[i.upperBound...].firstIndex(of: ":"),
-              let q1 = config[colon...].firstIndex(of: "\""),
-              let q2 = config[config.index(after: q1)...].firstIndex(of: "\"")
-        else { return nil }
-        return String(config[config.index(after: q1)..<q2])
+        let pattern = "\"\\(key)\"\\s*:\\s*\"([^\"]*)\""
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: config,
+                                    range: NSRange(config.startIndex..., in: config)),
+              let r = Range(m.range(at: 1), in: config) else { return nil }
+        return String(config[r])
     }
 
     private func cycle(_ def: (String, String, [String])) {
@@ -259,15 +278,59 @@ struct ContentView: View {
 
     private func prettyCapacity(_ r: String) -> String {
         func num(_ key: String) -> Double {
-            guard let i = r.range(of: key) else { return 0 }
-            let digits = r[i.upperBound...].prefix {
-                $0.isNumber || $0 == ":" || $0 == " "
-            }.filter { $0.isNumber }
-            return Double(digits) ?? 0
+            let pattern = "\"\\(key)\"\\s*:\\s*(\\d+)"
+            guard let re = try? NSRegularExpression(pattern: pattern),
+                  let m = re.firstMatch(in: r, range: NSRange(r.startIndex..., in: r)),
+                  let range = Range(m.range(at: 1), in: r) else { return 0 }
+            return Double(r[range]) ?? 0
         }
         let total = num("total_space") / 1024
         let free = num("free_space") / 1024
-        return String(format: "总 %.1f GB，空闲 %.1f GB", total, free)
+        if total == 0 { return "查不到，回应：" + String(r.prefix(80)) }
+        return String(format: "总 %.1f GB，空闲 %.1f GB，已用 %.1f GB",
+                      total, free, total - free)
+    }
+
+    private func saveToAlbum(tab: Int, name: String) {
+        saveToAlbum(url: DVRClient.fileURL(tab: tab, name: name), name: name)
+    }
+
+    private func saveToAlbum(url: URL, name: String) {
+        status = "下载中，保存到相册…"
+        URLSession.shared.downloadTask(with: url) { tmp, _, error in
+            guard let tmp, error == nil else {
+                DispatchQueue.main.async { status = "下载失败，确认连着记录仪热点" }
+                return
+            }
+            let ext = (name as NSString).pathExtension.lowercased()
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent(name.isEmpty ? "dvr.mp4" : name)
+            try? FileManager.default.removeItem(at: dest)
+            do { try FileManager.default.moveItem(at: tmp, to: dest) }
+            catch {
+                DispatchQueue.main.async { status = "保存失败：文件处理出错" }
+                return
+            }
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { auth in
+                guard auth == .authorized || auth == .limited else {
+                    DispatchQueue.main.async {
+                        status = "没相册权限，去设置里给小智记录仪开相册"
+                    }
+                    return
+                }
+                PHPhotoLibrary.shared().performChanges {
+                    if ext == "jpg" || ext == "jpeg" || ext == "png" {
+                        PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: dest)
+                    } else {
+                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dest)
+                    }
+                } completionHandler: { ok, _ in
+                    DispatchQueue.main.async {
+                        status = ok ? "已保存到相册" : "保存到相册失败"
+                    }
+                }
+            }
+        }.resume()
     }
 
     private func pretty(_ name: String) -> String {
@@ -283,6 +346,7 @@ struct ContentView: View {
 struct PlayItem: Identifiable {
     let id = UUID()
     let url: URL
+    var name: String = ""
 }
 
 // MARK: - 液态玻璃
