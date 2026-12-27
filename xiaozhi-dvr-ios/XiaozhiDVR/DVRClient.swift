@@ -1,29 +1,32 @@
 import Foundation
 import Network
 
-/// 领克官方行车记录仪本地协议（与车机版小智记录仪同一套）
-/// 7878 控制口：帧 = "ABBC" + 4字节 + 4字节大端JSON长度 + JSON
+/// 领克官方行车记录仪本地协议（与车机版同一套）
+/// 单接收循环 + 按 msg_id 分发回包，避免多接收者抢数据
 final class DVRClient {
     static let host = "192.168.42.1"
     static let dirs = ["/SD/DCIM/", "/SD/EVENT/", "/SD/CUSTOM/"]
     private var conn: NWConnection?
     private var token = 0
-    private var buffer = Data()
-    // 同一条连接上命令必须串行：并行发会让回包串到别的请求上
+    private var buffer = [UInt8]()
     private let queue = DispatchQueue(label: "dvr.cmd")
-    private var pending: [(String, Double, (String?) -> Void)] = []
-    private var busy = false
+    private var waiters: [Int: [(String?) -> Void]] = [:]
     private var connectDone = false
 
     func connect(completion: @escaping (Bool) -> Void) {
+        conn?.cancel()
+        buffer = []
+        waiters = [:]
         let c = NWConnection(host: NWEndpoint.Host(Self.host),
                              port: 7878, using: .tcp)
         conn = c
         connectDone = false
-        c.stateUpdateHandler = { state in
+        c.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
             if case .ready = state {
                 guard !self.connectDone else { return }
                 self.connectDone = true
+                self.receiveLoop()
                 self.cmd(#"{"msg_id":257,"token":0}"#) { resp in
                     if let r = resp,
                        let m = r.range(of: #""param":\s*(\d+)"#,
@@ -31,11 +34,11 @@ final class DVRClient {
                         self.token = Int(r[m].split(separator: ":").last?
                             .trimmingCharacters(in: .whitespaces) ?? "0") ?? 0
                     }
-                    // 连接即校时
                     let f = DateFormatter()
                     f.dateFormat = "yyyy-MM-dd HH:mm:ss"
                     let now = f.string(from: Date())
-                    self.cmd("{\"msg_id\":2,\"token\":\(self.token),\"type\":\"date_time\",\"param\":\"\(now)\"}") { _ in
+                    self.cmd("{\"msg_id\":2,\"token\":\(self.token),\"type\":\"date_time\",\"param\":\"\(now)\"}",
+                             timeout: 2) { _ in
                         completion(self.token != 0)
                     }
                 }
@@ -48,46 +51,77 @@ final class DVRClient {
         c.start(queue: .global())
     }
 
-    func cmd(_ json: String, timeout: Double = 15,
-             completion: @escaping (String?) -> Void) {
-        queue.async {
-            self.pending.append((json, timeout, completion))
-            self.pump()
+    private func receiveLoop() {
+        conn?.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+            [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.queue.async {
+                    self.buffer.append(contentsOf: data)
+                    self.parseFrames()
+                }
+            }
+            if error == nil && !isComplete { self.receiveLoop() }
         }
     }
 
-    private func pump() {
-        guard !busy, !pending.isEmpty else { return }
-        busy = true
-        let (json, timeout, completion) = pending.removeFirst()
-        send(json, timeout: timeout) { resp in
-            self.queue.async {
-                self.busy = false
-                completion(resp)
-                self.pump()
+    private func parseFrames() {
+        while buffer.count >= 12 {
+            // 同步到 ABBC 帧头
+            if !(buffer[0] == 0x41 && buffer[1] == 0x42
+                    && buffer[2] == 0x42 && buffer[3] == 0x43) {
+                buffer.removeFirst()
+                continue
+            }
+            let len = Int(buffer[8]) << 24 | Int(buffer[9]) << 16
+                    | Int(buffer[10]) << 8 | Int(buffer[11])
+            if len <= 0 || len > 1048576 { buffer.removeFirst(4); continue }
+            guard buffer.count >= 12 + len else { return }
+            let body = Array(buffer[12..<(12 + len)])
+            buffer.removeFirst(12 + len)
+            let text = String(bytes: body, encoding: .utf8) ?? ""
+            let rid = Self.msgId(of: text)
+            if rid == 7 { continue }
+            if var list = waiters[rid], !list.isEmpty {
+                let cb = list.removeFirst()
+                waiters[rid] = list
+                cb(text)
             }
         }
     }
 
-    private func send(_ json: String, timeout: Double, completion: @escaping (String?) -> Void) {
-        guard let conn else { completion(nil); return }
-        var frame = Data("ABBC".utf8)
-        frame.append(contentsOf: [0x43, 0, 0, 0])
-        let body = Data(json.utf8)
-        var len = UInt32(body.count).bigEndian
-        frame.append(Data(bytes: &len, count: 4))
-        frame.append(body)
-        // 有些写入设备不回 ack：3秒没回应就当已发送，靠回读确认
-        var done = false
-        let finish: (String?) -> Void = { resp in
-            guard !done else { return }
-            done = true
-            completion(resp)
+    func cmd(_ json: String, timeout: Double = 10,
+             completion: @escaping (String?) -> Void) {
+        let expect = Self.msgId(of: json)
+        queue.async {
+            var done = false
+            let finish: (String?) -> Void = { resp in
+                self.queue.async {
+                    guard !done else { return }
+                    done = true
+                    completion(resp)
+                }
+            }
+            self.waiters[expect, default: []].append(finish)
+            var frame = Data("ABBC".utf8)
+            frame.append(contentsOf: [0x43, 0, 0, 0])
+            let body = Data(json.utf8)
+            var len = UInt32(body.count).bigEndian
+            frame.append(Data(bytes: &len, count: 4))
+            frame.append(body)
+            self.conn?.send(content: frame,
+                            completion: .contentProcessed { _ in })
+            self.queue.asyncAfter(deadline: .now() + timeout) {
+                // 超时：摘掉自己的等待者，避免迟到回包串给下一条
+                if var list = self.waiters[expect],
+                   let idx = list.firstIndex(where: { _ in true }) {
+                    _ = idx
+                    list.removeAll()
+                    self.waiters[expect] = list
+                }
+                finish(nil)
+            }
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(nil) }
-        conn.send(content: frame, completion: .contentProcessed { _ in
-            self.readFrame(expect: Self.msgId(of: json), completion: finish)
-        })
     }
 
     static func msgId(of json: String) -> Int {
@@ -95,34 +129,6 @@ final class DVRClient {
                                  options: .regularExpression) else { return -1 }
         return Int(json[r].split(separator: ":").last?
             .trimmingCharacters(in: .whitespaces) ?? "-1") ?? -1
-    }
-
-    private func readFrame(expect: Int, completion: @escaping (String?) -> Void) {
-        guard let conn else { completion(nil); return }
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
-            data, _, isComplete, error in
-            if error != nil || (isComplete && (data == nil || data!.isEmpty)) {
-                completion(nil)
-                return
-            }
-            if let data { self.buffer.append(data) }
-            // 解析完整帧，跳过 msg_id=7 推送
-            while self.buffer.count >= 12 {
-                let lenBytes = [UInt8](self.buffer[8..<12])
-                let len = Int(UInt32(lenBytes[0]) << 24 | UInt32(lenBytes[1]) << 16
-                              | UInt32(lenBytes[2]) << 8 | UInt32(lenBytes[3]))
-                guard self.buffer.count >= 12 + len else { break }
-                let body = self.buffer.subdata(in: 12..<(12 + len))
-                self.buffer.removeSubrange(0..<(12 + len))
-                let text = String(data: body, encoding: .utf8) ?? ""
-                let rid = Self.msgId(of: text)
-                if rid == 7 { continue }
-                if expect > 0 && rid != expect { continue }
-                completion(text)
-                return
-            }
-            self.readFrame(expect: expect, completion: completion)
-        }
     }
 
     func listFiles(tab: Int, completion: @escaping ([String]) -> Void) {

@@ -44,6 +44,7 @@ final class PreviewUIView: UIView {
     private var vtSession: VTDecompressionSession?
     private let ciContext = CIContext()
     private var decodedFrames = 0
+    private var sawIDR = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -293,6 +294,9 @@ final class PreviewUIView: UIView {
             avcc.append(nal)
         }
         guard !avcc.isEmpty else { return }
+        let hasIDR = auNals.contains { !$0.isEmpty && ($0[$0.startIndex] & 0x1F) == 5 }
+        if hasIDR { sawIDR = true }
+        guard sawIDR else { diag("等待关键帧…"); return }
         var block: CMBlockBuffer?
         let dataCopy = avcc
         let st = CMBlockBufferCreateWithMemoryBlock(
@@ -347,7 +351,14 @@ final class PreviewUIView: UIView {
             vtSession, sampleBuffer: sample, flags: [],
             infoFlagsOut: nil) { [weak self] status, _, imageBuffer, _, _ in
             guard let self, status == noErr, let imageBuffer else {
-                if status != noErr { self?.diag("解码失败\(status)") }
+                if status != noErr {
+                    self?.diag("解码失败\(status)，等下一关键帧")
+                    self?.sawIDR = false
+                    if let s = self?.vtSession {
+                        VTDecompressionSessionInvalidate(s)
+                    }
+                    self?.vtSession = nil
+                }
                 return
             }
             self.decodedFrames += 1
