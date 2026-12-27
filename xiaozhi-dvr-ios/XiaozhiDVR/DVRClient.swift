@@ -11,7 +11,7 @@ final class DVRClient {
     private var buffer = Data()
     // 同一条连接上命令必须串行：并行发会让回包串到别的请求上
     private let queue = DispatchQueue(label: "dvr.cmd")
-    private var pending: [(String, (String?) -> Void)] = []
+    private var pending: [(String, Double, (String?) -> Void)] = []
     private var busy = false
     private var connectDone = false
 
@@ -48,9 +48,10 @@ final class DVRClient {
         c.start(queue: .global())
     }
 
-    func cmd(_ json: String, completion: @escaping (String?) -> Void) {
+    func cmd(_ json: String, timeout: Double = 15,
+             completion: @escaping (String?) -> Void) {
         queue.async {
-            self.pending.append((json, completion))
+            self.pending.append((json, timeout, completion))
             self.pump()
         }
     }
@@ -58,8 +59,8 @@ final class DVRClient {
     private func pump() {
         guard !busy, !pending.isEmpty else { return }
         busy = true
-        let (json, completion) = pending.removeFirst()
-        send(json) { resp in
+        let (json, timeout, completion) = pending.removeFirst()
+        send(json, timeout: timeout) { resp in
             self.queue.async {
                 self.busy = false
                 completion(resp)
@@ -68,7 +69,7 @@ final class DVRClient {
         }
     }
 
-    private func send(_ json: String, completion: @escaping (String?) -> Void) {
+    private func send(_ json: String, timeout: Double, completion: @escaping (String?) -> Void) {
         guard let conn else { completion(nil); return }
         var frame = Data("ABBC".utf8)
         frame.append(contentsOf: [0x43, 0, 0, 0])
@@ -83,7 +84,7 @@ final class DVRClient {
             done = true
             completion(resp)
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { finish(nil) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(nil) }
         conn.send(content: frame, completion: .contentProcessed { _ in
             self.readFrame(expect: Self.msgId(of: json), completion: finish)
         })
@@ -145,7 +146,8 @@ final class DVRClient {
 
     func writeSetting(key: String, value: String,
                       completion: @escaping (String) -> Void) {
-        cmd("{\"msg_id\":2,\"token\":\(token),\"type\":\"\(key)\",\"param\":\"\(value)\"}") { _ in
+        cmd("{\"msg_id\":2,\"token\":\(token),\"type\":\"\(key)\",\"param\":\"\(value)\"}",
+            timeout: 3) { _ in
             self.config(completion: completion)
         }
     }

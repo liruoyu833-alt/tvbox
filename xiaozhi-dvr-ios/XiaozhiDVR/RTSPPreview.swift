@@ -2,6 +2,7 @@ import SwiftUI
 import Network
 import AVFoundation
 import VideoToolbox
+import CoreImage
 
 /// 实时画面：RTSP over TCP（interleaved）+ RTP H264 解包 + 硬解显示。
 /// 与车机版 RtspPreview 同一条流：rtsp://192.168.42.1:554/liveRTSP/av4
@@ -40,6 +41,9 @@ final class PreviewUIView: UIView {
     private var lastTimestamp: UInt32 = 0
     private var frameCount = 0
     private var stopped = false
+    private var vtSession: VTDecompressionSession?
+    private let ciContext = CIContext()
+    private var decodedFrames = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -323,10 +327,41 @@ final class PreviewUIView: UIView {
         }
         frameCount += 1
         if frameCount == 1 { onStatus?("实时画面播放中") }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if self.displayLayer.status == .failed { self.displayLayer.flush() }
-            self.displayLayer.enqueue(sample)
+        decode(sample)
+    }
+
+    private func decode(_ sample: CMSampleBuffer) {
+        if vtSession == nil, let formatDesc {
+            var session: VTDecompressionSession?
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            let st = VTDecompressionSessionCreate(
+                allocator: kCFAllocatorDefault, formatDescription: formatDesc,
+                decoderSpecification: nil,
+                imageBufferAttributes: attrs as CFDictionary,
+                outputCallback: nil, decompressionSessionOut: &session)
+            if st == noErr { vtSession = session } else { diag("VT创建失败\(st)") }
+        }
+        guard let vtSession else { return }
+        VTDecompressionSessionDecodeFrame(
+            vtSession, sampleBuffer: sample, flags: [],
+            infoFlagsOut: nil) { [weak self] status, _, imageBuffer, _, _ in
+            guard let self, status == noErr, let imageBuffer else {
+                if status != noErr { self?.diag("解码失败\(status)") }
+                return
+            }
+            self.decodedFrames += 1
+            let ci = CIImage(cvPixelBuffer: imageBuffer)
+            guard let cg = self.ciContext.createCGImage(ci, from: ci.extent)
+            else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.layer.contents = cg
+                self.layer.contentsGravity = .resizeAspect
+                if self.decodedFrames % 30 == 0 {
+                    self.diag("已解码\(self.decodedFrames)")
+                }
+            }
         }
     }
 }
