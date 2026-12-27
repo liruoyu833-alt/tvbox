@@ -76,12 +76,27 @@ final class DVRClient {
         var len = UInt32(body.count).bigEndian
         frame.append(Data(bytes: &len, count: 4))
         frame.append(body)
+        // 有些写入设备不回 ack：3秒没回应就当已发送，靠回读确认
+        var done = false
+        let finish: (String?) -> Void = { resp in
+            guard !done else { return }
+            done = true
+            completion(resp)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { finish(nil) }
         conn.send(content: frame, completion: .contentProcessed { _ in
-            self.readFrame(completion: completion)
+            self.readFrame(expect: Self.msgId(of: json), completion: finish)
         })
     }
 
-    private func readFrame(completion: @escaping (String?) -> Void) {
+    static func msgId(of json: String) -> Int {
+        guard let r = json.range(of: #""msg_id"\s*:\s*(\d+)"#,
+                                 options: .regularExpression) else { return -1 }
+        return Int(json[r].split(separator: ":").last?
+            .trimmingCharacters(in: .whitespaces) ?? "-1") ?? -1
+    }
+
+    private func readFrame(expect: Int, completion: @escaping (String?) -> Void) {
         guard let conn else { completion(nil); return }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
             data, _, isComplete, error in
@@ -99,11 +114,13 @@ final class DVRClient {
                 let body = self.buffer.subdata(in: 12..<(12 + len))
                 self.buffer.removeSubrange(0..<(12 + len))
                 let text = String(data: body, encoding: .utf8) ?? ""
-                if text.contains("\"msg_id\":7") { continue }
+                let rid = Self.msgId(of: text)
+                if rid == 7 { continue }
+                if expect > 0 && rid != expect { continue }
                 completion(text)
                 return
             }
-            self.readFrame(completion: completion)
+            self.readFrame(expect: expect, completion: completion)
         }
     }
 
