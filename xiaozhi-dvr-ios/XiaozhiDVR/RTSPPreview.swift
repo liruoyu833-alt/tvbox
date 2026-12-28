@@ -274,12 +274,6 @@ final class PreviewUIView: UIView {
         }
         if formatDesc == nil { makeFormat() }
         guard let formatDesc else { return }
-        if frameCount < 3 {
-            let desc = auNals.map {
-                "\($0.isEmpty ? -1 : Int($0[$0.startIndex] & 0x1F)):\($0.count)"
-            }.joined(separator: ",")
-            diag("NAL \(desc)")
-        }
         var avcc = Data()
         if hasIDR, let sps, let pps {
             for nal in [sps, pps] {
@@ -340,7 +334,7 @@ final class PreviewUIView: UIView {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if self.displayLayer.status == .failed {
-                self.diag("显示层失败 \(String(describing: self.displayLayer.error))，重建")
+                self.diag("显示层失败，重建")
                 self.displayLayer.flush()
                 self.sawIDR = false
             }
