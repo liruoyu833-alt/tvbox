@@ -49,6 +49,13 @@ final class PreviewUIView: UIView {
         super.init(frame: frame)
         backgroundColor = .black
         displayLayer.videoGravity = .resizeAspect
+        var tb: CMTimebase?
+        CMTimebaseCreateWithMasterClock(allocator: kCFAllocatorDefault,
+            masterClock: CMClockGetHostTimeClock(), timebaseOut: &tb)
+        if let tb {
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+        }
         layer.addSublayer(displayLayer)
         diagLabel.textColor = .white
         diagLabel.font = .systemFont(ofSize: 13)
