@@ -44,6 +44,7 @@ final class PreviewUIView: UIView {
     private var stopped = false
     private var decodedFrames = 0
     private var sawIDR = false
+    private var nalSeen = Set<Int>()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -244,6 +245,7 @@ final class PreviewUIView: UIView {
         lastTimestamp = ts
         let payload = Data(pkt[(pkt.startIndex + off)...])
         let nalType = payload[payload.startIndex] & 0x1F
+        nalSeen.insert(Int(nalType))
         switch nalType {
         case 1...23:
             auNals.append(payload)
@@ -302,7 +304,7 @@ final class PreviewUIView: UIView {
         }
         guard !avcc.isEmpty else { return }
         if hasIDR { sawIDR = true }
-        guard sawIDR else { diag("等待关键帧…"); return }
+        guard sawIDR else { diag("等待关键帧 NAL:\(nalSeen.sorted())"); return }
         var block: CMBlockBuffer?
         let dataCopy = avcc
         let st = CMBlockBufferCreateWithMemoryBlock(

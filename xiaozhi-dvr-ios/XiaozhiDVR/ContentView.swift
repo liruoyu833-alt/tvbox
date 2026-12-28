@@ -263,6 +263,9 @@ struct ContentView: View {
                     }
                 } else if !c.isEmpty {
                     config = c
+                    status = "配置已读 \(c.count)字"
+                } else {
+                    status = "配置读取无回包"
                 }
             }
         }
