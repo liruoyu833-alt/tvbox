@@ -333,11 +333,6 @@ final class PreviewUIView: UIView {
     private func decode(_ sample: CMSampleBuffer) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if self.displayLayer.status == .failed {
-                self.diag("显示层失败，重建")
-                self.displayLayer.flush()
-                self.sawIDR = false
-            }
             self.displayLayer.enqueue(sample)
             self.decodedFrames += 1
             if self.decodedFrames == 1 {
