@@ -73,8 +73,13 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $liveFull) {
             ZStack(alignment: .topTrailing) {
                 Color.black.ignoresSafeArea()
-                RTSPPreviewView(status: $status, fill: true)
-                    .ignoresSafeArea()
+                GeometryReader { geo in
+                    RTSPPreviewView(status: $status, fill: true)
+                        .frame(width: geo.size.height, height: geo.size.width)
+                        .rotationEffect(.degrees(90))
+                        .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                }
+                .ignoresSafeArea()
                 Button {
                     liveFull = false
                 } label: {
@@ -326,13 +331,11 @@ struct ContentView: View {
     }
 
     private func value(_ key: String) -> String? {
-        let pattern = "\"\\(key)\"\\s*:\\s*\"([^\"]*)\""
-        let text = config.replacingOccurrences(of: "\\\"", with: "\"")
-        guard let re = try? NSRegularExpression(pattern: pattern),
-              let m = re.firstMatch(in: text,
-                                    range: NSRange(text.startIndex..., in: text)),
-              let r = Range(m.range(at: 1), in: text) else { return nil }
-        return String(text[r])
+        let marker = "\"" + key + "\":\""
+        guard let r = config.range(of: marker) else { return nil }
+        let rest = config[r.upperBound...]
+        guard let end = rest.firstIndex(of: "\"") else { return nil }
+        return String(rest[..<end])
     }
 
     private func cycle(_ def: (String, String, [String])) {

@@ -66,6 +66,7 @@ final class PreviewUIView: UIView {
         diagLabel.numberOfLines = 3
         diagLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
         diagLabel.text = "实时画面连接中…"
+        diagLabel.isHidden = true
         addSubview(diagLabel)
     }
     required init?(coder: NSCoder) { fatalError() }
