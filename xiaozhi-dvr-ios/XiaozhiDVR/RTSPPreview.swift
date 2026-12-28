@@ -32,7 +32,7 @@ final class PreviewUIView: UIView {
     private var buffer = Data()
     private var cseq = 0
     private var session = ""
-    private var trackURL = "rtsp://192.168.42.1:554/liveRTSP/av4/track1"
+    private var trackURL = "rtsp://192.168.42.1:554/liveRTSP/av4/track0"
     private var stage = 0 // 0 OPTIONS 1 DESCRIBE 2 SETUP 3 PLAY 4 streaming
     private var sps: Data?
     private var pps: Data?
@@ -174,15 +174,17 @@ final class PreviewUIView: UIView {
         case 3:
             stage = 4
             onStatus?("实时画面已连接，等待画面…")
-            diag("PLAY已发")
+            diag("PLAY已发 轨:\(trackURL)")
         default: break
         }
     }
 
     private func parseSDP(_ sdp: String) {
+        var inVideo = false
         for line in sdp.split(separator: "\n") {
             let l = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if l.hasPrefix("a=control:") {
+            if l.hasPrefix("m=") { inVideo = l.hasPrefix("m=video") }
+            if inVideo && l.hasPrefix("a=control:") {
                 let v = String(l.dropFirst("a=control:".count))
                 if v.hasPrefix("rtsp://") { trackURL = v }
                 else if v != "*" {
