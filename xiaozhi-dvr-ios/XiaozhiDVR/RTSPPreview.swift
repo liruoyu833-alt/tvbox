@@ -277,6 +277,7 @@ final class PreviewUIView: UIView {
         }
         if formatDesc == nil { makeFormat() }
         guard let formatDesc else { return }
+        let hasIDR = auNals.contains { !$0.isEmpty && ($0[$0.startIndex] & 0x1F) == 5 }
         var avcc = Data()
         if hasIDR, let sps, let pps {
             for nal in [sps, pps] {
@@ -293,7 +294,6 @@ final class PreviewUIView: UIView {
             avcc.append(nal)
         }
         guard !avcc.isEmpty else { return }
-        let hasIDR = auNals.contains { !$0.isEmpty && ($0[$0.startIndex] & 0x1F) == 5 }
         if hasIDR { sawIDR = true }
         guard sawIDR else { diag("等待关键帧…"); return }
         var block: CMBlockBuffer?
