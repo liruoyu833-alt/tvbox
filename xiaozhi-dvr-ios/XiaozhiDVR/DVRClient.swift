@@ -86,12 +86,15 @@ final class DVRClient {
                 let cb = list.removeFirst().1
                 waiters[rid] = list
                 cb(text)
-            } else if let key = waiters.keys.first(where: { !(waiters[$0]?.isEmpty ?? true) }),
-                      var list = waiters[key], !list.isEmpty {
-                // 设备回包 msg_id 可能与请求不一致（如读配置），给最早等待者
-                let cb = list.removeFirst().1
-                waiters[key] = list
-                cb(text)
+            } else {
+                for key in Array(waiters.keys) {
+                    if var list = waiters[key], !list.isEmpty {
+                        let cb = list.removeFirst().1
+                        waiters[key] = list
+                        cb(text)
+                        break
+                    }
+                }
             }
         }
     }
