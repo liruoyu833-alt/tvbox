@@ -10,6 +10,7 @@ struct ContentView: View {
     @State private var config = ""
     @State private var playing: PlayItem?
     @State private var dragPos: CGFloat?
+    @State private var liveFull = false
     private let client = DVRClient()
     private let tabs = ["实时画面", "普通录像", "紧急录像", "图片", "设置"]
     private let icons = ["eye.fill", "video.fill", "exclamationmark.triangle.fill",
@@ -28,7 +29,8 @@ struct ContentView: View {
 
             VStack(spacing: 14) {
                 header
-                if tab == 0 { RTSPPreviewView(status: $status).clipShape(RoundedRectangle(cornerRadius: 20)) } else if tab < 4 { fileGrid } else { settingsList }
+                if tab == 0 { liveView } else if tab < 4 { fileGrid } else { settingsList }
+                if tab == 0 { Spacer() }
                 tabBar
             }
             .padding(.horizontal, 16)
@@ -55,6 +57,44 @@ struct ContentView: View {
                 .padding(.bottom, 120)
             }
         }
+    }
+
+    private var liveView: some View {
+        VStack(spacing: 14) {
+            RTSPPreviewView(status: $status)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 20))
+            HStack(spacing: 12) {
+                liveButton("抓拍", "camera.fill") { action(769) }
+                liveButton("紧急录像", "exclamationmark.triangle.fill") { action(517) }
+                liveButton("横屏全屏", "arrow.up.left.and.arrow.down.right") { liveFull = true }
+            }
+        }
+        .fullScreenCover(isPresented: $liveFull) {
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                RTSPPreviewView(status: $status, fill: true)
+                    .ignoresSafeArea()
+                Button {
+                    liveFull = false
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.largeTitle).foregroundStyle(.white.opacity(0.85))
+                }
+                .padding(20)
+            }
+        }
+    }
+
+    private func liveButton(_ title: String, _ icon: String,
+                            _ act: @escaping () -> Void) -> some View {
+        Button(action: act) {
+            Label(title, systemImage: icon)
+                .font(.headline)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+        }
+        .glassCard()
     }
 
     private var header: some View {
@@ -144,6 +184,11 @@ struct ContentView: View {
                 }
                 actionRow("立即抓拍", 769)
                 actionRow("立即录紧急视频", 517)
+                if !config.isEmpty {
+                    Text(String(config.prefix(200)))
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 Button {
                     client.action(100) { r in
                         DispatchQueue.main.async {
@@ -159,6 +204,15 @@ struct ContentView: View {
                 .buttonStyle(.plain).glassCard()
             }
             .padding(.vertical, 4)
+        }
+    }
+
+    private func action(_ msg: Int) {
+        client.action(msg) { r in
+            DispatchQueue.main.async {
+                status = (r?.contains("\"rval\":0") ?? false)
+                    ? "已执行" : "结果未知"
+            }
         }
     }
 
@@ -273,11 +327,12 @@ struct ContentView: View {
 
     private func value(_ key: String) -> String? {
         let pattern = "\"\\(key)\"\\s*:\\s*\"([^\"]*)\""
+        let text = config.replacingOccurrences(of: "\\\"", with: "\"")
         guard let re = try? NSRegularExpression(pattern: pattern),
-              let m = re.firstMatch(in: config,
-                                    range: NSRange(config.startIndex..., in: config)),
-              let r = Range(m.range(at: 1), in: config) else { return nil }
-        return String(config[r])
+              let m = re.firstMatch(in: text,
+                                    range: NSRange(text.startIndex..., in: text)),
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[r])
     }
 
     private func cycle(_ def: (String, String, [String])) {

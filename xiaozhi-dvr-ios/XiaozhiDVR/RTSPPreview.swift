@@ -9,9 +9,11 @@ import CoreImage
 /// 与车机版 RtspPreview 同一条流：rtsp://192.168.42.1:554/liveRTSP/av4
 struct RTSPPreviewView: UIViewRepresentable {
     @Binding var status: String
+    var fill = false
 
     func makeUIView(context: Context) -> PreviewUIView {
         let v = PreviewUIView()
+        v.fillMode = fill
         v.onStatus = { s in DispatchQueue.main.async { status = s } }
         v.start()
         return v
@@ -24,6 +26,7 @@ struct RTSPPreviewView: UIViewRepresentable {
 
 final class PreviewUIView: UIView {
     var onStatus: ((String) -> Void)?
+    var fillMode = false { didSet { displayLayer.videoGravity = fillMode ? .resizeAspectFill : .resizeAspect } }
     private let displayLayer = AVSampleBufferDisplayLayer()
     private let diagLabel = UILabel()
     private var bytesReceived = 0
