@@ -285,7 +285,20 @@ final class PreviewUIView: UIView {
         }
         if formatDesc == nil { makeFormat() }
         guard let formatDesc else { return }
+        if frameCount < 3 {
+            let desc = auNals.map {
+                "\($0.isEmpty ? -1 : Int($0[$0.startIndex] & 0x1F)):\($0.count)"
+            }.joined(separator: ",")
+            diag("NAL \(desc)")
+        }
         var avcc = Data()
+        if hasIDR, let sps, let pps {
+            for nal in [sps, pps] {
+                var len = UInt32(nal.count).bigEndian
+                withUnsafeBytes(of: &len) { avcc.append(contentsOf: $0) }
+                avcc.append(nal)
+            }
+        }
         for nal in auNals where !nal.isEmpty {
             let t = nal[nal.startIndex] & 0x1F
             if t == 7 || t == 8 || t == 9 { continue }

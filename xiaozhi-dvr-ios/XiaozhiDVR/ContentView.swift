@@ -43,10 +43,16 @@ struct ContentView: View {
                     saveToAlbum(url: item.url, name: item.name)
                 } label: {
                     Label("保存到相册", systemImage: "square.and.arrow.down")
-                        .padding(.horizontal, 18).padding(.vertical, 12)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 22).padding(.vertical, 14)
+                        .background(
+                            LinearGradient(colors: [.orange, .red],
+                                           startPoint: .leading,
+                                           endPoint: .trailing),
+                            in: Capsule())
                 }
-                .glassButton()
-                .padding(.bottom, 90)
+                .padding(.bottom, 120)
             }
         }
     }
@@ -248,9 +254,17 @@ struct ContentView: View {
         }
     }
 
-    private func loadConfig() {
+    private func loadConfig(retry: Int = 0) {
         client.config { c in
-            DispatchQueue.main.async { config = c }
+            DispatchQueue.main.async {
+                if c.isEmpty && retry < 3 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                        loadConfig(retry: retry + 1)
+                    }
+                } else if !c.isEmpty {
+                    config = c
+                }
+            }
         }
     }
 

@@ -10,7 +10,7 @@ final class DVRClient {
     private var token = 0
     private var buffer = [UInt8]()
     private let queue = DispatchQueue(label: "dvr.cmd")
-    private var waiters: [Int: [(String?) -> Void]] = [:]
+    private var waiters: [Int: [(UUID, (String?) -> Void)]] = [:]
     private var connectDone = false
 
     func connect(completion: @escaping (Bool) -> Void) {
@@ -83,7 +83,7 @@ final class DVRClient {
             let rid = Self.msgId(of: text)
             if rid == 7 { continue }
             if var list = waiters[rid], !list.isEmpty {
-                let cb = list.removeFirst()
+                let cb = list.removeFirst().1
                 waiters[rid] = list
                 cb(text)
             }
@@ -102,7 +102,8 @@ final class DVRClient {
                     completion(resp)
                 }
             }
-            self.waiters[expect, default: []].append(finish)
+            let waiterId = UUID()
+            self.waiters[expect, default: []].append((waiterId, finish))
             var frame = Data("ABBC".utf8)
             frame.append(contentsOf: [0x43, 0, 0, 0])
             let body = Data(json.utf8)
@@ -112,11 +113,11 @@ final class DVRClient {
             self.conn?.send(content: frame,
                             completion: .contentProcessed { _ in })
             self.queue.asyncAfter(deadline: .now() + timeout) {
-                // 超时：摘掉自己的等待者，避免迟到回包串给下一条
-                if var list = self.waiters[expect],
-                   let idx = list.firstIndex(where: { _ in true }) {
-                    _ = idx
-                    list.removeAll()
+                // 已正常收到回包就什么都不做；否则只摘掉自己这一个等待者，
+                // 不能清掉同 msg_id 后来命令的等待者（切页签/开设置会变空）
+                guard !done else { return }
+                if var list = self.waiters[expect] {
+                    list.removeAll { $0.0 == waiterId }
                     self.waiters[expect] = list
                 }
                 finish(nil)
