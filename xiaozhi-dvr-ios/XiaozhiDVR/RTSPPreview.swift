@@ -50,13 +50,6 @@ final class PreviewUIView: UIView {
         super.init(frame: frame)
         backgroundColor = .black
         displayLayer.videoGravity = .resizeAspect
-        var tb: CMTimebase?
-        CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
-            sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb)
-        if let tb {
-            CMTimebaseSetRate(tb, rate: 1.0)
-            displayLayer.controlTimebase = tb
-        }
         layer.addSublayer(displayLayer)
         diagLabel.textColor = .white
         diagLabel.font = .systemFont(ofSize: 13)
@@ -325,7 +318,7 @@ final class PreviewUIView: UIView {
         }
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 30),
-            presentationTimeStamp: CMTime(value: Int64(frameCount), timescale: 30),
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
             decodeTimeStamp: .invalid)
         var sample: CMSampleBuffer?
         let st2 = CMSampleBufferCreateReady(
@@ -348,43 +341,20 @@ final class PreviewUIView: UIView {
     }
 
     private func decode(_ sample: CMSampleBuffer) {
-        if vtSession == nil, let formatDesc {
-            var session: VTDecompressionSession?
-            let attrs: [String: Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-            let st = VTDecompressionSessionCreate(
-                allocator: kCFAllocatorDefault, formatDescription: formatDesc,
-                decoderSpecification: nil,
-                imageBufferAttributes: attrs as CFDictionary,
-                outputCallback: nil, decompressionSessionOut: &session)
-            if st == noErr { vtSession = session } else { diag("VT创建失败\(st)") }
-        }
-        guard let vtSession else { return }
-        VTDecompressionSessionDecodeFrame(
-            vtSession, sampleBuffer: sample, flags: [],
-            infoFlagsOut: nil) { [weak self] status, _, imageBuffer, _, _ in
-            guard let self, status == noErr, let imageBuffer else {
-                if status != noErr {
-                    self?.diag("解码失败\(status)，等下一关键帧")
-                    self?.sawIDR = false
-                    if let s = self?.vtSession {
-                        VTDecompressionSessionInvalidate(s)
-                    }
-                    self?.vtSession = nil
-                }
-                return
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.displayLayer.status == .failed {
+                self.diag("显示层失败 \(String(describing: self.displayLayer.error))，重建")
+                self.displayLayer.flush()
+                self.sawIDR = false
             }
+            self.displayLayer.enqueue(sample)
             self.decodedFrames += 1
-            let ci = CIImage(cvPixelBuffer: imageBuffer)
-            guard let cg = self.ciContext.createCGImage(ci, from: ci.extent)
-            else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.layer.contents = cg
-                self.layer.contentsGravity = .resizeAspect
-                if self.decodedFrames % 30 == 0 {
-                    self.diag("已解码\(self.decodedFrames)")
-                }
+            if self.decodedFrames == 1 {
+                self.onStatus?("实时画面播放中")
+            }
+            if self.decodedFrames % 30 == 0 {
+                self.diag("已送显\(self.decodedFrames) 状态\(self.displayLayer.status.rawValue)")
             }
         }
     }
