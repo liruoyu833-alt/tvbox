@@ -1,0 +1,35 @@
+# 小智门锁 iOS 版（第一版）
+
+九邻 S18FV 智能锁的个人 App，走涂鸦官方云 API（中国数据中心 openapi.tuyacn.com）。
+液态玻璃界面（iOS 26 glassEffect，低版本降级毛玻璃），无第三方依赖。
+
+## 使用
+1. 自签安装后打开「设置」，填涂鸦开发者平台「小智门锁」项目的 Access ID、Access Secret 和设备列表里的 Device ID，保存（只存本机 Keychain，界面打码显示，可截图）。
+2. 到「诊断」页跑一键诊断，逐项实测 token、设备详情、DP、开门/告警记录、远程开锁方式、WebRTC 配置、HLS/RTSP 取流，返回 JSON 已打码。
+3. 首页看在线状态、电量、DP 和开门记录；远程开锁走官方免密开门接口，二次确认，绝不自动开锁。
+4. 视频页取 HLS 地址用 AVPlayer 播放猫眼画面；对讲与门铃推送第一版待验证（涂鸦云 API 只给 WebRTC 配置，信令协商未公开）。
+
+## 已核实的官方端点（出处）
+- 取 token `GET /v1.0/token?grant_type=1`：https://developer.tuya.com/cn/docs/iot/guide?id=Ka5olkhxcwnro
+- 签名 HMAC-SHA256：https://developer.tuya.com/cn/docs/iot/new-singnature?id=Kbw0q34cs2e5g
+- 设备详情新版 `GET /v2.0/cloud/thing/{device_id}`：https://developer.tuya.com/cn/docs/cloud/3829469013?id=Kcp2l2v9wma0m
+- 设备详情旧版 `GET /v1.0/devices/{device_id}`：https://developer.tuya.com/cn/docs/archived-documents/aaed54c509?id=Kd9d5jc76leu0
+- 状态 DP `GET /v1.0/iot-03/devices/{device_id}/status`：https://developer.tuya.com/cn/docs/cloud/1ef1a3044b?id=Kconf2usgnfwo
+- 开门/告警记录 `GET /v1.1/devices/{device_id}/door-lock/open-logs|alarm-logs`：https://developer.tuya.com/cn/docs/cloud/doorlock-api-record?id=Kbe2o4dci8roa
+- 密码票据/临时密码：https://developer.tuya.com/cn/docs/cloud/doorlock-api-password?id=Kbe2nztqcoapu
+- 免密开门 `POST /v1.0/devices/{device_id}/door-lock/password-free/open-door`、开锁方式查询：https://developer.tuya.com/en/docs/cloud/doorlock-api-remoteopen?id=Kbe2nm6j9hcsj
+- WebRTC 配置 `GET /v1.0/devices/{device_id}/webrtc-configs`：https://developer.tuya.com/cn/docs/cloud/96c3154b0d?id=Kam7q5rz91dml
+- HLS/RTSP 取流 `POST /v1.0/devices/{device_id}/stream/actions/allocate`：https://developer.tuya.com/cn/docs/cloud/2ccd66883c?id=Kam7q5a9ug8b1
+
+## 待验证
+- S18FV 的 category 与 DP 集、supports_webrtc、免密开门是否受理——以诊断页实测为准。
+- 临时密码创建：ticket_key 解密细节（编码/padding）官方未写明，第一版未做。
+- 对讲、门铃推送：待 WebRTC 信令路线确认后再做。
+
+## 打包
+GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lock-ios/**` 自动打包未签名 IPA（工件 XiaozhiLock-unsigned-ipa），自签安装。
+- 视频云存储 5 接口索引：https://developer.tuya.com/en/docs/cloud/video-cloud-storage?id=Kaiuydzbyo2g1 （定位 IPC，门锁适用性未承诺，诊断第 11/12 项实测开关与时间线）
+- 云存储时间线 `GET /v1.0/users/{uid}/devices/{device_id}/storage/stream/timeline`：https://developer.tuya.com/en/docs/cloud/cb46148a38?id=Kahc78myfpv0p
+- 云存储开关查询 `POST /v1.0/cloud/ipc/{device_id}/storage/switch/status/query`：https://developer.tuya.com/en/docs/cloud/1d5afc66a7?id=Keh3635ppipu5
+- 门锁相册 `GET /v1.0/smart-lock/devices/{device_id}/albums-media`（legacy）：https://developer.tuya.com/en/docs/legacy-reference-of-cloud-service-apis/doorlock-api-photovideos?id=Kcojq99nwzuav
+- 云存储 HLS 回放强制 callback 回调取密钥，纯手机 App 缺回调服务，第一版只预留事件录像入口、不承诺可播；套餐剩余时长无官方云接口。

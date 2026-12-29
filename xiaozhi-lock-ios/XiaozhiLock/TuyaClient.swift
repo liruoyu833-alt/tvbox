@@ -1,0 +1,218 @@
+import Foundation
+import CryptoKit
+
+/// 涂鸦云 API 客户端（中国数据中心）。
+/// 端点与签名均按涂鸦官方文档核实，出处见 README。
+struct APIResult {
+    var success: Bool
+    var code: Int?
+    var msg: String
+    var result: Any?
+    var raw: [String: Any]
+    var httpStatus: Int
+
+    var summaryLine: String {
+        if success { return "成功" }
+        let c = code.map { "错误码 \($0)" } ?? "HTTP \(httpStatus)"
+        return "\(c)：\(msg)"
+    }
+}
+
+final class TuyaClient {
+    static let baseURL = "https://openapi.tuyacn.com"
+
+    var accessID: String
+    var accessSecret: String
+    var deviceID: String
+
+    private(set) var token: String = ""
+    private(set) var uid: String = ""
+    private var tokenExpiry: Date = .distantPast
+
+    init(accessID: String, accessSecret: String, deviceID: String) {
+        self.accessID = accessID
+        self.accessSecret = accessSecret
+        self.deviceID = deviceID
+    }
+
+    var hasCredentials: Bool {
+        !accessID.isEmpty && !accessSecret.isEmpty && !deviceID.isEmpty
+    }
+
+    // MARK: - 签名（官方算法）
+    // str = client_id + [access_token] + t + stringToSign
+    // stringToSign = METHOD + "\n" + SHA256(body) + "\n" + "" + "\n" + path?sortedQuery
+    // sign = HMAC-SHA256(str, secret) 大写十六进制
+
+    private func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func sign(method: String, pathWithQuery: String, body: Data?, useToken: Bool, t: String) -> String {
+        let contentHash = sha256Hex(body ?? Data())
+        let stringToSign = "\(method)\n\(contentHash)\n\n\(pathWithQuery)"
+        let str = accessID + (useToken ? token : "") + t + stringToSign
+        let key = SymmetricKey(data: Data(accessSecret.utf8))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(str.utf8), using: key)
+        return mac.map { String(format: "%02X", $0) }.joined()
+    }
+
+    // MARK: - 通用请求
+
+    func request(method: String, path: String, query: [String: String] = [:],
+                 body: [String: Any]? = nil, useToken: Bool = true) async -> APIResult {
+        if useToken {
+            let tokenResult = await ensureToken()
+            if !tokenResult.success { return tokenResult }
+        }
+        var pathWithQuery = path
+        if !query.isEmpty {
+            let qs = query.keys.sorted().map { "\($0)=\(query[$0] ?? "")" }.joined(separator: "&")
+            pathWithQuery += "?" + qs
+        }
+        guard let url = URL(string: Self.baseURL + pathWithQuery) else {
+            return APIResult(success: false, code: nil, msg: "URL 无效", result: nil, raw: [:], httpStatus: 0)
+        }
+        var bodyData: Data? = nil
+        if let body {
+            bodyData = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        }
+        let t = String(Int(Date().timeIntervalSince1970 * 1000))
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 20
+        req.setValue(accessID, forHTTPHeaderField: "client_id")
+        req.setValue(sign(method: method, pathWithQuery: pathWithQuery, body: bodyData, useToken: useToken, t: t),
+                     forHTTPHeaderField: "sign")
+        req.setValue("HMAC-SHA256", forHTTPHeaderField: "sign_method")
+        req.setValue(t, forHTTPHeaderField: "t")
+        req.setValue("zh", forHTTPHeaderField: "lang")
+        if useToken { req.setValue(token, forHTTPHeaderField: "access_token") }
+        if let bodyData {
+            req.httpBody = bodyData
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            let http = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            let success = obj["success"] as? Bool ?? false
+            let code = obj["code"] as? Int
+            let msg = obj["msg"] as? String ?? (success ? "ok" : "无错误信息，HTTP \(http)")
+            return APIResult(success: success, code: code, msg: msg,
+                             result: obj["result"], raw: obj, httpStatus: http)
+        } catch {
+            return APIResult(success: false, code: nil,
+                             msg: "网络错误：\(error.localizedDescription)",
+                             result: nil, raw: [:], httpStatus: 0)
+        }
+    }
+
+    // MARK: - Token
+
+    func fetchToken() async -> APIResult {
+        let r = await request(method: "GET", path: "/v1.0/token",
+                              query: ["grant_type": "1"], useToken: false)
+        if r.success, let result = r.result as? [String: Any] {
+            token = result["access_token"] as? String ?? ""
+            uid = result["uid"] as? String ?? ""
+            // 文档字段名不一致：expire 与 expire_time 都兼容
+            let expire = (result["expire_time"] as? Int) ?? (result["expire"] as? Int) ?? 7200
+            tokenExpiry = Date().addingTimeInterval(TimeInterval(max(expire - 120, 60)))
+        }
+        return r
+    }
+
+    func ensureToken() async -> APIResult {
+        if !token.isEmpty && Date() < tokenExpiry {
+            return APIResult(success: true, code: nil, msg: "token 有效（缓存）",
+                             result: nil, raw: [:], httpStatus: 200)
+        }
+        return await fetchToken()
+    }
+
+    // MARK: - 设备与门锁接口（官方端点）
+
+    func deviceDetailV2() async -> APIResult {
+        await request(method: "GET", path: "/v2.0/cloud/thing/\(deviceID)")
+    }
+
+    func deviceDetailV1() async -> APIResult {
+        await request(method: "GET", path: "/v1.0/devices/\(deviceID)")
+    }
+
+    func deviceStatusDP() async -> APIResult {
+        await request(method: "GET", path: "/v1.0/iot-03/devices/\(deviceID)/status")
+    }
+
+    func openLogs(pageNo: Int = 1, pageSize: Int = 20) async -> APIResult {
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        let startMs = nowMs - 30 * 24 * 3600 * 1000
+        return await request(method: "GET",
+                             path: "/v1.1/devices/\(deviceID)/door-lock/open-logs",
+                             query: ["page_no": "\(pageNo)", "page_size": "\(pageSize)",
+                                     "start_time": "\(startMs)", "end_time": "\(nowMs)",
+                                     "show_media_info": "true"])
+    }
+
+    func alarmLogs(pageNo: Int = 1, pageSize: Int = 20) async -> APIResult {
+        await request(method: "GET",
+                      path: "/v1.1/devices/\(deviceID)/door-lock/alarm-logs",
+                      query: ["page_no": "\(pageNo)", "page_size": "\(pageSize)",
+                              "show_media_info": "true"])
+    }
+
+    func remoteUnlocks() async -> APIResult {
+        await request(method: "GET", path: "/v1.0/devices/\(deviceID)/door-lock/remote-unlocks")
+    }
+
+    func passwordTicket() async -> APIResult {
+        await request(method: "POST", path: "/v1.0/devices/\(deviceID)/door-lock/password-ticket")
+    }
+
+    /// 免密远程开门（官方支持可视对讲 Wi-Fi 锁）。只能由用户二次确认后调用。
+    func passwordFreeOpenDoor(ticketID: String) async -> APIResult {
+        await request(method: "POST",
+                      path: "/v1.0/devices/\(deviceID)/door-lock/password-free/open-door",
+                      body: ["ticket_id": ticketID])
+    }
+
+    func webrtcConfigs() async -> APIResult {
+        await request(method: "GET", path: "/v1.0/devices/\(deviceID)/webrtc-configs")
+    }
+
+    // MARK: - 视频云存储（官方 5 接口中的只读项；定位 IPC，门锁是否适用需实测）
+
+    func cloudStorageSwitchQuery() async -> APIResult {
+        await request(method: "POST",
+                      path: "/v1.0/cloud/ipc/\(deviceID)/storage/switch/status/query")
+    }
+
+    func cloudStorageTimeline(hours: Int = 24) async -> APIResult {
+        let end = Int(Date().timeIntervalSince1970)
+        let start = end - hours * 3600
+        return await request(method: "GET",
+                             path: "/v1.0/users/\(uid)/devices/\(deviceID)/storage/stream/timeline",
+                             query: ["time_g_t": "\(start)", "time_l_t": "\(end)"])
+    }
+
+    /// 门锁相册（legacy 文档，仅可视对讲 Wi-Fi 锁，开放性待实测）
+    func doorLockAlbums() async -> APIResult {
+        await request(method: "GET", path: "/v1.0/smart-lock/devices/\(deviceID)/albums-media")
+    }
+
+    /// 最近封面图 file_type 1=远程开门 2=告警
+    func latestMediaURL(fileType: Int = 2) async -> APIResult {
+        await request(method: "GET",
+                      path: "/v1.0/devices/\(deviceID)/door-lock/latest/media/url",
+                      query: ["file_type": "\(fileType)"])
+    }
+
+    /// 分配 HLS/RTSP 流地址，type 小写 hls/rtsp（按官方示例）。
+    func allocateStream(type: String, withUID: Bool = false) async -> APIResult {
+        let path = withUID && !uid.isEmpty
+            ? "/v1.0/users/\(uid)/devices/\(deviceID)/stream/actions/allocate"
+            : "/v1.0/devices/\(deviceID)/stream/actions/allocate"
+        return await request(method: "POST", path: path, body: ["type": type])
+    }
+}
