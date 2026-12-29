@@ -34,3 +34,5 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 门锁相册 `GET /v1.0/smart-lock/devices/{device_id}/albums-media`（legacy）：https://developer.tuya.com/en/docs/legacy-reference-of-cloud-service-apis/doorlock-api-photovideos?id=Kcojq99nwzuav
 - 云存储 HLS 回放强制 callback 回调取密钥，纯手机 App 缺回调服务，第一版只预留事件录像入口、不承诺可播；套餐剩余时长无官方云接口。
 - 第四版 v2.2：猫眼改本地 HTTP 服务轮询清单+AES 解密托管明文 HLS；通透玻璃+背景预设/自定义色；开关门记录标注开门/锁门（锁门合并上报日志 lock_record）；手绘锁去左竖线、把手收短对齐。
+- 第四版打包排队重试记录：macos-26 队列多次超时取消，非代码失败。
+- 2026-12-30 用户批准重新触发第四版打包（macos-26 排队超时后重试）。
