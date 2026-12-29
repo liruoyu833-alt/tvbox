@@ -537,7 +537,7 @@ extension View {
     @ViewBuilder
     func glassCard(corner: CGFloat = 24) -> some View {
         if #available(iOS 26.0, *) {
-            self.glassEffect(.regular.tint(.white.opacity(0.12)),
+            self.glassEffect(.regular,
                              in: RoundedRectangle(cornerRadius: corner))
         } else {
             self.background(.ultraThinMaterial,
