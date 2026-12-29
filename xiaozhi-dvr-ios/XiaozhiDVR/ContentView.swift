@@ -215,7 +215,7 @@ struct ContentView: View {
                 Button {
                     client.action(11) { r in
                         DispatchQueue.main.async {
-                            firmware = r ?? "无回应"
+                            firmware = prettyFirmware(r ?? "")
                             status = "固件：" + firmware
                         }
                     }
@@ -393,6 +393,15 @@ struct ContentView: View {
         }
     }
 
+    private func prettyFirmware(_ r: String) -> String {
+        func val(_ k: String) -> String {
+            guard let m = r.range(of: "\"" + k + "\":\"") else { return "" }
+            return String(r[m.upperBound...].prefix { $0 != "\"" })
+        }
+        let v = val("firm_ver")
+        return v.isEmpty ? "无回应" : v
+    }
+
     private func prettyCapacity(_ r: String) -> String {
         func num(_ key: String) -> Double {
             let marker = "\"" + key + "\":"
@@ -413,48 +422,79 @@ struct ContentView: View {
 
     private func saveToAlbum(url: URL, name: String) {
         status = "下载中 0%…"
-        let task = URLSession.shared.downloadTask(with: url) { tmp, _, error in
-            guard let tmp, error == nil else {
-                DispatchQueue.main.async {
-                    status = "下载失败：" + (error?.localizedDescription ?? "无文件")
-                }
-                return
-            }
-            let ext = (name as NSString).pathExtension.lowercased()
-            let dest = FileManager.default.temporaryDirectory
-                .appendingPathComponent(name.isEmpty ? "dvr.mp4" : name)
-            try? FileManager.default.removeItem(at: dest)
-            do { try FileManager.default.moveItem(at: tmp, to: dest) }
-            catch {
-                DispatchQueue.main.async { status = "保存失败：文件处理出错" }
-                return
-            }
-            PHPhotoLibrary.requestAuthorization(for: .addOnly) { auth in
-                guard auth == .authorized || auth == .limited else {
-                    DispatchQueue.main.async {
-                        status = "没相册权限，去设置里给小智记录仪开相册"
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent(name.isEmpty ? "dvr.mp4" : name)
+        try? FileManager.default.removeItem(at: dest)
+        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        let chunk = 4 * 1024 * 1024
+        func fetch(_ offset: Int, _ total: Int, _ retry: Int) {
+            var req = URLRequest(url: url)
+            req.setValue("bytes=\(offset)-\(offset + chunk - 1)",
+                         forHTTPHeaderField: "Range")
+            req.timeoutInterval = 30
+            URLSession.shared.dataTask(with: req) { data, resp, error in
+                let http = resp as? HTTPURLResponse
+                guard let data, !data.isEmpty, error == nil,
+                      http?.statusCode == 206 || http?.statusCode == 200 else {
+                    if retry < 5 {
+                        DispatchQueue.main.async {
+                            status = "下载中断，自动重试 \(retry + 1)/5…"
+                        }
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                            fetch(offset, total, retry + 1)
+                        }
+                    } else {
+                        DispatchQueue.main.async {
+                            status = "下载失败："
+                                + (error?.localizedDescription ?? "无数据")
+                        }
                     }
                     return
                 }
-                PHPhotoLibrary.shared().performChanges {
-                    if ext == "jpg" || ext == "jpeg" || ext == "png" {
-                        PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: dest)
-                    } else {
-                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dest)
-                    }
-                } completionHandler: { ok, _ in
+                if let h = try? FileHandle(forWritingTo: dest) {
+                    h.seekToEndOfFile(); h.write(data); try? h.close()
+                }
+                var newTotal = total
+                if let cr = http?.value(forHTTPHeaderField: "Content-Range"),
+                   let t = cr.split(separator: "/").last,
+                   let n = Int(t) { newTotal = n }
+                let got = offset + data.count
+                if newTotal > 0 {
                     DispatchQueue.main.async {
-                        status = ok ? "已保存到相册" : "保存到相册失败"
+                        status = "下载中 \(got * 100 / newTotal)%…"
                     }
+                }
+                if data.count == chunk && (newTotal == 0 || got < newTotal) {
+                    fetch(got, newTotal, 0)
+                } else {
+                    finishSave(dest: dest, name: name)
+                }
+            }.resume()
+        }
+        fetch(0, 0, 0)
+    }
+
+    private func finishSave(dest: URL, name: String) {
+        let ext = (name as NSString).pathExtension.lowercased()
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { auth in
+            guard auth == .authorized || auth == .limited else {
+                DispatchQueue.main.async {
+                    status = "没相册权限，去设置里给小智记录仪开相册"
+                }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges {
+                if ext == "jpg" || ext == "jpeg" || ext == "png" {
+                    PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: dest)
+                } else {
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dest)
+                }
+            } completionHandler: { ok, _ in
+                DispatchQueue.main.async {
+                    status = ok ? "已保存到相册" : "保存到相册失败"
                 }
             }
         }
-        obs = task.progress.observe(\.fractionCompleted) { prog, _ in
-            DispatchQueue.main.async {
-                status = "下载中 \(Int(prog.fractionCompleted * 100))%…"
-            }
-        }
-        task.resume()
     }
 
     private func pretty(_ name: String) -> String {
