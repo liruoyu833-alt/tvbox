@@ -201,30 +201,68 @@ struct HomeView: View {
 final class PlayerBox: ObservableObject {
     let player = AVPlayer()
     @Published var diag: [String] = ["播放器：未开始"]
+    @Published var isMuted = true
+    var onStall: (() -> Void)?
     private var cancellables: Set<AnyCancellable> = []
     private var timer: Timer? = nil
     private var loadedGeneration = -1
+    private var loader: HLSResourceLoader? = nil
+    private var proxyDiag: [String] = []
+    private var loadStartedAt = Date()
+    private var lastTime: Double = 0
+    private var stallNotified = false
+    private var seekedToLive = false
 
     func load(url: URL, generation: Int) {
         guard generation != loadedGeneration else { return }
         loadedGeneration = generation
+        loadStartedAt = Date()
+        lastTime = 0
+        stallNotified = false
+        seekedToLive = false
+        proxyDiag = []
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
-        let item = AVPlayerItem(url: url)
+        // 第三版：走代理资产，清单/密钥/分片由 HLSResourceLoader 拦截补 signInfo
+        let loader = HLSResourceLoader(upstreamManifestURL: url)
+        loader.onDiag = { [weak self] line in
+            Task { @MainActor in
+                guard let self else { return }
+                let prefix = String(line.prefix(4))
+                self.proxyDiag.removeAll { $0.hasPrefix(prefix) }
+                self.proxyDiag.append(line)
+                self.refreshDiag()
+            }
+        }
+        self.loader = loader
+        let item = AVPlayerItem(asset: loader.makeAsset())
         item.preferredForwardBufferDuration = 2
         player.automaticallyWaitsToMinimizeStalling = false
+        player.isMuted = isMuted
         player.replaceCurrentItem(with: item)
         observe(item: item)
-        player.play()
-        diag = ["播放器：已换新地址（第 \(generation) 次取流），开始播放"]
+        player.playImmediately(atRate: 1)
+        diag = ["播放器：已换新地址（第 \(generation) 次取流），代理补签播放，先静音"]
         startTimer()
+    }
+
+    func toggleMute() {
+        isMuted.toggle()
+        player.isMuted = isMuted
     }
 
     private func observe(item: AVPlayerItem) {
         cancellables.removeAll()
         item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refreshDiag() }
+            .sink { [weak self] _ in
+                guard let self else { return }
+                if item.status == .readyToPlay {
+                    self.seekToLiveEdgeIfNeeded(item: item)
+                    self.player.playImmediately(atRate: 1)
+                }
+                self.refreshDiag()
+            }
             .store(in: &cancellables)
         item.publisher(for: \.presentationSize)
             .receive(on: DispatchQueue.main)
@@ -240,7 +278,7 @@ final class PlayerBox: ObservableObject {
         Task { @MainActor in
             let tracks = (try? await item.asset.loadTracks(withMediaType: .video)) ?? []
             let audio = (try? await item.asset.loadTracks(withMediaType: .audio)) ?? []
-            var lines = ["轨道：视频 \(tracks.count) 条，音频 \(audio.count) 条"]
+            var lines = ["轨道：视频 \(tracks.count) 条，音频 \(audio.count) 条（HLS 轨道为空可能正常）"]
             for t in tracks {
                 if let size = try? await t.load(.naturalSize) {
                     lines.append("视频轨尺寸：\(Int(size.width))x\(Int(size.height))")
@@ -260,11 +298,42 @@ final class PlayerBox: ObservableObject {
         }
     }
 
+    private func seekToLiveEdgeIfNeeded(item: AVPlayerItem) {
+        guard !seekedToLive, let range = item.seekableTimeRanges.last?.timeRangeValue else { return }
+        let start = CMTimeGetSeconds(range.start)
+        let end = start + CMTimeGetSeconds(range.duration)
+        let now = CMTimeGetSeconds(item.currentTime())
+        if end.isFinite, end - now > 8 {
+            seekedToLive = true
+            item.seek(to: CMTime(seconds: end - 2, preferredTimescale: 600),
+                      toleranceBefore: .zero, toleranceAfter: .zero)
+            diag.append("已跳到直播边缘（seekable 末尾前 2 秒）")
+        }
+    }
+
     private func startTimer() {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshDiag() }
+            Task { @MainActor in self?.tick() }
         }
+    }
+
+    private func tick() {
+        guard let item = player.currentItem else { return }
+        if item.status == .readyToPlay, player.rate == 0 {
+            player.playImmediately(atRate: 1)
+        }
+        let t = CMTimeGetSeconds(item.currentTime())
+        let advancing = t.isFinite && t > lastTime + 0.1
+        if advancing { lastTime = t }
+        // 8 秒 rate 仍为 0 且时间不前进：通知上层自动重取流一次
+        if !stallNotified, Date().timeIntervalSince(loadStartedAt) > 8,
+           player.rate == 0, !advancing {
+            stallNotified = true
+            diag.append("卡住检测：8 秒 rate=0 且 currentTime 不前进，自动重取流一次")
+            onStall?()
+        }
+        refreshDiag()
     }
 
     func refreshDiag() {
@@ -276,8 +345,19 @@ final class PlayerBox: ObservableObject {
         case .unknown: statusText = "unknown"
         @unknown default: statusText = "other"
         }
+        let reason: String
+        switch player.reasonForWaitingToPlay {
+        case .toMinimizeStalls: reason = "toMinimizeStalls"
+        case .evaluatingBufferingRate: reason = "evaluatingBufferingRate"
+        case .noItemToPlay: reason = "noItemToPlay"
+        case .interstitialEvent: reason = "interstitialEvent"
+        case .waitingForCoordinatedPlayback: reason = "waitingForCoordinatedPlayback"
+        default: reason = "无"
+        }
+        let t = CMTimeGetSeconds(item.currentTime())
         var lines: [String] = []
-        lines.append("播放状态：item=\(statusText)，timeControl=\(player.timeControlStatus.rawValue)，rate=\(player.rate)")
+        lines.append("播放状态：item=\(statusText)，timeControl=\(player.timeControlStatus.rawValue)，rate=\(player.rate)，等待原因=\(reason)")
+        lines.append("currentTime：\(t.isFinite ? String(format: "%.1f", t) : "未知") 秒\(t > 0.5 ? "（在前进）" : "（还没动）")，静音=\(isMuted)")
         let size = item.presentationSize
         lines.append("presentationSize：\(Int(size.width))x\(Int(size.height))\(size == .zero ? "（为 0 = 还没解出画面）" : "")")
         lines.append("缓冲：isPlaybackLikelyToKeepUp=\(item.isPlaybackLikelyToKeepUp)，bufferEmpty=\(item.isPlaybackBufferEmpty)")
@@ -290,9 +370,8 @@ final class PlayerBox: ObservableObject {
         if let errEvent = item.errorLog()?.events.last {
             lines.append("错误日志：status \(errEvent.errorStatusCode) \(errEvent.errorComment ?? "")")
         }
-        // 保留轨道/编码等一次性行，只替换状态类行
-        let keep = diag.filter { $0.hasPrefix("轨道") || $0.hasPrefix("视频轨") || $0.hasPrefix("视频编码") || $0.hasPrefix("播放中断") }
-        diag = lines + keep
+        let keep = diag.filter { $0.hasPrefix("轨道") || $0.hasPrefix("视频轨") || $0.hasPrefix("视频编码") || $0.hasPrefix("播放中断") || $0.hasPrefix("卡住检测") || $0.hasPrefix("已跳到") }
+        diag = lines + proxyDiag + keep
     }
 }
 
@@ -326,7 +405,10 @@ struct VideoView: View {
                         PlayerLayerView(player: box.player)
                             .frame(height: 440)
                             .clipShape(RoundedRectangle(cornerRadius: 20))
-                            .onAppear { box.load(url: url, generation: model.hlsGeneration) }
+                            .onAppear {
+                                box.onStall = { model.retryVideoOnce() }
+                                box.load(url: url, generation: model.hlsGeneration)
+                            }
                             .onChange(of: model.hlsGeneration) { _, _ in
                                 if let u = model.hlsURL { box.load(url: u, generation: model.hlsGeneration) }
                             }
@@ -344,7 +426,7 @@ struct VideoView: View {
                     Button {
                         Task { await model.loadVideo() }
                     } label: {
-                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS，第二版带 uid 优先）",
+                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS，第三版代理补签）",
                               systemImage: "play.circle.fill")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -353,6 +435,19 @@ struct VideoView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .disabled(!model.hasCredentials || model.loadingVideo)
+
+                    if model.hlsURL != nil {
+                        Button {
+                            box.toggleMute()
+                        } label: {
+                            Label(box.isMuted ? "打开声音" : "静音",
+                                  systemImage: box.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.subheadline)
+                                .padding(.horizontal, 16).padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
 
                     if !model.videoMessage.isEmpty {
                         Text(model.videoMessage).font(.footnote)
@@ -501,53 +596,84 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("外观") {
-                    Picker("外观模式", selection: $appearanceMode) {
-                        Text("跟随系统").tag("system")
-                        Text("浅色").tag("light")
-                        Text("深色").tag("dark")
+            ScrollView {
+                VStack(spacing: 16) {
+                    sectionCard(title: "外观", icon: "circle.lefthalf.filled") {
+                        Picker("外观模式", selection: $appearanceMode) {
+                            Text("跟随系统").tag("system")
+                            Text("浅色").tag("light")
+                            Text("深色").tag("dark")
+                        }
+                        .pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
-                }
-                Section("涂鸦云项目凭据（只存本机 Keychain）") {
-                    TextField(model.accessID.isEmpty ? "Access ID" : "Access ID（已保存，留空不改）",
-                              text: $inputID)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    SecureField(model.hasSecret ? "Access Secret（已保存，留空不改）" : "Access Secret",
-                                text: $inputSecret)
-                    TextField(model.deviceID.isEmpty ? "Device ID" : "Device ID（已保存，留空不改）",
-                              text: $inputDevice)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    Button("保存到本机") {
-                        model.saveCredentials(accessID: inputID,
-                                              secret: inputSecret,
-                                              deviceID: inputDevice)
-                        inputID = ""; inputSecret = ""; inputDevice = ""
-                        savedNote = "已保存。去诊断页跑一键诊断验证。"
+
+                    sectionCard(title: "涂鸦云项目凭据（只存本机 Keychain）", icon: "key.fill") {
+                        fieldRow(icon: "person.text.rectangle") {
+                            TextField(model.accessID.isEmpty ? "Access ID" : "Access ID（已保存，留空不改）",
+                                      text: $inputID)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        }
+                        divider
+                        fieldRow(icon: "lock.fill") {
+                            SecureField(model.hasSecret ? "Access Secret（已保存，留空不改）" : "Access Secret",
+                                        text: $inputSecret)
+                        }
+                        divider
+                        fieldRow(icon: "iphone") {
+                            TextField(model.deviceID.isEmpty ? "Device ID" : "Device ID（已保存，留空不改）",
+                                      text: $inputDevice)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        }
+                        divider
+                        Button {
+                            model.saveCredentials(accessID: inputID,
+                                                  secret: inputSecret,
+                                                  deviceID: inputDevice)
+                            inputID = ""; inputSecret = ""; inputDevice = ""
+                            savedNote = "已保存。去诊断页跑一键诊断验证。"
+                        } label: {
+                            Label("保存到本机", systemImage: "square.and.arrow.down.fill")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        if !savedNote.isEmpty {
+                            Text(savedNote).font(.footnote).foregroundStyle(.green)
+                        }
                     }
-                    if !savedNote.isEmpty {
-                        Text(savedNote).font(.footnote).foregroundStyle(.green)
+
+                    sectionCard(title: "当前已保存（打码显示，可截图）", icon: "eye.slash.fill") {
+                        infoRow("Access ID", Mask.middle(model.accessID))
+                        divider
+                        infoRow("Access Secret", model.hasSecret ? "已保存 ••••" : "（未填）")
+                        divider
+                        infoRow("Device ID", Mask.middle(model.deviceID))
+                        divider
+                        infoRow("数据中心", "中国 openapi.tuyacn.com")
+                        divider
+                        infoRow("版本", "第三版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                    }
+
+                    sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {
+                        Button(role: .destructive) {
+                            showClearConfirm = true
+                        } label: {
+                            Label("清除全部凭据", systemImage: "trash.fill")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        Text("凭据只存在这台 iPhone 的 Keychain 里，不进代码、不进仓库、不要发到聊天。Access ID/Secret 在涂鸦开发者平台「小智门锁」项目概况的授权密钥里，Device ID 在设备列表里。")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                Section("当前已保存（打码显示，可截图）") {
-                    LabeledContent("Access ID", value: Mask.middle(model.accessID))
-                    LabeledContent("Access Secret", value: model.hasSecret ? "已保存 ••••" : "（未填）")
-                    LabeledContent("Device ID", value: Mask.middle(model.deviceID))
-                    LabeledContent("数据中心", value: "中国 openapi.tuyacn.com")
-                    LabeledContent("版本", value: "第二版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
-                }
-                Section {
-                    Button("清除全部凭据", role: .destructive) {
-                        showClearConfirm = true
-                    }
-                } footer: {
-                    Text("凭据只存在这台 iPhone 的 Keychain 里，不进代码、不进仓库、不要发到聊天。Access ID/Secret 在涂鸦开发者平台「小智门锁」项目概况的授权密钥里，Device ID 在设备列表里。")
-                }
+                .padding()
             }
-            .scrollContentBackground(.hidden)
             .background(WarmBackground())
             .navigationTitle("设置")
             .alert("清除全部凭据？", isPresented: $showClearConfirm) {
@@ -556,43 +682,73 @@ struct SettingsView: View {
             }
         }
     }
+
+    private var divider: some View {
+        Divider().overlay(Color.primary.opacity(0.08))
+    }
+
+    private func sectionCard<Content: View>(title: String, icon: String,
+                                            @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(title, systemImage: icon)
+                .font(.subheadline.bold())
+                .foregroundStyle(.secondary)
+            content()
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(corner: 26)
+    }
+
+    private func fieldRow<Content: View>(icon: String,
+                                         @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .foregroundStyle(.orange)
+                .frame(width: 22)
+            content()
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func infoRow(_ name: String, _ value: String) -> some View {
+        HStack {
+            Text(name)
+            Spacer()
+            Text(value).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
 }
 
-// MARK: - 暖色氛围背景（参考图一：暖棕琥珀光晕 / 浅色奶油暖白）
+// MARK: - 轻通透磨砂背景（第三版：降饱和、大面积柔光，深色浅暖灰棕 / 浅色奶油暖白）
 
 struct WarmBackground: View {
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         ZStack {
             if scheme == .dark {
-                LinearGradient(colors: [Color(red: 0.16, green: 0.08, blue: 0.03),
-                                        Color(red: 0.35, green: 0.18, blue: 0.07),
-                                        Color(red: 0.22, green: 0.11, blue: 0.04)],
+                // 深色版：浅暖灰棕打底，不再是厚重焦糖色
+                LinearGradient(colors: [Color(red: 0.42, green: 0.34, blue: 0.27),
+                                        Color(red: 0.36, green: 0.28, blue: 0.21),
+                                        Color(red: 0.30, green: 0.23, blue: 0.18)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [Color.orange.opacity(0.55), .clear],
-                               center: .topTrailing, startRadius: 10, endRadius: 420)
-                RadialGradient(colors: [Color(red: 1.0, green: 0.62, blue: 0.25).opacity(0.35), .clear],
-                               center: .bottomLeading, startRadius: 10, endRadius: 380)
-                // 右侧暖光灯带
-                HStack {
-                    Spacer()
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(LinearGradient(colors: [.orange, Color(red: 1, green: 0.75, blue: 0.35)],
-                                             startPoint: .top, endPoint: .bottom))
-                        .frame(width: 7)
-                        .blur(radius: 7)
-                        .opacity(0.75)
-                        .padding(.trailing, 14)
-                }
+                RadialGradient(colors: [Color(red: 1.0, green: 0.72, blue: 0.42).opacity(0.38), .clear],
+                               center: .topTrailing, startRadius: 10, endRadius: 520)
+                RadialGradient(colors: [Color(red: 1.0, green: 0.82, blue: 0.60).opacity(0.26), .clear],
+                               center: .bottomLeading, startRadius: 10, endRadius: 480)
+                RadialGradient(colors: [Color.white.opacity(0.14), .clear],
+                               center: .center, startRadius: 10, endRadius: 560)
             } else {
-                LinearGradient(colors: [Color(red: 1.0, green: 0.97, blue: 0.91),
-                                        Color(red: 0.98, green: 0.89, blue: 0.76),
-                                        Color(red: 0.96, green: 0.83, blue: 0.66)],
+                // 浅色版：奶油暖白通透
+                LinearGradient(colors: [Color(red: 1.0, green: 0.98, blue: 0.94),
+                                        Color(red: 0.99, green: 0.93, blue: 0.84),
+                                        Color(red: 0.97, green: 0.88, blue: 0.76)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [Color.orange.opacity(0.28), .clear],
-                               center: .topTrailing, startRadius: 10, endRadius: 420)
-                RadialGradient(colors: [Color(red: 1.0, green: 0.72, blue: 0.42).opacity(0.22), .clear],
-                               center: .bottomLeading, startRadius: 10, endRadius: 380)
+                RadialGradient(colors: [Color(red: 1.0, green: 0.74, blue: 0.44).opacity(0.30), .clear],
+                               center: .topTrailing, startRadius: 10, endRadius: 520)
+                RadialGradient(colors: [Color.white.opacity(0.55), .clear],
+                               center: .bottomLeading, startRadius: 10, endRadius: 480)
             }
         }
         .ignoresSafeArea()
@@ -765,37 +921,41 @@ struct LockIllustration: View {
     }
 }
 
-// MARK: - 液态玻璃（暖色版）
+// MARK: - 轻通透磨砂玻璃（第三版）+ 液态玻璃
 
 struct GlassCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     var corner: CGFloat
     func body(content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: corner))
+            .background(
+                LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.16 : 0.38),
+                                        .white.opacity(scheme == .dark ? 0.04 : 0.10)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                in: RoundedRectangle(cornerRadius: corner)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: corner)
+                    .stroke(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.65 : 0.95),
+                                                    .white.opacity(0.10)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing),
+                            lineWidth: 0.8)
+            )
+            .shadow(color: Color(red: 0.45, green: 0.28, blue: 0.12).opacity(scheme == .dark ? 0.22 : 0.14),
+                    radius: 18, x: 0, y: 8)
+            .modifier(LiquidGlassModifier(corner: corner))
+    }
+}
+
+/// iOS 26 液态玻璃叠加（低版本无操作，靠上面的磨砂层）
+struct LiquidGlassModifier: ViewModifier {
+    var corner: CGFloat
+    func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content
-                .background(
-                    (scheme == .dark ? Color(red: 0.30, green: 0.16, blue: 0.07)
-                                     : Color.white).opacity(scheme == .dark ? 0.28 : 0.42),
-                    in: RoundedRectangle(cornerRadius: corner)
-                )
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: corner))
-                .overlay(
-                    RoundedRectangle(cornerRadius: corner)
-                        .stroke(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.45 : 0.8),
-                                                        .white.opacity(0.08)],
-                                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                                lineWidth: 1)
-                )
+            content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: corner))
         } else {
             content
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: corner))
-                .overlay(
-                    RoundedRectangle(cornerRadius: corner)
-                        .stroke(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.4 : 0.85),
-                                                        Color.primary.opacity(0.08)],
-                                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                                lineWidth: 1)
-                )
         }
     }
 }
