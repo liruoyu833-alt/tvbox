@@ -761,7 +761,7 @@ struct LockIllustration: View {
     var body: some View {
         GeometryReader { geo in
             let h = geo.size.height
-            let w = h / 3.35
+            let w = h / 3.05   // 第三版校准：锁身加宽，不再细长（面板 120×366）
             let u = w / 120          // 设计坐标单位（面板宽 120）
             ZStack {
                 // 地面暖光晕
@@ -793,7 +793,7 @@ struct LockIllustration: View {
                     .offset(x: -w / 2 + 7 * u)
                 VStack(spacing: 0) {
                     lens(u: u)
-                        .padding(.top, 16 * u)
+                        .padding(.top, 8 * u)
                     // 蓝色小屏
                     RoundedRectangle(cornerRadius: 3 * u)
                         .fill(LinearGradient(colors: [Color(red: 0.25, green: 0.45, blue: 1.0),
@@ -807,17 +807,13 @@ struct LockIllustration: View {
                             }
                         )
                         .shadow(color: .blue.opacity(0.7), radius: 6 * u)
-                        .padding(.top, 20 * u)
+                        .padding(.top, 10 * u)
                     keypad(u: u)
-                        .padding(.top, 16 * u)
-                    Image(systemName: "bell.fill")
-                        .font(.system(size: 11 * u))
-                        .foregroundStyle(.white.opacity(0.55))
-                        .padding(.top, 8 * u)
+                        .padding(.top, 10 * u)
                     Spacer()
                 }
                 .frame(width: w, height: h)
-                // 下部把手块（前凸）
+                // 下部把手块（前凸，与面板同中心轴对称）
                 VStack(spacing: 0) {
                     Spacer()
                     ZStack {
@@ -848,17 +844,17 @@ struct LockIllustration: View {
                             Text("Qeelink")
                                 .font(.system(size: 15 * u, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.92))
-                                .padding(.bottom, 26 * u)
+                                .padding(.bottom, 22 * u)
                         }
+                        .frame(maxWidth: .infinity, alignment: .center)
                     }
-                    .frame(width: w * 0.94, height: h * 0.40)
-                    .offset(x: 4 * u)
+                    .frame(width: w * 0.94, height: h * 0.38)   // 与面板同中心轴，左右边距各 0.03w 严格对称，无 offset
                 }
                 .frame(width: w, height: h)
             }
             .frame(width: geo.size.width, height: h)
         }
-        .aspectRatio(120.0 / 402.0, contentMode: .fit)
+        .aspectRatio(120.0 / 366.0, contentMode: .fit)
     }
 
     private func lens(u: CGFloat) -> some View {
@@ -867,7 +863,7 @@ struct LockIllustration: View {
                 .fill(RadialGradient(colors: [Color(red: 0.16, green: 0.22, blue: 0.38),
                                               Color(red: 0.04, green: 0.06, blue: 0.12)],
                                      center: .center, startRadius: 2, endRadius: 46 * u))
-                .frame(width: 88 * u, height: 88 * u)
+                .frame(width: 80 * u, height: 80 * u)
                 .overlay(Circle().stroke(
                     LinearGradient(colors: [.white.opacity(0.75), .blue.opacity(0.35), .white.opacity(0.5)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing),
@@ -877,7 +873,7 @@ struct LockIllustration: View {
                 Capsule()
                     .fill(.white.opacity(i % 7 == 0 ? 0.85 : 0.4))
                     .frame(width: 1.6 * u, height: (i % 7 == 0 ? 9 : 5.5) * u)
-                    .offset(y: -36 * u)
+                    .offset(y: -32 * u)
                     .rotationEffect(.degrees(Double(i) / 28 * 360))
             }
             // 镜头放射光线
@@ -901,21 +897,21 @@ struct LockIllustration: View {
             Text("3D FACE")
                 .font(.system(size: 7.5 * u, weight: .medium))
                 .foregroundStyle(.white.opacity(0.55))
-                .offset(y: -49 * u)
+                .offset(y: -45 * u)
         }
-        .frame(width: 96 * u, height: 96 * u)
+        .frame(width: 88 * u, height: 88 * u)
     }
 
     private func keypad(u: CGFloat) -> some View {
         let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]
         return LazyVGrid(columns: Array(repeating: GridItem(.fixed(30 * u), spacing: 6 * u), count: 3),
-                         spacing: 9 * u) {
+                         spacing: 6 * u) {
             ForEach(keys, id: \.self) { k in
                 Text(k)
                     .font(.system(size: 15 * u, weight: .light, design: .rounded))
                     .foregroundStyle(.white.opacity(0.88))
                     .shadow(color: .white.opacity(0.65), radius: 3 * u)
-                    .frame(width: 30 * u, height: 19 * u)
+                    .frame(width: 30 * u, height: 16 * u)
             }
         }
     }
