@@ -55,6 +55,7 @@ struct HomeView: View {
                 }
                 .padding()
             }
+            .background(WarmBackground())
             .navigationTitle("小智门锁")
             .toolbar {
                 Button {
@@ -69,38 +70,46 @@ struct HomeView: View {
     }
 
     private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Image(systemName: "lock.shield.fill")
-                    .font(.largeTitle)
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading) {
-                    Text(model.deviceName.isEmpty ? "九邻 S18FV" : model.deviceName)
-                        .font(.title3.bold())
-                    Text([model.productName, model.category]
-                        .filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Spacer()
+        VStack(spacing: 12) {
+            LockIllustration()
+                .frame(height: 330)
+                .frame(maxWidth: .infinity)
+            Text(model.deviceName.isEmpty ? "九邻 S18FV" : model.deviceName)
+                .font(.title2.bold())
+            Text([model.productName, model.category]
+                .filter { !$0.isEmpty }.joined(separator: " · "))
+                .font(.footnote).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
                 if let online = model.isOnline {
                     Label(online ? "在线" : "离线",
                           systemImage: online ? "wifi" : "wifi.slash")
                         .font(.subheadline.bold())
                         .foregroundStyle(online ? .green : .red)
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
                 }
-            }
-            if let battery = model.batteryText {
-                Label("电量 \(battery)", systemImage: "battery.75percent")
+                if let battery = model.batteryText {
+                    Label("电量 \(battery)", systemImage: "battery.75percent")
+                        .font(.subheadline)
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                Label("Qeelink", systemImage: "lock.fill")
                     .font(.subheadline)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 14).padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
             }
             if !model.hasCredentials {
                 Text("还没填凭据，去设置页填 Access ID / Secret / Device ID 后点右上角刷新。")
                     .font(.footnote).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
         }
-        .padding()
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard()
+        .padding(.vertical, 18)
+        .padding(.horizontal)
+        .frame(maxWidth: .infinity)
+        .glassCard(corner: 32)
     }
 
     private var unlockCard: some View {
@@ -323,9 +332,9 @@ struct VideoView: View {
                             }
                     } else {
                         VStack(spacing: 10) {
-                            Image(systemName: "video.slash")
-                                .font(.largeTitle).foregroundStyle(.secondary)
-                            Text("还没取到画面").foregroundStyle(.secondary)
+                            LockIllustration()
+                                .frame(height: 260)
+                            Text("还没取到画面，点下面按钮取流").foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 440)
@@ -394,6 +403,7 @@ struct VideoView: View {
                 }
                 .padding()
             }
+            .background(WarmBackground())
             .navigationTitle("视频猫眼")
         }
     }
@@ -431,6 +441,7 @@ struct DiagView: View {
                 }
                 .padding()
             }
+            .background(WarmBackground())
             .navigationTitle("诊断")
         }
     }
@@ -536,6 +547,8 @@ struct SettingsView: View {
                     Text("凭据只存在这台 iPhone 的 Keychain 里，不进代码、不进仓库、不要发到聊天。Access ID/Secret 在涂鸦开发者平台「小智门锁」项目概况的授权密钥里，Device ID 在设备列表里。")
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(WarmBackground())
             .navigationTitle("设置")
             .alert("清除全部凭据？", isPresented: $showClearConfirm) {
                 Button("取消", role: .cancel) {}
@@ -545,18 +558,250 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - 液态玻璃
+// MARK: - 暖色氛围背景（参考图一：暖棕琥珀光晕 / 浅色奶油暖白）
+
+struct WarmBackground: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        ZStack {
+            if scheme == .dark {
+                LinearGradient(colors: [Color(red: 0.16, green: 0.08, blue: 0.03),
+                                        Color(red: 0.35, green: 0.18, blue: 0.07),
+                                        Color(red: 0.22, green: 0.11, blue: 0.04)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                RadialGradient(colors: [Color.orange.opacity(0.55), .clear],
+                               center: .topTrailing, startRadius: 10, endRadius: 420)
+                RadialGradient(colors: [Color(red: 1.0, green: 0.62, blue: 0.25).opacity(0.35), .clear],
+                               center: .bottomLeading, startRadius: 10, endRadius: 380)
+                // 右侧暖光灯带
+                HStack {
+                    Spacer()
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(LinearGradient(colors: [.orange, Color(red: 1, green: 0.75, blue: 0.35)],
+                                             startPoint: .top, endPoint: .bottom))
+                        .frame(width: 7)
+                        .blur(radius: 7)
+                        .opacity(0.75)
+                        .padding(.trailing, 14)
+                }
+            } else {
+                LinearGradient(colors: [Color(red: 1.0, green: 0.97, blue: 0.91),
+                                        Color(red: 0.98, green: 0.89, blue: 0.76),
+                                        Color(red: 0.96, green: 0.83, blue: 0.66)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                RadialGradient(colors: [Color.orange.opacity(0.28), .clear],
+                               center: .topTrailing, startRadius: 10, endRadius: 420)
+                RadialGradient(colors: [Color(red: 1.0, green: 0.72, blue: 0.42).opacity(0.22), .clear],
+                               center: .bottomLeading, startRadius: 10, endRadius: 380)
+            }
+        }
+        .ignoresSafeArea()
+    }
+}
+
+// MARK: - 九邻 S18 智能锁矢量手绘（不扣图，纯 SwiftUI Shape/渐变）
+
+struct LockIllustration: View {
+    var body: some View {
+        GeometryReader { geo in
+            let h = geo.size.height
+            let w = h / 3.35
+            let u = w / 120          // 设计坐标单位（面板宽 120）
+            ZStack {
+                // 地面暖光晕
+                Ellipse()
+                    .fill(RadialGradient(colors: [Color.orange.opacity(0.4), .clear],
+                                         center: .center, startRadius: 2, endRadius: w * 0.95))
+                    .frame(width: w * 1.9, height: h * 0.16)
+                    .offset(y: h * 0.46)
+                // 主面板
+                RoundedRectangle(cornerRadius: 14 * u)
+                    .fill(LinearGradient(colors: [Color(red: 0.10, green: 0.12, blue: 0.18),
+                                                  Color(red: 0.02, green: 0.03, blue: 0.06),
+                                                  Color(red: 0.07, green: 0.09, blue: 0.14)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: w, height: h)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14 * u)
+                            .stroke(LinearGradient(colors: [.white.opacity(0.85), .gray.opacity(0.25),
+                                                            .white.opacity(0.55), .black.opacity(0.6)],
+                                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                                    lineWidth: max(1, 1.6 * u))
+                    )
+                    .shadow(color: .black.opacity(0.55), radius: 18 * u, x: 0, y: 10 * u)
+                // 左侧金属高光
+                RoundedRectangle(cornerRadius: 3 * u)
+                    .fill(LinearGradient(colors: [.white.opacity(0.35), .clear],
+                                         startPoint: .top, endPoint: .bottom))
+                    .frame(width: 3.5 * u, height: h * 0.92)
+                    .offset(x: -w / 2 + 7 * u)
+                VStack(spacing: 0) {
+                    lens(u: u)
+                        .padding(.top, 16 * u)
+                    // 蓝色小屏
+                    RoundedRectangle(cornerRadius: 3 * u)
+                        .fill(LinearGradient(colors: [Color(red: 0.25, green: 0.45, blue: 1.0),
+                                                      Color(red: 0.10, green: 0.22, blue: 0.85)],
+                                             startPoint: .top, endPoint: .bottom))
+                        .frame(width: 44 * u, height: 17 * u)
+                        .overlay(
+                            VStack(spacing: 2.5 * u) {
+                                Capsule().fill(.white.opacity(0.9)).frame(width: 26 * u, height: 2.4 * u)
+                                Capsule().fill(.white.opacity(0.55)).frame(width: 18 * u, height: 2 * u)
+                            }
+                        )
+                        .shadow(color: .blue.opacity(0.7), radius: 6 * u)
+                        .padding(.top, 20 * u)
+                    keypad(u: u)
+                        .padding(.top, 16 * u)
+                    Image(systemName: "bell.fill")
+                        .font(.system(size: 11 * u))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(.top, 8 * u)
+                    Spacer()
+                }
+                .frame(width: w, height: h)
+                // 下部把手块（前凸）
+                VStack(spacing: 0) {
+                    Spacer()
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 13 * u)
+                            .fill(LinearGradient(colors: [Color(red: 0.13, green: 0.15, blue: 0.20),
+                                                          Color(red: 0.03, green: 0.04, blue: 0.07)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 13 * u)
+                                    .stroke(LinearGradient(colors: [.white.opacity(0.8), .gray.opacity(0.2),
+                                                                    .white.opacity(0.45)],
+                                                           startPoint: .topLeading, endPoint: .bottomTrailing),
+                                            lineWidth: max(1, 1.5 * u))
+                            )
+                            .shadow(color: .black.opacity(0.6), radius: 12 * u, x: 0, y: 6 * u)
+                        VStack(spacing: 0) {
+                            // 蓝色发光指纹方框
+                            RoundedRectangle(cornerRadius: 6 * u)
+                                .stroke(Color(red: 0.30, green: 0.62, blue: 1.0), lineWidth: max(1.2, 2.4 * u))
+                                .frame(width: 27 * u, height: 27 * u)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6 * u)
+                                        .fill(Color.blue.opacity(0.18))
+                                )
+                                .shadow(color: Color(red: 0.3, green: 0.6, blue: 1.0), radius: 9 * u)
+                                .padding(.top, 20 * u)
+                            Spacer()
+                            Text("Qeelink")
+                                .font(.system(size: 15 * u, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.bottom, 26 * u)
+                        }
+                    }
+                    .frame(width: w * 0.94, height: h * 0.40)
+                    .offset(x: 4 * u)
+                }
+                .frame(width: w, height: h)
+            }
+            .frame(width: geo.size.width, height: h)
+        }
+        .aspectRatio(120.0 / 402.0, contentMode: .fit)
+    }
+
+    private func lens(u: CGFloat) -> some View {
+        ZStack {
+            Circle()
+                .fill(RadialGradient(colors: [Color(red: 0.16, green: 0.22, blue: 0.38),
+                                              Color(red: 0.04, green: 0.06, blue: 0.12)],
+                                     center: .center, startRadius: 2, endRadius: 46 * u))
+                .frame(width: 88 * u, height: 88 * u)
+                .overlay(Circle().stroke(
+                    LinearGradient(colors: [.white.opacity(0.75), .blue.opacity(0.35), .white.opacity(0.5)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    lineWidth: max(1, 1.8 * u)))
+            // 放射刻度
+            ForEach(0..<28, id: \.self) { i in
+                Capsule()
+                    .fill(.white.opacity(i % 7 == 0 ? 0.85 : 0.4))
+                    .frame(width: 1.6 * u, height: (i % 7 == 0 ? 9 : 5.5) * u)
+                    .offset(y: -36 * u)
+                    .rotationEffect(.degrees(Double(i) / 28 * 360))
+            }
+            // 镜头放射光线
+            ForEach(0..<6, id: \.self) { i in
+                Capsule()
+                    .fill(LinearGradient(colors: [.white.opacity(0.0), .white.opacity(0.75), .white.opacity(0.0)],
+                                         startPoint: .top, endPoint: .bottom))
+                    .frame(width: 1.8 * u, height: 52 * u)
+                    .rotationEffect(.degrees(Double(i) * 30 + 12))
+            }
+            Circle()
+                .fill(RadialGradient(colors: [Color(red: 0.45, green: 0.65, blue: 1.0),
+                                              Color(red: 0.05, green: 0.10, blue: 0.30)],
+                                     center: .center, startRadius: 1, endRadius: 15 * u))
+                .frame(width: 30 * u, height: 30 * u)
+                .overlay(Circle().stroke(.white.opacity(0.35), lineWidth: 1))
+            Circle().fill(.white)
+                .frame(width: 5 * u, height: 5 * u)
+                .offset(x: -6 * u, y: -7 * u)
+                .blur(radius: 0.6 * u)
+            Text("3D FACE")
+                .font(.system(size: 7.5 * u, weight: .medium))
+                .foregroundStyle(.white.opacity(0.55))
+                .offset(y: -49 * u)
+        }
+        .frame(width: 96 * u, height: 96 * u)
+    }
+
+    private func keypad(u: CGFloat) -> some View {
+        let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]
+        return LazyVGrid(columns: Array(repeating: GridItem(.fixed(30 * u), spacing: 6 * u), count: 3),
+                         spacing: 9 * u) {
+            ForEach(keys, id: \.self) { k in
+                Text(k)
+                    .font(.system(size: 15 * u, weight: .light, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .shadow(color: .white.opacity(0.65), radius: 3 * u)
+                    .frame(width: 30 * u, height: 19 * u)
+            }
+        }
+    }
+}
+
+// MARK: - 液态玻璃（暖色版）
+
+struct GlassCardModifier: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    var corner: CGFloat
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .background(
+                    (scheme == .dark ? Color(red: 0.30, green: 0.16, blue: 0.07)
+                                     : Color.white).opacity(scheme == .dark ? 0.28 : 0.42),
+                    in: RoundedRectangle(cornerRadius: corner)
+                )
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: corner))
+                .overlay(
+                    RoundedRectangle(cornerRadius: corner)
+                        .stroke(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.45 : 0.8),
+                                                        .white.opacity(0.08)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                                lineWidth: 1)
+                )
+        } else {
+            content
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: corner))
+                .overlay(
+                    RoundedRectangle(cornerRadius: corner)
+                        .stroke(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.4 : 0.85),
+                                                        Color.primary.opacity(0.08)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                                lineWidth: 1)
+                )
+        }
+    }
+}
 
 extension View {
-    @ViewBuilder
     func glassCard(corner: CGFloat = 24) -> some View {
-        if #available(iOS 26.0, *) {
-            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: corner))
-        } else {
-            self.background(.ultraThinMaterial,
-                            in: RoundedRectangle(cornerRadius: corner))
-                .overlay(RoundedRectangle(cornerRadius: corner)
-                    .stroke(Color.primary.opacity(0.15), lineWidth: 1))
-        }
+        modifier(GlassCardModifier(corner: corner))
     }
 }
