@@ -337,7 +337,7 @@ struct ContentView: View {
                     return
                 }
                 status = "已连接，加载列表中…"
-                client.action(1280) { _ in
+                client.action(1280, timeout: 3) { _ in
                     DispatchQueue.main.async { loadTab(0) }
                 }
             }
@@ -349,7 +349,7 @@ struct ContentView: View {
         client.listFiles(tab: t) { names in
             DispatchQueue.main.async {
                 files[t] = names
-                status = "列表 \(t + 1)/3 已加载"
+                status = "列表 \(t + 1)/3 共\(names.count)个 " + client.lastListRaw
                 loadTab(t + 1)
             }
         }

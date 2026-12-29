@@ -141,12 +141,14 @@ final class DVRClient {
             .trimmingCharacters(in: .whitespaces) ?? "-1") ?? -1
     }
 
+    var lastListRaw = ""
     func listFiles(tab: Int, completion: @escaping ([String]) -> Void) {
         let msg = [1288, 1289, 1290][tab]
         var all: [String] = []
         func page(_ offset: Int) {
             cmd("{\"msg_id\":\(msg),\"token\":\(token),\"param\":\"\(offset)\"}") { resp in
-                guard let r = resp else { completion(all); return }
+                guard let r = resp else { self.lastListRaw = "无回包"; completion(all); return }
+                self.lastListRaw = String(r.prefix(120))
                 let names = r.components(separatedBy: "\"")
                     .filter { $0.hasSuffix(".mp4") || $0.hasSuffix(".jpg") }
                 all.append(contentsOf: names)
@@ -168,8 +170,8 @@ final class DVRClient {
         }
     }
 
-    func action(_ msgId: Int, completion: @escaping (String?) -> Void) {
-        cmd("{\"msg_id\":\(msgId),\"token\":\(token)}", completion: completion)
+    func action(_ msgId: Int, timeout: Double = 10, completion: @escaping (String?) -> Void) {
+        cmd("{\"msg_id\":\(msgId),\"token\":\(token)}", timeout: timeout, completion: completion)
     }
 
     static func fileURL(tab: Int, name: String) -> URL {
