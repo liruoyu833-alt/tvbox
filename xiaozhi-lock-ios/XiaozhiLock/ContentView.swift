@@ -153,25 +153,52 @@ struct HomeView: View {
 
     private var logsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("开门记录（近 30 天）").font(.headline)
+            Text("开关门记录（近 30 天）").font(.headline)
             if model.openLogs.isEmpty {
                 Text("暂无记录，或还没刷新成功").font(.footnote).foregroundStyle(.secondary)
             } else {
                 ForEach(model.openLogs) { log in
-                    HStack {
-                        Image(systemName: "door.left.hand.open")
-                            .foregroundStyle(.orange)
-                        Text(log.title)
+                    HStack(spacing: 10) {
+                        Label(log.kindText, systemImage: kindIcon(log.kind))
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(kindColor(log.kind), in: Capsule())
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(log.title)
+                            let method = AppModel.unlockCodeName(log.code)
+                            if method != log.title {
+                                Text(method).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                         Spacer()
                         Text(log.timeText).foregroundStyle(.secondary).font(.subheadline)
                     }
                     Divider()
                 }
+                Text("开门来自开门记录接口，锁门/关门来自设备上报日志；锁若未上报关锁事件，这里只显示开门。")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
         }
         .padding()
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard()
+    }
+
+    private func kindIcon(_ kind: OpenLogEntry.Kind) -> String {
+        switch kind {
+        case .unlock, .doorOpened: return "lock.open.fill"
+        case .lock: return "lock.fill"
+        case .doorClosed: return "door.right.hand.closed"
+        }
+    }
+
+    private func kindColor(_ kind: OpenLogEntry.Kind) -> Color {
+        switch kind {
+        case .unlock, .doorOpened: return .orange
+        case .lock: return .green
+        case .doorClosed: return .teal
+        }
     }
 
     private var dpCard: some View {
@@ -603,6 +630,8 @@ struct SettingsView: View {
     @State private var savedNote = ""
     @State private var showClearConfirm = false
     @AppStorage("appearanceMode") private var appearanceMode = "system"
+    @AppStorage("bgPreset") private var bgPreset = "amber"
+    @AppStorage("bgCustomHex") private var bgCustomHex = "FF8C2E"
 
     var body: some View {
         NavigationStack {
@@ -615,6 +644,42 @@ struct SettingsView: View {
                             Text("深色").tag("dark")
                         }
                         .pickerStyle(.segmented)
+                    }
+
+                    sectionCard(title: "背景", icon: "paintpalette.fill") {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3),
+                                  spacing: 12) {
+                            ForEach(BGPreset.all) { preset in
+                                Button {
+                                    bgPreset = preset.id
+                                } label: {
+                                    VStack(spacing: 6) {
+                                        Circle()
+                                            .fill(LinearGradient(colors: preset.glows,
+                                                                 startPoint: .topLeading,
+                                                                 endPoint: .bottomTrailing))
+                                            .frame(width: 44, height: 44)
+                                            .overlay(Circle().stroke(
+                                                bgPreset == preset.id ? Color.orange : .white.opacity(0.4),
+                                                lineWidth: bgPreset == preset.id ? 3 : 1))
+                                        Text(preset.name).font(.caption)
+                                            .foregroundStyle(.primary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        divider
+                        HStack {
+                            ColorPicker("自定义颜色", selection: Binding(
+                                get: { Color(hex: bgCustomHex) },
+                                set: { bgCustomHex = $0.hexString; bgPreset = "custom" }
+                            ), supportsOpacity: false)
+                            if bgPreset == "custom" {
+                                Label("使用中", systemImage: "checkmark.circle.fill")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
+                        }
                     }
 
                     sectionCard(title: "涂鸦云项目凭据（只存本机 Keychain）", icon: "key.fill") {
@@ -733,35 +798,90 @@ struct SettingsView: View {
 
 // MARK: - 通透玻璃背景（第四版：彩色光晕打底，清玻璃透色，深浅都不灰）
 
+/// 背景预设：三团光晕色，深浅模式共用（底色随深浅变）。
+struct BGPreset: Identifiable {
+    let id: String
+    let name: String
+    let glows: [Color]
+    static let all: [BGPreset] = [
+        BGPreset(id: "amber", name: "暖琥珀", glows: [
+            Color(red: 1.0, green: 0.55, blue: 0.18),
+            Color(red: 1.0, green: 0.72, blue: 0.30),
+            Color(red: 0.92, green: 0.35, blue: 0.45)]),
+        BGPreset(id: "ocean", name: "深海蓝", glows: [
+            Color(red: 0.10, green: 0.45, blue: 0.95),
+            Color(red: 0.15, green: 0.75, blue: 0.90),
+            Color(red: 0.35, green: 0.40, blue: 0.95)]),
+        BGPreset(id: "forest", name: "墨绿", glows: [
+            Color(red: 0.10, green: 0.70, blue: 0.45),
+            Color(red: 0.45, green: 0.85, blue: 0.40),
+            Color(red: 0.10, green: 0.55, blue: 0.60)]),
+        BGPreset(id: "violet", name: "紫夜", glows: [
+            Color(red: 0.55, green: 0.30, blue: 0.95),
+            Color(red: 0.85, green: 0.35, blue: 0.80),
+            Color(red: 0.30, green: 0.35, blue: 0.95)]),
+        BGPreset(id: "cream", name: "奶油粉", glows: [
+            Color(red: 1.0, green: 0.70, blue: 0.60),
+            Color(red: 1.0, green: 0.82, blue: 0.55),
+            Color(red: 0.98, green: 0.60, blue: 0.70)]),
+        BGPreset(id: "graphite", name: "石墨灰", glows: [
+            Color(red: 0.55, green: 0.60, blue: 0.70),
+            Color(red: 0.75, green: 0.78, blue: 0.85),
+            Color(red: 0.40, green: 0.45, blue: 0.55)]),
+    ]
+    static func by(id: String) -> BGPreset { all.first { $0.id == id } ?? all[0] }
+}
+
+extension Color {
+    init(hex: String) {
+        var h = hex.trimmingCharacters(in: .whitespaces)
+        if h.hasPrefix("#") { h = String(h.dropFirst()) }
+        var v: UInt64 = 0
+        Scanner(string: h).scanHexInt64(&v)
+        self.init(red: Double((v >> 16) & 0xff) / 255,
+                  green: Double((v >> 8) & 0xff) / 255,
+                  blue: Double(v & 0xff) / 255)
+    }
+    var hexString: String {
+        let ui = UIColor(self)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return String(format: "%02X%02X%02X", Int(r * 255), Int(g * 255), Int(b * 255))
+    }
+}
+
 struct WarmBackground: View {
     @Environment(\.colorScheme) private var scheme
+    @AppStorage("bgPreset") private var bgPreset = "amber"
+    @AppStorage("bgCustomHex") private var bgCustomHex = "FF8C2E"
+
+    private var glows: [Color] {
+        if bgPreset == "custom" {
+            let c = Color(hex: bgCustomHex)
+            return [c, c.opacity(0.85), c]
+        }
+        return BGPreset.by(id: bgPreset).glows
+    }
+
     var body: some View {
         ZStack {
             if scheme == .dark {
-                // 深色版：深暖底 + 高饱和橙/琥珀/玫红光斑，透过清玻璃显色，不发灰
-                LinearGradient(colors: [Color(red: 0.23, green: 0.12, blue: 0.10),
-                                        Color(red: 0.16, green: 0.09, blue: 0.12),
-                                        Color(red: 0.10, green: 0.07, blue: 0.10)],
+                LinearGradient(colors: [Color(red: 0.16, green: 0.13, blue: 0.14),
+                                        Color(red: 0.11, green: 0.10, blue: 0.13),
+                                        Color(red: 0.08, green: 0.08, blue: 0.11)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [Color(red: 1.0, green: 0.55, blue: 0.18).opacity(0.75), .clear],
-                               center: .topTrailing, startRadius: 10, endRadius: 460)
-                RadialGradient(colors: [Color(red: 1.0, green: 0.72, blue: 0.30).opacity(0.55), .clear],
-                               center: .init(x: 0.15, y: 0.55), startRadius: 10, endRadius: 420)
-                RadialGradient(colors: [Color(red: 0.92, green: 0.35, blue: 0.45).opacity(0.42), .clear],
-                               center: .bottomTrailing, startRadius: 10, endRadius: 440)
             } else {
-                // 浅色版：奶油底 + 蜜桃/琥珀/粉色柔光，清玻璃透色
-                LinearGradient(colors: [Color(red: 1.0, green: 0.97, blue: 0.92),
-                                        Color(red: 0.99, green: 0.92, blue: 0.82),
-                                        Color(red: 0.97, green: 0.87, blue: 0.76)],
+                LinearGradient(colors: [Color(red: 1.0, green: 0.98, blue: 0.95),
+                                        Color(red: 0.99, green: 0.95, blue: 0.90),
+                                        Color(red: 0.97, green: 0.92, blue: 0.86)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [Color(red: 1.0, green: 0.62, blue: 0.28).opacity(0.55), .clear],
-                               center: .topTrailing, startRadius: 10, endRadius: 460)
-                RadialGradient(colors: [Color(red: 1.0, green: 0.78, blue: 0.45).opacity(0.50), .clear],
-                               center: .init(x: 0.12, y: 0.55), startRadius: 10, endRadius: 420)
-                RadialGradient(colors: [Color(red: 0.98, green: 0.55, blue: 0.55).opacity(0.38), .clear],
-                               center: .bottomTrailing, startRadius: 10, endRadius: 440)
             }
+            RadialGradient(colors: [glows[0].opacity(scheme == .dark ? 0.75 : 0.55), .clear],
+                           center: .topTrailing, startRadius: 10, endRadius: 460)
+            RadialGradient(colors: [glows[1].opacity(scheme == .dark ? 0.55 : 0.50), .clear],
+                           center: .init(x: 0.12, y: 0.55), startRadius: 10, endRadius: 420)
+            RadialGradient(colors: [glows[2].opacity(scheme == .dark ? 0.45 : 0.38), .clear],
+                           center: .bottomTrailing, startRadius: 10, endRadius: 440)
         }
         .ignoresSafeArea()
     }

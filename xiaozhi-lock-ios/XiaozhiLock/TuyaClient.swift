@@ -155,6 +155,18 @@ final class TuyaClient {
                                      "show_media_info": "true"])
     }
 
+    /// 设备状态上报日志：查关锁等 DP 事件（open-logs 只有解锁记录）。
+    /// GET /v1.0/iot-03/devices/{id}/report-logs，codes 逗号分隔，时间戳 13 位。
+    func reportLogs(codes: String) async -> APIResult {
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        let startMs = nowMs - 30 * 24 * 3600 * 1000
+        return await request(method: "GET",
+                             path: "/v1.0/iot-03/devices/\(deviceID)/report-logs",
+                             query: ["codes": codes,
+                                     "start_time": "\(startMs)", "end_time": "\(nowMs)",
+                                     "size": "50"])
+    }
+
     func alarmLogs(pageNo: Int = 1, pageSize: Int = 20) async -> APIResult {
         await request(method: "GET",
                       path: "/v1.1/devices/\(deviceID)/door-lock/alarm-logs",

@@ -15,6 +15,17 @@ struct OpenLogEntry: Identifiable {
     var title: String
     var timeText: String
     var code: String
+    var kind: Kind = .unlock
+    var timestamp: Double = 0
+    enum Kind { case unlock, lock, doorClosed, doorOpened }
+    var kindText: String {
+        switch kind {
+        case .unlock: return "开门"
+        case .lock: return "锁门"
+        case .doorClosed: return "关门"
+        case .doorOpened: return "开门"
+        }
+    }
 }
 
 @MainActor
@@ -126,13 +137,21 @@ final class AppModel: ObservableObject {
             messages.append("状态 DP 失败：\(status.summaryLine)")
         }
 
+        var entries: [OpenLogEntry] = []
         let logs = await c.openLogs()
         if logs.success, let r = logs.result as? [String: Any],
            let arr = r["logs"] as? [[String: Any]] {
-            openLogs = arr.map { Self.parseLog($0) }
+            entries += arr.map { Self.parseLog($0) }
         } else {
             messages.append("开门记录失败：\(logs.summaryLine)")
         }
+        // 锁门事件不在 open-logs 里（只有解锁码），从设备上报日志合并关锁/开关门事件
+        let report = await c.reportLogs(codes: "lock_record,closed_opened,open_close")
+        if report.success, let r = report.result as? [String: Any],
+           let arr = r["logs"] as? [[String: Any]] {
+            entries += arr.compactMap { Self.parseReportLog($0) }
+        }
+        openLogs = Array(entries.sorted { $0.timestamp > $1.timestamp }.prefix(30))
         homeMessage = messages.joined(separator: "\n")
     }
 
@@ -151,13 +170,50 @@ final class AppModel: ObservableObject {
             ?? (item["nick_name"] as? String)
             ?? Self.unlockCodeName(code)
         var timeText = ""
+        var ts: Double = 0
         if let t = item["update_time"] as? Double {
-            let seconds = t > 10_000_000_000 ? t / 1000 : t
-            let fmt = DateFormatter()
-            fmt.dateFormat = "MM-dd HH:mm"
-            timeText = fmt.string(from: Date(timeIntervalSince1970: seconds))
+            ts = t > 10_000_000_000 ? t / 1000 : t
+            timeText = Self.timeText(ts)
         }
-        return OpenLogEntry(title: name, timeText: timeText, code: code)
+        let kind: OpenLogEntry.Kind = code == "lock_record" ? .lock : .unlock
+        return OpenLogEntry(title: name, timeText: timeText, code: code,
+                            kind: kind, timestamp: ts)
+    }
+
+
+    static func timeText(_ seconds: Double) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
+        return fmt.string(from: Date(timeIntervalSince1970: seconds))
+    }
+
+    /// 上报日志一条：lock_record=关锁，closed_opened=open/closed 开合，
+    /// open_close 布尔极性未证实则不猜、跳过。
+    static func parseReportLog(_ item: [String: Any]) -> OpenLogEntry? {
+        guard let code = item["code"] as? String else { return nil }
+        let value = item["value"]
+        var ts: Double = 0
+        if let t = item["event_time"] as? Double {
+            ts = t > 10_000_000_000 ? t / 1000 : t
+        }
+        switch code {
+        case "lock_record":
+            return OpenLogEntry(title: "关锁", timeText: timeText(ts), code: code,
+                                kind: .lock, timestamp: ts)
+        case "closed_opened":
+            let v = (value as? String) ?? ""
+            if v == "closed" {
+                return OpenLogEntry(title: "门已关", timeText: timeText(ts), code: code,
+                                    kind: .doorClosed, timestamp: ts)
+            }
+            if v == "open" {
+                return OpenLogEntry(title: "门已开", timeText: timeText(ts), code: code,
+                                    kind: .doorOpened, timestamp: ts)
+            }
+            return nil
+        default:
+            return nil
+        }
     }
 
     static func unlockCodeName(_ code: String) -> String {
@@ -170,6 +226,17 @@ final class AppModel: ObservableObject {
         case "unlock_face": return "人脸开门"
         case "unlock_key": return "钥匙开门"
         case "unlock_app": return "App 远程开门"
+        case "unlock_remote", "unlock_phone_remote": return "远程开门"
+        case "unlock_voice_remote": return "语音远程开门"
+        case "unlock_identity_card": return "身份证开门"
+        case "unlock_eye": return "虹膜开门"
+        case "unlock_hand": return "掌纹开门"
+        case "unlock_finger_vein": return "指静脉开门"
+        case "unlock_ble": return "蓝牙开门"
+        case "unlock_emergency": return "应急密码开门"
+        case "unlock_double": return "组合开门"
+        case "open_inside": return "门内打开"
+        case "lock_record": return "关锁"
         default: return code.isEmpty ? "开门记录" : code
         }
     }
