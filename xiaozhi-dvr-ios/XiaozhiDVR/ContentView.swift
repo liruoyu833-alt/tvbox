@@ -29,8 +29,7 @@ struct ContentView: View {
 
             VStack(spacing: 14) {
                 header
-                if tab == 0 { liveView } else if tab < 4 { fileGrid } else { settingsList }
-                if tab == 0 { Spacer() }
+                if tab == 0 { Spacer(); liveView; Spacer() } else if tab < 4 { fileGrid } else { settingsList }
                 tabBar
             }
             .padding(.horizontal, 16)
@@ -105,7 +104,7 @@ struct ContentView: View {
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(tabs[tab]).font(.largeTitle.bold())
+                Text(tabs[tab]).font(.system(size: 36, weight: .heavy, design: .rounded)).tracking(2)
                 Text(status).font(.footnote).foregroundStyle(.secondary)
                     .lineLimit(1)
             }
