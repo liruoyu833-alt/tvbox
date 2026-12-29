@@ -39,11 +39,11 @@ struct ContentView: View {
         TabView(selection: $tab) {
             page { Spacer(); liveView; Spacer() }
                 .tabItem { Label("实时画面", systemImage: "eye.fill") }.tag(0)
-            page { fileGrid }
+            page { fileGrid(0) }
                 .tabItem { Label("普通录像", systemImage: "video.fill") }.tag(1)
-            page { fileGrid }
+            page { fileGrid(1) }
                 .tabItem { Label("紧急录像", systemImage: "exclamationmark.triangle.fill") }.tag(2)
-            page { fileGrid }
+            page { fileGrid(2) }
                 .tabItem { Label("图片", systemImage: "photo.fill") }.tag(3)
             page { settingsList }
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }.tag(4)
@@ -143,14 +143,14 @@ struct ContentView: View {
         .padding(.top, 8)
     }
 
-    private var fileGrid: some View {
+    private func fileGrid(_ idx: Int) -> some View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
                                 GridItem(.flexible(), spacing: 14)],
                       spacing: 14) {
-                ForEach(files[tab - 1], id: \.self) { name in
+                ForEach(files[idx], id: \.self) { name in
                     VStack(alignment: .leading, spacing: 8) {
-                        AsyncImage(url: DVRClient.thumbURL(tab: tab - 1, name: name)) {
+                        AsyncImage(url: DVRClient.thumbURL(tab: idx, name: name)) {
                             img in img.resizable().scaledToFill()
                         } placeholder: {
                             Color.gray.opacity(0.25)
@@ -166,12 +166,12 @@ struct ContentView: View {
                     .glassCard()
                     .onTapGesture {
                         playing = PlayItem(
-                            url: DVRClient.fileURL(tab: tab - 1, name: name),
+                            url: DVRClient.fileURL(tab: idx, name: name),
                             name: name)
                     }
                     .contextMenu {
                         Button {
-                            saveToAlbum(tab: tab - 1, name: name)
+                            saveToAlbum(tab: idx, name: name)
                         } label: {
                             Label("保存到相册", systemImage: "square.and.arrow.down")
                         }
