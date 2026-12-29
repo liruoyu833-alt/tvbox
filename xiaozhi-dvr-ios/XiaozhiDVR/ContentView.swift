@@ -292,6 +292,14 @@ struct ContentView: View {
             }
             .padding(6)
             .glassCard(corner: 32)
+            .overlay(Capsule().stroke(
+                LinearGradient(colors: [.white.opacity(0.9),
+                                        .white.opacity(0.15),
+                                        .white.opacity(0.5)],
+                               startPoint: .topLeading,
+                               endPoint: .bottomTrailing),
+                lineWidth: 1.2))
+            .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
             .animation(.spring(response: 0.25, dampingFraction: 0.7), value: dragPos)
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -529,7 +537,8 @@ extension View {
     @ViewBuilder
     func glassCard(corner: CGFloat = 24) -> some View {
         if #available(iOS 26.0, *) {
-            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: corner))
+            self.glassEffect(.regular.tint(.white.opacity(0.12)),
+                             in: RoundedRectangle(cornerRadius: corner))
         } else {
             self.background(.ultraThinMaterial,
                             in: RoundedRectangle(cornerRadius: corner))
