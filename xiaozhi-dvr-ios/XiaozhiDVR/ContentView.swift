@@ -104,7 +104,7 @@ struct ContentView: View {
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(tabs[tab]).font(.system(size: 36, weight: .heavy, design: .rounded)).tracking(2)
+                Text(tabs[tab]).font(.custom("ZCOOLKuaiLe-Regular", size: 40))
                 Text(status).font(.footnote).foregroundStyle(.secondary)
                     .lineLimit(1)
             }

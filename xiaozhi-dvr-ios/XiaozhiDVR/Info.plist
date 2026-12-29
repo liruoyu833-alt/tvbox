@@ -21,5 +21,7 @@
     <string>UIInterfaceOrientationLandscapeRight</string></array>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>把行车记录视频保存到相册</string>
+    <key>UIAppFonts</key>
+    <array><string>title.ttf</string></array>
 </dict>
 </plist>
