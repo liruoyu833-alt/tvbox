@@ -1,0 +1,23 @@
+name: Build XiaozhiLock IPA
+on:
+  push:
+    paths: ['xiaozhi-lock-ios/**', '.github/workflows/build-xiaozhi-lock.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore icon
+        run: base64 -D -i xiaozhi-lock-ios/icon.b64 -o xiaozhi-lock-ios/XiaozhiLock/Assets.xcassets/AppIcon.appiconset/icon1024.png
+      - name: Build unsigned
+        run: bash xiaozhi-lock-ios/build.sh
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/XiaozhiLock.app Payload/
+          zip -qr XiaozhiLock-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XiaozhiLock-unsigned-ipa
+          path: XiaozhiLock-unsigned.ipa
