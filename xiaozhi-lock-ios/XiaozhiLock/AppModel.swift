@@ -40,6 +40,7 @@ final class AppModel: ObservableObject {
     @Published var isOnline: Bool? = nil
     @Published var dps: [(code: String, value: String)] = []
     @Published var openLogs: [OpenLogEntry] = []
+    @Published var hasLockRecords = false
     @Published var homeMessage: String = ""
     @Published var loadingHome = false
 
@@ -145,13 +146,14 @@ final class AppModel: ObservableObject {
         } else {
             messages.append("开门记录失败：\(logs.summaryLine)")
         }
-        // 锁门事件不在 open-logs 里（只有解锁码），从设备上报日志合并关锁/开关门事件
-        let report = await c.reportLogs(codes: "lock_record,closed_opened,open_close")
-        if report.success, let r = report.result as? [String: Any],
-           let arr = r["logs"] as? [[String: Any]] {
-            entries += arr.compactMap { Self.parseReportLog($0) }
+        // 锁门事件不在 open-logs 里（只有解锁码）。第四版带 codes 查无锁门条，
+        // 第五版不带 codes 全量拉上报日志，本地识别关锁/开关门 code 再合并。
+        let report = await c.reportLogs()
+        if report.success {
+            entries += Self.reportLogArray(report).compactMap { Self.parseReportLog($0) }
         }
         openLogs = Array(entries.sorted { $0.timestamp > $1.timestamp }.prefix(30))
+        hasLockRecords = openLogs.contains { $0.kind == .lock || $0.kind == .doorClosed }
         homeMessage = messages.joined(separator: "\n")
     }
 
@@ -187,8 +189,16 @@ final class AppModel: ObservableObject {
         return fmt.string(from: Date(timeIntervalSince1970: seconds))
     }
 
-    /// 上报日志一条：lock_record=关锁，closed_opened=open/closed 开合，
-    /// open_close 布尔极性未证实则不猜、跳过。
+    /// 上报日志结果数组（兼容 result.logs 与 result 直接是数组两种形态）。
+    static func reportLogArray(_ r: APIResult) -> [[String: Any]] {
+        if let dict = r.result as? [String: Any],
+           let arr = dict["logs"] as? [[String: Any]] { return arr }
+        if let arr = r.result as? [[String: Any]] { return arr }
+        return []
+    }
+
+    /// 上报日志一条 → 开关门记录。识别关锁/开合类 code；
+    /// unlock 类已在 open-logs 里，这里跳过防重复；open_close 布尔极性未证实不猜。
     static func parseReportLog(_ item: [String: Any]) -> OpenLogEntry? {
         guard let code = item["code"] as? String else { return nil }
         let value = item["value"]
@@ -196,22 +206,29 @@ final class AppModel: ObservableObject {
         if let t = item["event_time"] as? Double {
             ts = t > 10_000_000_000 ? t / 1000 : t
         }
+        let lower = code.lowercased()
+        if lower.contains("unlock") { return nil }
         switch code {
         case "lock_record":
             return OpenLogEntry(title: "关锁", timeText: timeText(ts), code: code,
                                 kind: .lock, timestamp: ts)
-        case "closed_opened":
-            let v = (value as? String) ?? ""
-            if v == "closed" {
+        case "closed_opened", "door_state", "open_closed":
+            let v = ((value as? String) ?? "").lowercased()
+            if v == "closed" || v == "close" {
                 return OpenLogEntry(title: "门已关", timeText: timeText(ts), code: code,
                                     kind: .doorClosed, timestamp: ts)
             }
-            if v == "open" {
+            if v == "open" || v == "opened" {
                 return OpenLogEntry(title: "门已开", timeText: timeText(ts), code: code,
                                     kind: .doorOpened, timestamp: ts)
             }
             return nil
         default:
+            // 含 lock 的非 unlock code（如 lock_state/motor_lock）按锁门事件标，标题带 code 供核对
+            if lower.contains("lock") {
+                return OpenLogEntry(title: "锁门（\(code)）", timeText: timeText(ts),
+                                    code: code, kind: .lock, timestamp: ts)
+            }
             return nil
         }
     }
@@ -298,6 +315,60 @@ final class AppModel: ObservableObject {
         add("12. 云存储录像时间线（近24h）", await c.cloudStorageTimeline())
         add("13. 门锁相册 albums-media", await c.doorLockAlbums())
         add("14. 最近告警封面图", await c.latestMediaURL(fileType: 2))
+        await addReportLogProbe(c: c, items: &items)
+    }
+
+    /// 第 15 项：上报日志探针。不带 codes 拉近 7 天，统计 code 种类/条数/最近时间，
+    /// 并看告警记录事件类型分布，定位关锁事件到底以什么 code 上报（值打码）。
+    private func addReportLogProbe(c: TuyaClient, items: inout [DiagItem]) async {
+        var lines: [String] = []
+        var ok = false
+        let report = await c.reportLogs(days: 7, size: 100)
+        if report.success {
+            ok = true
+            let arr = Self.reportLogArray(report)
+            lines.append("上报日志近7天：共 \(arr.count) 条")
+            var byCode: [String: (count: Int, latest: Double, sample: String)] = [:]
+            for item in arr {
+                guard let code = item["code"] as? String else { continue }
+                var ts: Double = 0
+                if let t = item["event_time"] as? Double {
+                    ts = t > 10_000_000_000 ? t / 1000 : t
+                }
+                let rawValue = item["value"].map { String(describing: $0) } ?? ""
+                let sample = rawValue.count > 24 ? Mask.middle(rawValue, keep: 4) : rawValue
+                var entry = byCode[code] ?? (0, 0, sample)
+                entry.count += 1
+                if ts > entry.latest { entry.latest = ts; entry.sample = sample }
+                byCode[code] = entry
+            }
+            for (code, e) in byCode.sorted(by: { $0.value.count > $1.value.count }) {
+                lines.append("\(code)：\(e.count) 条，最近 \(Self.timeText(e.latest))，值=\(e.sample)")
+            }
+            if arr.isEmpty {
+                lines.append("上报日志为空：平台近7天没给这把锁的上报事件")
+            }
+        } else {
+            lines.append("上报日志拉取失败：\(report.summaryLine)")
+        }
+        let alarm = await c.alarmLogs(pageSize: 50)
+        if alarm.success, let r = alarm.result as? [String: Any],
+           let arr = r["logs"] as? [[String: Any]] {
+            var byCode: [String: Int] = [:]
+            for item in arr {
+                let status = item["status"] as? [String: Any] ?? [:]
+                let code = status["code"] as? String ?? "(无code)"
+                byCode[code, default: 0] += 1
+            }
+            let dist = byCode.sorted { $0.value > $1.value }
+                .map { "\($0.key)×\($0.value)" }.joined(separator: "，")
+            lines.append("告警记录事件分布（近50条）：\(dist.isEmpty ? "无" : dist)")
+        }
+        items.append(DiagItem(name: "15. 上报日志探针（找关锁 code）",
+                              state: ok ? .ok : .fail,
+                              detail: lines.joined(separator: "\n"),
+                              json: ""))
+        diagItems = items
     }
 
     // MARK: - 视频
@@ -339,14 +410,14 @@ final class AppModel: ObservableObject {
             }
         }
         lines.append("实际使用：\(variant.isEmpty ? "无（两种变体都失败）" : variant)")
-        lines.append("播放方式：本地服务轮询清单+AES 解密+托管明文 TS（第四版）")
+        lines.append("播放方式：分片拉取解密+TS 解复用+H.264 自研显示层（第五版，AAC 未播）")
         videoDiag = lines
 
         if let r, r.success, let result = r.result as? [String: Any],
            let urlStr = result["url"] as? String, let url = URL(string: urlStr) {
             hlsURL = url
             hlsGeneration += 1
-            videoMessage = "已取到 HLS 地址（\(variant)），本地解密播放中。黑屏把下面诊断整块截图。"
+            videoMessage = "已取到 HLS 地址（\(variant)），自研解码播放中。黑屏把下面诊断整块截图。"
         } else {
             videoMessage = "HLS 取流失败：\(r?.summaryLine ?? "未知")。看下面诊断行是哪种变体失败。"
         }

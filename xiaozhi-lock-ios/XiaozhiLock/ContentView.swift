@@ -86,19 +86,19 @@ struct HomeView: View {
                         .font(.subheadline.bold())
                         .foregroundStyle(online ? .green : .red)
                         .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(Color.white.opacity(0.14), in: Capsule())
+                        .background(Color.white.opacity(0.10), in: Capsule())
                 }
                 if let battery = model.batteryText {
                     Label("电量 \(battery)", systemImage: "battery.75percent")
                         .font(.subheadline)
                         .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(Color.white.opacity(0.14), in: Capsule())
+                        .background(Color.white.opacity(0.10), in: Capsule())
                 }
                 Label("Qeelink", systemImage: "lock.fill")
                     .font(.subheadline)
                     .foregroundStyle(.orange)
                     .padding(.horizontal, 14).padding(.vertical, 7)
-                    .background(Color.white.opacity(0.14), in: Capsule())
+                    .background(Color.white.opacity(0.10), in: Capsule())
             }
             if !model.hasCredentials {
                 Text("还没填凭据，去设置页填 Access ID / Secret / Device ID 后点右上角刷新。")
@@ -176,7 +176,9 @@ struct HomeView: View {
                     }
                     Divider()
                 }
-                Text("开门来自开门记录接口，锁门/关门来自设备上报日志；锁若未上报关锁事件，这里只显示开门。")
+                Text(model.hasLockRecords
+                     ? "开门来自开门记录接口，锁门/关门来自设备上报日志。"
+                     : "涂鸦接口未返回关锁事件，这里只显示开门；诊断页第 15 项探针可看上报 code 分布。")
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }
@@ -220,226 +222,194 @@ struct HomeView: View {
 
 // MARK: - 视频
 
-/// 播放器盒子：AVPlayerLayer 自定义视图 + 播放诊断。
-/// 第一版 bug：重取流时 hlsURL 先置 nil 使 VideoPlayer 被移除，旧 player 还在，
-/// 新地址出现时 onAppear 因 player 非 nil 不重建、onChange 又不触发，播的还是旧过期地址。
-/// 第二版每次取流用 generation 强制换 item，诊断行如实显示状态/轨道/错误。
+/// 显示盒子（第五版）：分片拉取解密 → TS 解复用 → AVSampleBufferDisplayLayer。
+/// 第四版 AVPlayer 时间在走却黑屏（-12971），本版自己解码显示，帧按 PTS 墙钟 pacing。
 @MainActor
-final class PlayerBox: ObservableObject {
-    let player = AVPlayer()
-    @Published var diag: [String] = ["播放器：未开始"]
+final class DisplayBox: ObservableObject {
+    let displayLayer = AVSampleBufferDisplayLayer()
+    @Published var diag: [String] = ["显示层：未开始"]
     @Published var isMuted = true
     var onStall: (() -> Void)?
-    private var cancellables: Set<AnyCancellable> = []
+    private var fetcher: LocalHLSServer? = nil
+    private var demuxer: TSDemuxer? = nil
+    private var fetchDiag: [String] = []
     private var timer: Timer? = nil
     private var loadedGeneration = -1
-    private var server: LocalHLSServer? = nil
-    private var proxyDiag: [String] = []
     private var loadStartedAt = Date()
-    private var lastTime: Double = 0
+    private var firstFrameAt: Date? = nil
     private var stallNotified = false
-    private var seekedToLive = false
+    private var frameQueue: [(due: Date, sample: CMSampleBuffer, key: Bool)] = []
+    private var anchorWall: Date? = nil
+    private var anchorPTS: Double = 0
+    private var enqueuedFrames = 0
+    private var droppedFrames = 0
+
+    init() {
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor.black.cgColor
+    }
 
     func load(url: URL, generation: Int) {
         guard generation != loadedGeneration else { return }
         loadedGeneration = generation
         loadStartedAt = Date()
-        lastTime = 0
+        firstFrameAt = nil
         stallNotified = false
-        seekedToLive = false
-        proxyDiag = []
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
-        // 第四版：本地 HTTP 服务轮询上游清单、解密分片、托管明文 HLS 给 AVPlayer
-        server?.stop()
-        let server = LocalHLSServer(upstream: url)
-        server.onDiag = { [weak self] line in
+        frameQueue = []
+        anchorWall = nil
+        enqueuedFrames = 0
+        droppedFrames = 0
+        fetchDiag = []
+        displayLayer.flushAndRemoveImage()
+
+        let demuxer = TSDemuxer()
+        demuxer.onFrame = { [weak self] sample, pts, key in
+            Task { @MainActor in self?.queueFrame(sample, pts: pts, key: key) }
+        }
+        self.demuxer = demuxer
+
+        fetcher?.stop()
+        let fetcher = LocalHLSServer(upstream: url)
+        fetcher.onDiag = { [weak self] line in
             Task { @MainActor in
                 guard let self else { return }
                 let prefix = String(line.prefix(4))
-                self.proxyDiag.removeAll { $0.hasPrefix(prefix) }
-                self.proxyDiag.append(line)
+                self.fetchDiag.removeAll { $0.hasPrefix(prefix) }
+                self.fetchDiag.append(line)
                 self.refreshDiag()
             }
         }
-        self.server = server
-        diag = ["播放器：本地服务启动中，拉首批分片…"]
-        Task { @MainActor in
-            do {
-                let localURL = try await server.start()
-                guard generation == self.loadedGeneration else { return }
-                let item = AVPlayerItem(url: localURL)
-                item.preferredForwardBufferDuration = 2
-                self.player.automaticallyWaitsToMinimizeStalling = false
-                self.player.isMuted = self.isMuted
-                self.player.replaceCurrentItem(with: item)
-                self.observe(item: item)
-                self.player.playImmediately(atRate: 1)
-            } catch {
-                self.diag.append("本地服务启动失败：\(error.localizedDescription)")
-            }
+        fetcher.onSegment = { [weak demuxer] data in
+            demuxer?.feed(segment: data)
+            demuxer?.flushPending()
         }
-        diag = ["播放器：已换新地址（第 \(generation) 次取流），本地解密播放，先静音"]
+        self.fetcher = fetcher
+        fetcher.startPollingOnly()
+        diag = ["显示层：已换新地址（第 \(generation) 次取流），自研解码，先静音"]
         startTimer()
     }
 
-    func toggleMute() {
-        isMuted.toggle()
-        player.isMuted = isMuted
-    }
+    func toggleMute() { isMuted.toggle() }
 
-    private func observe(item: AVPlayerItem) {
-        cancellables.removeAll()
-        item.publisher(for: \.status)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self else { return }
-                if item.status == .readyToPlay {
-                    self.seekToLiveEdgeIfNeeded(item: item)
-                    self.player.playImmediately(atRate: 1)
-                }
-                self.refreshDiag()
-            }
-            .store(in: &cancellables)
-        item.publisher(for: \.presentationSize)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refreshDiag() }
-            .store(in: &cancellables)
-        NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] note in
-                let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
-                self?.diag.append("播放中断错误：\(err.map { "code \($0.code) \($0.localizedDescription)" } ?? "未知")")
-            }
-            .store(in: &cancellables)
-        Task { @MainActor in
-            let tracks = (try? await item.asset.loadTracks(withMediaType: .video)) ?? []
-            let audio = (try? await item.asset.loadTracks(withMediaType: .audio)) ?? []
-            var lines = ["轨道：视频 \(tracks.count) 条，音频 \(audio.count) 条（HLS 轨道为空可能正常）"]
-            for t in tracks {
-                if let size = try? await t.load(.naturalSize) {
-                    lines.append("视频轨尺寸：\(Int(size.width))x\(Int(size.height))")
-                }
-                if let descs = try? await t.load(.formatDescriptions) {
-                    for d in descs {
-                        let codec = CMFormatDescriptionGetMediaSubType(d)
-                        let fourCC = String(bytes: [UInt8((codec >> 24) & 0xff), UInt8((codec >> 16) & 0xff),
-                                                    UInt8((codec >> 8) & 0xff), UInt8(codec & 0xff)],
-                                            encoding: .ascii) ?? "?"
-                        lines.append("视频编码 fourCC：\(fourCC)")
-                    }
-                }
-            }
-            diag.append(contentsOf: lines)
-            refreshDiag()
+    private func queueFrame(_ sample: CMSampleBuffer, pts: Double, key: Bool) {
+        if anchorWall == nil {
+            guard key else { droppedFrames += 1; return }
+            anchorWall = Date().addingTimeInterval(0.3)
+            anchorPTS = pts
         }
-    }
-
-    private func seekToLiveEdgeIfNeeded(item: AVPlayerItem) {
-        guard !seekedToLive, let range = item.seekableTimeRanges.last?.timeRangeValue else { return }
-        let start = CMTimeGetSeconds(range.start)
-        let end = start + CMTimeGetSeconds(range.duration)
-        let now = CMTimeGetSeconds(item.currentTime())
-        if end.isFinite, end - now > 8 {
-            seekedToLive = true
-            item.seek(to: CMTime(seconds: end - 2, preferredTimescale: 600),
-                      toleranceBefore: .zero, toleranceAfter: .zero)
-            diag.append("已跳到直播边缘（seekable 末尾前 2 秒）")
+        let due = anchorWall!.addingTimeInterval(pts - anchorPTS)
+        // 队列积压超过约 6 秒：丢到最近关键帧，避免延迟越攒越大
+        if frameQueue.count > 150 {
+            if let idx = frameQueue.lastIndex(where: { $0.key }) {
+                droppedFrames += idx
+                frameQueue.removeFirst(idx)
+                anchorWall = Date().addingTimeInterval(0.2)
+                anchorPTS = pts
+            }
+        }
+        frameQueue.append((due: due, sample: sample, key: key))
+        if frameQueue.count > 1, frameQueue[frameQueue.count - 1].due < frameQueue[frameQueue.count - 2].due {
+            frameQueue.sort { $0.due < $1.due }
         }
     }
 
     private func startTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
     }
 
+    private var tickCount = 0
     private func tick() {
-        guard let item = player.currentItem else { return }
-        if item.status == .readyToPlay, player.rate == 0 {
-            player.playImmediately(atRate: 1)
+        tickCount += 1
+        if displayLayer.status == .failed {
+            displayLayer.flush()
         }
-        let t = CMTimeGetSeconds(item.currentTime())
-        let advancing = t.isFinite && t > lastTime + 0.1
-        if advancing { lastTime = t }
-        // 8 秒 rate 仍为 0 且时间不前进：通知上层自动重取流一次
-        if !stallNotified, Date().timeIntervalSince(loadStartedAt) > 12,
-           player.rate == 0, !advancing {
+        let now = Date()
+        while let first = frameQueue.first, first.due <= now {
+            frameQueue.removeFirst()
+            if displayLayer.isReadyForMoreMediaData || enqueuedFrames == 0 {
+                displayLayer.enqueue(first.sample)
+                enqueuedFrames += 1
+                if firstFrameAt == nil { firstFrameAt = now }
+            } else {
+                droppedFrames += 1
+            }
+        }
+        if !stallNotified, Date().timeIntervalSince(loadStartedAt) > 15,
+           enqueuedFrames == 0 {
             stallNotified = true
-            diag.append("卡住检测：12 秒 rate=0 且 currentTime 不前进，自动重取流一次")
             onStall?()
         }
-        refreshDiag()
+        if tickCount % 33 == 0 { refreshDiag() }
     }
 
     func refreshDiag() {
-        guard let item = player.currentItem else { return }
-        let statusText: String
-        switch item.status {
-        case .readyToPlay: statusText = "readyToPlay"
-        case .failed: statusText = "failed"
-        case .unknown: statusText = "unknown"
-        @unknown default: statusText = "other"
-        }
-        let reason: String
-        switch player.reasonForWaitingToPlay {
-        case .toMinimizeStalls: reason = "toMinimizeStalls"
-        case .evaluatingBufferingRate: reason = "evaluatingBufferingRate"
-        case .noItemToPlay: reason = "noItemToPlay"
-        case .interstitialEvent: reason = "interstitialEvent"
-        case .waitingForCoordinatedPlayback: reason = "waitingForCoordinatedPlayback"
-        default: reason = "无"
-        }
-        let t = CMTimeGetSeconds(item.currentTime())
+        guard let demuxer else { return }
+        let p = demuxer.probe
         var lines: [String] = []
-        lines.append("播放状态：item=\(statusText)，timeControl=\(player.timeControlStatus.rawValue)，rate=\(player.rate)，等待原因=\(reason)")
-        lines.append("currentTime：\(t.isFinite ? String(format: "%.1f", t) : "未知") 秒\(t > 0.5 ? "（在前进）" : "（还没动）")，静音=\(isMuted)")
-        let size = item.presentationSize
-        lines.append("presentationSize：\(Int(size.width))x\(Int(size.height))\(size == .zero ? "（为 0 = 还没解出画面）" : "")")
-        lines.append("缓冲：isPlaybackLikelyToKeepUp=\(item.isPlaybackLikelyToKeepUp)，bufferEmpty=\(item.isPlaybackBufferEmpty)")
-        if let err = item.error as NSError? {
-            lines.append("播放错误：code \(err.code) \(err.localizedDescription)")
+        let layerStatus: String
+        switch displayLayer.status {
+        case .unknown: layerStatus = "unknown"
+        case .rendering: layerStatus = "rendering"
+        case .failed: layerStatus = "failed"
+        @unknown default: layerStatus = "other"
         }
-        if let event = item.accessLog()?.events.last {
-            lines.append("码率：indicated \(Int(event.indicatedBitrate / 1000))kbps，observed \(Int(event.observedBitrate / 1000))kbps，已下载 \(event.numberOfBytesTransferred / 1024)KB")
+        lines.append("显示层：状态 \(layerStatus)，已送帧 \(enqueuedFrames)，队列 \(frameQueue.count)，丢帧 \(droppedFrames)，静音=\(isMuted)（AAC 本版未播）")
+        if let firstFrameAt {
+            lines.append("首帧耗时：\(String(format: "%.1f", firstFrameAt.timeIntervalSince(loadStartedAt))) 秒")
+        } else {
+            lines.append("首帧：还没出（已等 \(Int(Date().timeIntervalSince(loadStartedAt))) 秒）")
         }
-        if let errEvent = item.errorLog()?.events.last {
-            lines.append("错误日志：status \(errEvent.errorStatusCode) \(errEvent.errorComment ?? "")")
+        if let err = displayLayer.error as NSError? {
+            lines.append("显示层错误：code \(err.code) \(err.localizedDescription)")
         }
-        let keep = diag.filter { $0.hasPrefix("轨道") || $0.hasPrefix("视频轨") || $0.hasPrefix("视频编码") || $0.hasPrefix("播放中断") || $0.hasPrefix("卡住检测") || $0.hasPrefix("已跳到") }
-        diag = lines + proxyDiag + keep
+        let dims = demuxer.dimensions.map { "\($0.0)x\($0.1)" } ?? "未知"
+        lines.append("解复用：分片 \(demuxer.segmentsFed)，PAT \(p.hasPAT ? "有" : "无")/PMT \(p.hasPMT ? "有" : "无")，视频 PES \(p.videoPES)，音频 PES \(p.audioPES)，关键帧 \(p.keyframes)，产帧 \(demuxer.framesProduced)")
+        lines.append("SPS/PPS：\(demuxer.spsPpsReady ? "已建格式描述 \(dims)" : "还没拿到")，同步占比 \(Int(p.syncRatio * 100))%")
+        if let f = p.ptsFirst, let l = p.ptsLast {
+            lines.append("视频 PTS：首 \(String(format: "%.2f", f)) 尾 \(String(format: "%.2f", l))（跨度 \(String(format: "%.2f", l - f)) 秒）")
+        }
+        if stallNotified {
+            lines.append("卡住检测：15 秒没送出帧，已自动重取流一次")
+        }
+        diag = fetchDiag + lines
     }
 }
 
-struct PlayerLayerView: UIViewRepresentable {
-    let player: AVPlayer
-    func makeUIView(context: Context) -> PlayerUIView {
-        let v = PlayerUIView()
-        v.playerLayer.player = player
-        v.playerLayer.videoGravity = .resizeAspect
+struct SampleBufferView: UIViewRepresentable {
+    let layer: AVSampleBufferDisplayLayer
+    func makeUIView(context: Context) -> HostView {
+        let v = HostView()
         v.backgroundColor = .black
+        v.displayLayer = layer
+        v.layer.addSublayer(layer)
         return v
     }
-    func updateUIView(_ uiView: PlayerUIView, context: Context) {
-        if uiView.playerLayer.player !== player { uiView.playerLayer.player = player }
+    func updateUIView(_ uiView: HostView, context: Context) {
+        uiView.displayLayer = layer
+        uiView.setNeedsLayout()
     }
-    final class PlayerUIView: UIView {
-        override class var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    final class HostView: UIView {
+        var displayLayer: AVSampleBufferDisplayLayer?
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            displayLayer?.frame = bounds
+        }
     }
 }
 
 struct VideoView: View {
     @EnvironmentObject var model: AppModel
-    @StateObject private var box = PlayerBox()
+    @StateObject private var box = DisplayBox()
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
                     if let url = model.hlsURL {
-                        PlayerLayerView(player: box.player)
+                        SampleBufferView(layer: box.displayLayer)
                             .frame(height: 440)
                             .clipShape(RoundedRectangle(cornerRadius: 20))
                             .onAppear {
@@ -463,7 +433,7 @@ struct VideoView: View {
                     Button {
                         Task { await model.loadVideo() }
                     } label: {
-                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS，第四版本地解密）",
+                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS，第五版自研解码）",
                               systemImage: "play.circle.fill")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -481,7 +451,7 @@ struct VideoView: View {
                                   systemImage: box.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                                 .font(.subheadline)
                                 .padding(.horizontal, 16).padding(.vertical, 8)
-                                .background(Color.white.opacity(0.14), in: Capsule())
+                                .background(Color.white.opacity(0.10), in: Capsule())
                         }
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
@@ -553,7 +523,7 @@ struct DiagView: View {
                     Button {
                         Task { await model.runDiagnostics() }
                     } label: {
-                        Label(model.diagRunning ? "诊断中…" : "一键诊断（14 项）",
+                        Label(model.diagRunning ? "诊断中…" : "一键诊断（15 项）",
                               systemImage: "stethoscope")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -730,7 +700,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第四版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第五版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {
@@ -866,9 +836,9 @@ struct WarmBackground: View {
     var body: some View {
         ZStack {
             if scheme == .dark {
-                LinearGradient(colors: [Color(red: 0.16, green: 0.13, blue: 0.14),
-                                        Color(red: 0.11, green: 0.10, blue: 0.13),
-                                        Color(red: 0.08, green: 0.08, blue: 0.11)],
+                LinearGradient(colors: [Color(red: 0.10, green: 0.09, blue: 0.12),
+                                        Color(red: 0.07, green: 0.07, blue: 0.10),
+                                        Color(red: 0.05, green: 0.05, blue: 0.08)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
             } else {
                 LinearGradient(colors: [Color(red: 1.0, green: 0.98, blue: 0.95),
@@ -876,12 +846,12 @@ struct WarmBackground: View {
                                         Color(red: 0.97, green: 0.92, blue: 0.86)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
             }
-            RadialGradient(colors: [glows[0].opacity(scheme == .dark ? 0.75 : 0.55), .clear],
-                           center: .topTrailing, startRadius: 10, endRadius: 460)
-            RadialGradient(colors: [glows[1].opacity(scheme == .dark ? 0.55 : 0.50), .clear],
-                           center: .init(x: 0.12, y: 0.55), startRadius: 10, endRadius: 420)
-            RadialGradient(colors: [glows[2].opacity(scheme == .dark ? 0.45 : 0.38), .clear],
-                           center: .bottomTrailing, startRadius: 10, endRadius: 440)
+            RadialGradient(colors: [glows[0].opacity(scheme == .dark ? 0.95 : 0.72), .clear],
+                           center: .topTrailing, startRadius: 10, endRadius: 560)
+            RadialGradient(colors: [glows[1].opacity(scheme == .dark ? 0.80 : 0.66), .clear],
+                           center: .init(x: 0.12, y: 0.55), startRadius: 10, endRadius: 520)
+            RadialGradient(colors: [glows[2].opacity(scheme == .dark ? 0.68 : 0.55), .clear],
+                           center: .bottomTrailing, startRadius: 10, endRadius: 540)
         }
         .ignoresSafeArea()
     }
@@ -1060,12 +1030,12 @@ struct GlassCardModifier: ViewModifier {
             .modifier(ClearGlassModifier(corner: corner, scheme: scheme))
             .overlay(
                 RoundedRectangle(cornerRadius: corner)
-                    .stroke(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.75 : 0.95),
+                    .stroke(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.95 : 1.0),
                                                     .white.opacity(0.12)],
                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                             lineWidth: 0.8)
             )
-            .shadow(color: Color(red: 0.40, green: 0.20, blue: 0.08).opacity(scheme == .dark ? 0.30 : 0.16),
+            .shadow(color: Color(red: 0.40, green: 0.20, blue: 0.08).opacity(scheme == .dark ? 0.14 : 0.08),
                     radius: 18, x: 0, y: 8)
     }
 }
@@ -1079,7 +1049,7 @@ struct ClearGlassModifier: ViewModifier {
         if #available(iOS 26.0, *) {
             content.glassEffect(.clear, in: RoundedRectangle(cornerRadius: corner))
         } else {
-            content.background(Color.white.opacity(scheme == .dark ? 0.08 : 0.30),
+            content.background(Color.white.opacity(scheme == .dark ? 0.04 : 0.18),
                                in: RoundedRectangle(cornerRadius: corner))
         }
     }

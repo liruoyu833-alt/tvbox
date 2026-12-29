@@ -16,6 +16,8 @@ import CommonCrypto
 /// 诊断只报计数与状态，不回显签名。
 final class LocalHLSServer: @unchecked Sendable {
     var onDiag: ((String) -> Void)?
+    /// 第五版：解密后的明文 TS 分片直接交给自研解复用/显示层。
+    var onSegment: ((Data) -> Void)?
 
     private let upstream: URL
     private var listener: NWListener?
@@ -78,6 +80,12 @@ final class LocalHLSServer: @unchecked Sendable {
         return URL(string: "http://127.0.0.1:\(port)/playlist.m3u8")!
     }
 
+    /// 第五版只轮询拉分片解密、经 onSegment 交给自研显示层，不再起 HTTP 服务。
+    func startPollingOnly() {
+        pollTask = Task { [weak self] in await self?.pollLoop() }
+        onDiag?("分片拉取：轮询上游清单+AES 解密，喂自研解码显示层（第五版）")
+    }
+
     func stop() {
         lock.lock(); stopped = true; lock.unlock()
         pollTask?.cancel()
@@ -104,7 +112,7 @@ final class LocalHLSServer: @unchecked Sendable {
         let idle = Int(Date().timeIntervalSince(lastNewSegmentAt))
         let held = segments.count
         lock.unlock()
-        onDiag?("本地服务：清单轮询 \(polls) 次，sequence \(seq)，分片已拉 \(fetched)/解密 \(decrypted)，缓存 \(held) 个，最近新分片 \(idle) 秒前")
+        onDiag?("分片拉取：清单轮询 \(polls) 次，sequence \(seq)，分片已拉 \(fetched)/解密 \(decrypted)，缓存 \(held) 个，最近新分片 \(idle) 秒前")
     }
 
     private func pollOnce() async {
@@ -170,14 +178,34 @@ final class LocalHLSServer: @unchecked Sendable {
         lock.lock(); fetchedCount += 1; lock.unlock()
 
         var plain: Data? = nil
-        if data.first == 0x47 {
+        var ivNote = "明文"
+        if data.first == 0x47, TSProbe.syncRatio(of: data) > 0.9 {
             plain = data
         } else if let keyLine, let keyURI = HLSRewrite.extractURI(keyLine),
                   let key = await fetchKey(uri: keyURI) {
-            let iv = Self.parseIV(keyLine: keyLine, sequence: entry.seq)
-            plain = Self.aesDecrypt(data: data, key: key, iv: iv)
-            if plain != nil {
+            // IV 规则核对：上游 sequence 恒 0、新分片恒在清单第 2 位（seq=1），
+            // IV 可能按清单 IV / seq / 本地递增序号。逐候选解密，用 TS 同步字节
+            // 占比验证哪种对（错 IV 只坏首个 16 字节块，首字节校验不够）。
+            lock.lock(); let localIndex = nextIndex; lock.unlock()
+            let candidates: [(String, Data)] = [
+                ("清单/seq=\(entry.seq)", Self.parseIV(keyLine: keyLine, sequence: entry.seq)),
+                ("本地序号=\(localIndex)", Self.parseIV(keyLine: "", sequence: localIndex)),
+                ("seq+1", Self.parseIV(keyLine: "", sequence: entry.seq + 1)),
+                ("全零", Data(count: 16)),
+            ]
+            var best: (Data, Double, String)? = nil
+            for (label, iv) in candidates {
+                guard let out = Self.aesDecrypt(data: data, key: key, iv: iv) else { continue }
+                let ratio = TSProbe.syncRatio(of: out)
+                if best == nil || ratio > best!.1 { best = (out, ratio, label) }
+                if ratio > 0.99 { break }
+            }
+            if let best, best.1 > 0.5 {
+                plain = best.0
+                ivNote = "IV=\(best.2)，同步占比 \(Int(best.1 * 100))%"
                 lock.lock(); decryptedCount += 1; lock.unlock()
+            } else if let best {
+                onDiag?("分片探针：解密同步占比仅 \(Int(best.1 * 100))%（最佳 IV=\(best.2)），分片不可用 seq \(entry.seq)")
             }
         }
         guard let plain, plain.first == 0x47 else {
@@ -191,6 +219,8 @@ final class LocalHLSServer: @unchecked Sendable {
         if segments.count > 12 { segments.removeFirst(segments.count - 12) }
         lastNewSegmentAt = Date()
         lock.unlock()
+        onDiag?("分片探针：#\(index) \(plain.count / 1024)KB，\(ivNote)")
+        onSegment?(plain)
     }
 
     private func fetchKey(uri: String) async -> Data? {
