@@ -328,6 +328,7 @@ struct ContentView: View {
         ("wdr_switch", "宽动态 WDR", ["on", "off"]),
     ]
 
+    @State private var autoRetry = 0
     private func refresh() {
         status = "连接记录仪中…"
         client.connect { ok in
@@ -345,7 +346,16 @@ struct ContentView: View {
     }
 
     private func loadTab(_ t: Int) {
-        if t >= 3 { loadConfig(); return }
+        if t >= 3 {
+            if files.allSatisfy({ $0.isEmpty }) && autoRetry < 2 {
+                autoRetry += 1
+                status = "列表为空，自动重连重试…"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { refresh() }
+                return
+            }
+            autoRetry = 0
+            loadConfig(); return
+        }
         client.listFiles(tab: t) { names in
             DispatchQueue.main.async {
                 files[t] = names
