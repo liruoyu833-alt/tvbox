@@ -375,7 +375,7 @@ final class TuyaClient {
                             CCOptions(kCCOptionECBMode | (pkcs7 ? kCCOptionPKCS7Padding : 0)),
                             keyPtr.baseAddress, keyLen, nil,
                             inPtr.baseAddress, data.count,
-                            outPtr.baseAddress, out.count, &outLen)
+                            outPtr.baseAddress, data.count + kCCBlockSizeAES128, &outLen)
                 }
             }
         }

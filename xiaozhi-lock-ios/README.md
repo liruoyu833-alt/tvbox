@@ -42,3 +42,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 打包抢机器触发 2（同一份第六版 v2.4 最终代码）
 - 打包抢机器触发 3（同一份第六版 v2.4 最终代码）
 - 第六版 v2.4 编译失败定位中（build.sh 输出 error 注释）
+- 第六版 v2.4 编译修复：TuyaClient aesECB 独占访问冲突（out.count 改 data.count+块长），用户要求重新提交两版抢机器。
