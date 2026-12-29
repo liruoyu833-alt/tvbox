@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var dragPos: CGFloat?
     @State private var liveFull = false
     @State private var obs: NSKeyValueObservation?
+    @State private var capacity = ""
     private let client = DVRClient()
     private let tabs = ["实时画面", "普通录像", "紧急录像", "图片", "设置"]
     private let icons = ["eye.fill", "video.fill", "exclamationmark.triangle.fill",
@@ -197,11 +198,13 @@ struct ContentView: View {
                 Button {
                     client.action(100) { r in
                         DispatchQueue.main.async {
-                            status = "存储：" + prettyCapacity(r ?? "")
+                            capacity = prettyCapacity(r ?? ""); status = "存储：" + capacity
                         }
                     }
                 } label: {
                     HStack { Text("存储容量"); Spacer()
+                        Text(capacity).foregroundStyle(.secondary)
+                            .font(.subheadline)
                         Image(systemName: "chevron.right")
                             .foregroundStyle(.tertiary) }
                     .padding(18)
@@ -288,7 +291,7 @@ struct ContentView: View {
     private let settingDefs: [(String, String, [String])] = [
         ("video_resolution", "录像分辨率", ["1080P@30fps", "720P@30fps"]),
         ("video_log_duration", "分段时长", ["1minute", "3minute", "5minute"]),
-        ("g_sensor_sensitity", "紧急录像灵敏度", ["low", "mid", "high", "off"]),
+        ("g_sensor_sensitity", "紧急录像灵敏度", ["low", "mid", "high"]),
         ("sound_switch", "录像录音", ["on", "off"]),
         ("record_switch", "录像开关", ["on", "off"]),
         ("wdr_switch", "宽动态 WDR", ["on", "off"]),
@@ -302,13 +305,19 @@ struct ContentView: View {
                     status = "连接失败，手机 WiFi 先连记录仪热点"
                     return
                 }
-                status = "已连接"
-                for t in 0..<3 {
-                    client.listFiles(tab: t) { names in
-                        DispatchQueue.main.async { files[t] = names }
-                    }
-                }
-                loadConfig()
+                status = "已连接，加载列表中…"
+                loadTab(0)
+            }
+        }
+    }
+
+    private func loadTab(_ t: Int) {
+        if t >= 3 { loadConfig(); return }
+        client.listFiles(tab: t) { names in
+            DispatchQueue.main.async {
+                files[t] = names
+                status = "列表 \(t + 1)/3 已加载"
+                loadTab(t + 1)
             }
         }
     }
