@@ -5,6 +5,15 @@ import CoreMedia
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @AppStorage("appearanceMode") private var appearanceMode = "system"
+
+    private var colorScheme: ColorScheme? {
+        switch appearanceMode {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
 
     var body: some View {
         TabView {
@@ -18,6 +27,7 @@ struct ContentView: View {
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
         }
         .tint(.orange)
+        .preferredColorScheme(colorScheme)
     }
 }
 
@@ -476,10 +486,19 @@ struct SettingsView: View {
     @State private var inputDevice = ""
     @State private var savedNote = ""
     @State private var showClearConfirm = false
+    @AppStorage("appearanceMode") private var appearanceMode = "system"
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("外观") {
+                    Picker("外观模式", selection: $appearanceMode) {
+                        Text("跟随系统").tag("system")
+                        Text("浅色").tag("light")
+                        Text("深色").tag("dark")
+                    }
+                    .pickerStyle(.segmented)
+                }
                 Section("涂鸦云项目凭据（只存本机 Keychain）") {
                     TextField(model.accessID.isEmpty ? "Access ID" : "Access ID（已保存，留空不改）",
                               text: $inputID)
@@ -537,7 +556,7 @@ extension View {
             self.background(.ultraThinMaterial,
                             in: RoundedRectangle(cornerRadius: corner))
                 .overlay(RoundedRectangle(cornerRadius: corner)
-                    .stroke(.white.opacity(0.35), lineWidth: 1))
+                    .stroke(Color.primary.opacity(0.15), lineWidth: 1))
         }
     }
 }
