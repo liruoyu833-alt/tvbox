@@ -244,37 +244,27 @@ final class AppModel: ObservableObject {
         loadingVideo = true
         defer { loadingVideo = false }
         videoMessage = ""
-        videoDiag = autoRetry ? ["自动重试：上一流 rate 一直为 0，重新取流再试一次"] : []
+        videoDiag = autoRetry ? ["自动重试：上一流一直不出画面，重新取流再试一次"] : []
         hlsURL = nil
 
-        // 第三版：带 uid 变体遇 115001 rtc server busy 时间隔重试（最多 3 次），
-        // 仍失败再兜底无 uid；播放走 HLSProxy 代理补 signInfo（见 HLSProxy.swift）。
+        // 第四版：带 uid 只试 1 次（115001 已证实恒忙，不再重试拖时间），失败直接无 uid；
+        // 播放走本地 HTTP 服务解密托管（见 LocalHLS.swift）。
         let uid = await c.ensureUID()
         var lines = videoDiag
         lines.append("uid：\(uid.isEmpty ? "为空（token 接口没返回）" : "已拿到（打码 \(Mask.middle(uid, keep: 3))）")")
         var r: APIResult? = nil
         var variant = ""
-        for attempt in 1...3 {
-            let res = await c.allocateStream(type: "hls", withUID: true)
-            if res.success {
-                r = res
-                variant = "带 uid（官方 HLS 文档写法）"
-                lines.append("带 uid 取流：第 \(attempt) 次成功")
-                break
-            }
-            lines.append("带 uid 取流：第 \(attempt) 次失败（\(res.summaryLine)）")
-            if res.code != 115001 { break }
-            if attempt < 3 {
-                lines.append("rtc server busy，\(attempt * 2) 秒后重试…")
-                videoDiag = lines
-                try? await Task.sleep(nanoseconds: UInt64(attempt * 2) * 1_000_000_000)
-            }
-        }
-        if r == nil {
+        let res = await c.allocateStream(type: "hls", withUID: true)
+        if res.success {
+            r = res
+            variant = "带 uid（官方 HLS 文档写法）"
+            lines.append("带 uid 取流：成功")
+        } else {
+            lines.append("带 uid 取流：失败（\(res.summaryLine)），直接改无 uid")
             let r2 = await c.allocateStream(type: "hls")
             if r2.success {
                 r = r2
-                variant = "无 uid（带 uid 重试后兜底）"
+                variant = "无 uid（带 uid 失败后兜底）"
                 lines.append("无 uid 取流：成功")
             } else {
                 lines.append("无 uid 取流：失败（\(r2.summaryLine)）")
@@ -282,15 +272,14 @@ final class AppModel: ObservableObject {
             }
         }
         lines.append("实际使用：\(variant.isEmpty ? "无（两种变体都失败）" : variant)")
-        lines.append("播放方式：代理拦截清单/密钥/分片并补 signInfo（第三版）")
+        lines.append("播放方式：本地服务轮询清单+AES 解密+托管明文 TS（第四版）")
         videoDiag = lines
 
         if let r, r.success, let result = r.result as? [String: Any],
            let urlStr = result["url"] as? String, let url = URL(string: urlStr) {
             hlsURL = url
             hlsGeneration += 1
-            videoMessage = "已取到 HLS 地址（\(variant)），代理补签播放中。黑屏把下面诊断整块截图。"
-            Task { await self.probeManifest(url: url) }
+            videoMessage = "已取到 HLS 地址（\(variant)），本地解密播放中。黑屏把下面诊断整块截图。"
         } else {
             videoMessage = "HLS 取流失败：\(r?.summaryLine ?? "未知")。看下面诊断行是哪种变体失败。"
         }
@@ -301,12 +290,6 @@ final class AppModel: ObservableObject {
         guard !videoAutoRetried, !loadingVideo else { return }
         videoAutoRetried = true
         Task { await loadVideo(autoRetry: true) }
-    }
-
-    /// 清单结构 + 密钥/分片解密探针（实现见 HLSProxy.swift 的 HLSProbe），不回显签名。
-    private func probeManifest(url: URL) async {
-        let out = await HLSProbe.lines(manifestURL: url)
-        videoDiag.append(contentsOf: out)
     }
 
     // MARK: - 远程开锁（仅用户二次确认后调用）

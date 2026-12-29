@@ -86,19 +86,19 @@ struct HomeView: View {
                         .font(.subheadline.bold())
                         .foregroundStyle(online ? .green : .red)
                         .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(Color.white.opacity(0.14), in: Capsule())
                 }
                 if let battery = model.batteryText {
                     Label("电量 \(battery)", systemImage: "battery.75percent")
                         .font(.subheadline)
                         .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(Color.white.opacity(0.14), in: Capsule())
                 }
                 Label("Qeelink", systemImage: "lock.fill")
                     .font(.subheadline)
                     .foregroundStyle(.orange)
                     .padding(.horizontal, 14).padding(.vertical, 7)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .background(Color.white.opacity(0.14), in: Capsule())
             }
             if !model.hasCredentials {
                 Text("还没填凭据，去设置页填 Access ID / Secret / Device ID 后点右上角刷新。")
@@ -206,7 +206,7 @@ final class PlayerBox: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private var timer: Timer? = nil
     private var loadedGeneration = -1
-    private var loader: HLSResourceLoader? = nil
+    private var server: LocalHLSServer? = nil
     private var proxyDiag: [String] = []
     private var loadStartedAt = Date()
     private var lastTime: Double = 0
@@ -223,9 +223,10 @@ final class PlayerBox: ObservableObject {
         proxyDiag = []
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
-        // 第三版：走代理资产，清单/密钥/分片由 HLSResourceLoader 拦截补 signInfo
-        let loader = HLSResourceLoader(upstreamManifestURL: url)
-        loader.onDiag = { [weak self] line in
+        // 第四版：本地 HTTP 服务轮询上游清单、解密分片、托管明文 HLS 给 AVPlayer
+        server?.stop()
+        let server = LocalHLSServer(upstream: url)
+        server.onDiag = { [weak self] line in
             Task { @MainActor in
                 guard let self else { return }
                 let prefix = String(line.prefix(4))
@@ -234,15 +235,24 @@ final class PlayerBox: ObservableObject {
                 self.refreshDiag()
             }
         }
-        self.loader = loader
-        let item = AVPlayerItem(asset: loader.makeAsset())
-        item.preferredForwardBufferDuration = 2
-        player.automaticallyWaitsToMinimizeStalling = false
-        player.isMuted = isMuted
-        player.replaceCurrentItem(with: item)
-        observe(item: item)
-        player.playImmediately(atRate: 1)
-        diag = ["播放器：已换新地址（第 \(generation) 次取流），代理补签播放，先静音"]
+        self.server = server
+        diag = ["播放器：本地服务启动中，拉首批分片…"]
+        Task { @MainActor in
+            do {
+                let localURL = try await server.start()
+                guard generation == self.loadedGeneration else { return }
+                let item = AVPlayerItem(url: localURL)
+                item.preferredForwardBufferDuration = 2
+                self.player.automaticallyWaitsToMinimizeStalling = false
+                self.player.isMuted = self.isMuted
+                self.player.replaceCurrentItem(with: item)
+                self.observe(item: item)
+                self.player.playImmediately(atRate: 1)
+            } catch {
+                self.diag.append("本地服务启动失败：\(error.localizedDescription)")
+            }
+        }
+        diag = ["播放器：已换新地址（第 \(generation) 次取流），本地解密播放，先静音"]
         startTimer()
     }
 
@@ -327,10 +337,10 @@ final class PlayerBox: ObservableObject {
         let advancing = t.isFinite && t > lastTime + 0.1
         if advancing { lastTime = t }
         // 8 秒 rate 仍为 0 且时间不前进：通知上层自动重取流一次
-        if !stallNotified, Date().timeIntervalSince(loadStartedAt) > 8,
+        if !stallNotified, Date().timeIntervalSince(loadStartedAt) > 12,
            player.rate == 0, !advancing {
             stallNotified = true
-            diag.append("卡住检测：8 秒 rate=0 且 currentTime 不前进，自动重取流一次")
+            diag.append("卡住检测：12 秒 rate=0 且 currentTime 不前进，自动重取流一次")
             onStall?()
         }
         refreshDiag()
@@ -426,7 +436,7 @@ struct VideoView: View {
                     Button {
                         Task { await model.loadVideo() }
                     } label: {
-                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS，第三版代理补签）",
+                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS，第四版本地解密）",
                               systemImage: "play.circle.fill")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -444,7 +454,7 @@ struct VideoView: View {
                                   systemImage: box.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                                 .font(.subheadline)
                                 .padding(.horizontal, 16).padding(.vertical, 8)
-                                .background(.ultraThinMaterial, in: Capsule())
+                                .background(Color.white.opacity(0.14), in: Capsule())
                         }
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
@@ -655,7 +665,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第三版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第四版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {
@@ -721,34 +731,36 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - 轻通透磨砂背景（第三版：降饱和、大面积柔光，深色浅暖灰棕 / 浅色奶油暖白）
+// MARK: - 通透玻璃背景（第四版：彩色光晕打底，清玻璃透色，深浅都不灰）
 
 struct WarmBackground: View {
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         ZStack {
             if scheme == .dark {
-                // 深色版：浅暖灰棕打底，不再是厚重焦糖色
-                LinearGradient(colors: [Color(red: 0.42, green: 0.34, blue: 0.27),
-                                        Color(red: 0.36, green: 0.28, blue: 0.21),
-                                        Color(red: 0.30, green: 0.23, blue: 0.18)],
+                // 深色版：深暖底 + 高饱和橙/琥珀/玫红光斑，透过清玻璃显色，不发灰
+                LinearGradient(colors: [Color(red: 0.23, green: 0.12, blue: 0.10),
+                                        Color(red: 0.16, green: 0.09, blue: 0.12),
+                                        Color(red: 0.10, green: 0.07, blue: 0.10)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [Color(red: 1.0, green: 0.72, blue: 0.42).opacity(0.38), .clear],
-                               center: .topTrailing, startRadius: 10, endRadius: 520)
-                RadialGradient(colors: [Color(red: 1.0, green: 0.82, blue: 0.60).opacity(0.26), .clear],
-                               center: .bottomLeading, startRadius: 10, endRadius: 480)
-                RadialGradient(colors: [Color.white.opacity(0.14), .clear],
-                               center: .center, startRadius: 10, endRadius: 560)
+                RadialGradient(colors: [Color(red: 1.0, green: 0.55, blue: 0.18).opacity(0.75), .clear],
+                               center: .topTrailing, startRadius: 10, endRadius: 460)
+                RadialGradient(colors: [Color(red: 1.0, green: 0.72, blue: 0.30).opacity(0.55), .clear],
+                               center: .init(x: 0.15, y: 0.55), startRadius: 10, endRadius: 420)
+                RadialGradient(colors: [Color(red: 0.92, green: 0.35, blue: 0.45).opacity(0.42), .clear],
+                               center: .bottomTrailing, startRadius: 10, endRadius: 440)
             } else {
-                // 浅色版：奶油暖白通透
-                LinearGradient(colors: [Color(red: 1.0, green: 0.98, blue: 0.94),
-                                        Color(red: 0.99, green: 0.93, blue: 0.84),
-                                        Color(red: 0.97, green: 0.88, blue: 0.76)],
+                // 浅色版：奶油底 + 蜜桃/琥珀/粉色柔光，清玻璃透色
+                LinearGradient(colors: [Color(red: 1.0, green: 0.97, blue: 0.92),
+                                        Color(red: 0.99, green: 0.92, blue: 0.82),
+                                        Color(red: 0.97, green: 0.87, blue: 0.76)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [Color(red: 1.0, green: 0.74, blue: 0.44).opacity(0.30), .clear],
-                               center: .topTrailing, startRadius: 10, endRadius: 520)
-                RadialGradient(colors: [Color.white.opacity(0.55), .clear],
-                               center: .bottomLeading, startRadius: 10, endRadius: 480)
+                RadialGradient(colors: [Color(red: 1.0, green: 0.62, blue: 0.28).opacity(0.55), .clear],
+                               center: .topTrailing, startRadius: 10, endRadius: 460)
+                RadialGradient(colors: [Color(red: 1.0, green: 0.78, blue: 0.45).opacity(0.50), .clear],
+                               center: .init(x: 0.12, y: 0.55), startRadius: 10, endRadius: 420)
+                RadialGradient(colors: [Color(red: 0.98, green: 0.55, blue: 0.55).opacity(0.38), .clear],
+                               center: .bottomTrailing, startRadius: 10, endRadius: 440)
             }
         }
         .ignoresSafeArea()
@@ -785,12 +797,12 @@ struct LockIllustration: View {
                                     lineWidth: max(1, 1.6 * u))
                     )
                     .shadow(color: .black.opacity(0.55), radius: 18 * u, x: 0, y: 10 * u)
-                // 左侧金属高光
-                RoundedRectangle(cornerRadius: 3 * u)
-                    .fill(LinearGradient(colors: [.white.opacity(0.35), .clear],
-                                         startPoint: .top, endPoint: .bottom))
-                    .frame(width: 3.5 * u, height: h * 0.92)
-                    .offset(x: -w / 2 + 7 * u)
+                // 顶部短边缘反光（居中对称，不再有左侧长竖线）
+                Capsule()
+                    .fill(LinearGradient(colors: [.clear, .white.opacity(0.35), .clear],
+                                         startPoint: .leading, endPoint: .trailing))
+                    .frame(width: w * 0.55, height: 2 * u)
+                    .offset(y: -h / 2 + 5 * u)
                 VStack(spacing: 0) {
                     lens(u: u)
                         .padding(.top, 8 * u)
@@ -839,16 +851,17 @@ struct LockIllustration: View {
                                         .fill(Color.blue.opacity(0.18))
                                 )
                                 .shadow(color: Color(red: 0.3, green: 0.6, blue: 1.0), radius: 9 * u)
-                                .padding(.top, 20 * u)
+                                .padding(.top, 18 * u)
                             Spacer()
                             Text("Qeelink")
                                 .font(.system(size: 15 * u, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.92))
-                                .padding(.bottom, 22 * u)
+                                .padding(.bottom, 16 * u)
                         }
                         .frame(maxWidth: .infinity, alignment: .center)
                     }
-                    .frame(width: w * 0.94, height: h * 0.38)   // 与面板同中心轴，左右边距各 0.03w 严格对称，无 offset
+                    .frame(width: w - 12 * u, height: 122 * u)   // 与面板同中心轴，左右各内收 6u 严格对称；高度按实物收短
+                    .padding(.bottom, 12 * u)
                 }
                 .frame(width: w, height: h)
             }
@@ -917,41 +930,37 @@ struct LockIllustration: View {
     }
 }
 
-// MARK: - 轻通透磨砂玻璃（第三版）+ 液态玻璃
+// MARK: - 通透玻璃（第四版）
 
 struct GlassCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     var corner: CGFloat
     func body(content: Content) -> some View {
         content
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: corner))
-            .background(
-                LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.16 : 0.38),
-                                        .white.opacity(scheme == .dark ? 0.04 : 0.10)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                in: RoundedRectangle(cornerRadius: corner)
-            )
+            .modifier(ClearGlassModifier(corner: corner, scheme: scheme))
             .overlay(
                 RoundedRectangle(cornerRadius: corner)
-                    .stroke(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.65 : 0.95),
-                                                    .white.opacity(0.10)],
+                    .stroke(LinearGradient(colors: [.white.opacity(scheme == .dark ? 0.75 : 0.95),
+                                                    .white.opacity(0.12)],
                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                             lineWidth: 0.8)
             )
-            .shadow(color: Color(red: 0.45, green: 0.28, blue: 0.12).opacity(scheme == .dark ? 0.22 : 0.14),
+            .shadow(color: Color(red: 0.40, green: 0.20, blue: 0.08).opacity(scheme == .dark ? 0.30 : 0.16),
                     radius: 18, x: 0, y: 8)
-            .modifier(LiquidGlassModifier(corner: corner))
     }
 }
 
-/// iOS 26 液态玻璃叠加（低版本无操作，靠上面的磨砂层）
-struct LiquidGlassModifier: ViewModifier {
+/// 真通透玻璃：iOS 26 用 glassEffect(.clear)，不叠灰色 material/底衬；
+/// 低版本只给极淡白 tint，让背景光晕透出来。
+struct ClearGlassModifier: ViewModifier {
     var corner: CGFloat
+    var scheme: ColorScheme
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: corner))
+            content.glassEffect(.clear, in: RoundedRectangle(cornerRadius: corner))
         } else {
-            content
+            content.background(Color.white.opacity(scheme == .dark ? 0.08 : 0.30),
+                               in: RoundedRectangle(cornerRadius: corner))
         }
     }
 }
