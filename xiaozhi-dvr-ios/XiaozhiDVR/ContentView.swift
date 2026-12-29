@@ -20,7 +20,7 @@ struct ContentView: View {
     private let icons = ["eye.fill", "video.fill", "exclamationmark.triangle.fill",
                          "photo.fill", "gearshape.fill"]
 
-    var body: some View {
+    private func page<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         ZStack {
             LinearGradient(
                 colors: darkMode
@@ -30,14 +30,26 @@ struct ContentView: View {
                        Color(red: 0.88, green: 0.92, blue: 0.98)],
                 startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
-
-            VStack(spacing: 14) {
-                header
-                if tab == 0 { Spacer(); liveView; Spacer() } else if tab < 4 { fileGrid } else { settingsList }
-                tabBar
-            }
-            .padding(.horizontal, 16)
+            VStack(spacing: 14) { header; content() }
+                .padding(.horizontal, 16)
         }
+    }
+
+    var body: some View {
+        TabView(selection: $tab) {
+            page { Spacer(); liveView; Spacer() }
+                .tabItem { Label("实时画面", systemImage: "eye.fill") }.tag(0)
+            page { fileGrid }
+                .tabItem { Label("普通录像", systemImage: "video.fill") }.tag(1)
+            page { fileGrid }
+                .tabItem { Label("紧急录像", systemImage: "exclamationmark.triangle.fill") }.tag(2)
+            page { fileGrid }
+                .tabItem { Label("图片", systemImage: "photo.fill") }.tag(3)
+            page { settingsList }
+                .tabItem { Label("设置", systemImage: "gearshape.fill") }.tag(4)
+        }
+        .tint(.orange)
+        .onChange(of: tab) { _, i in if i == 4 { loadConfig() } }
         .preferredColorScheme(darkMode ? .dark : .light)
         .onAppear { refresh() }
         .sheet(item: $playing) { item in
