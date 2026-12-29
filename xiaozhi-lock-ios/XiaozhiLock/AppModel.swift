@@ -504,7 +504,7 @@ final class AppModel: ObservableObject {
             }
         }
         lines.append("实际使用：\(variant.isEmpty ? "无（两种变体都失败）" : variant)")
-        lines.append("播放方式：分片拉取解密+TS 解复用+H.264 自研显示层（第五版，AAC 未播）")
+        lines.append("播放方式：分片拉取解密+TS 解复用+H.264 自研显示层（第六版，AAC 未播）")
         videoDiag = lines
 
         if let r, r.success, let result = r.result as? [String: Any],
