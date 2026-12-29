@@ -213,7 +213,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain).glassCard()
                 Button {
-                    client.action(14) { r in
+                    client.action(11) { r in
                         DispatchQueue.main.async {
                             firmware = r ?? "无回应"
                             status = "固件：" + firmware
@@ -337,7 +337,9 @@ struct ContentView: View {
                     return
                 }
                 status = "已连接，加载列表中…"
-                loadTab(0)
+                client.action(1280) { _ in
+                    DispatchQueue.main.async { loadTab(0) }
+                }
             }
         }
     }

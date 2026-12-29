@@ -27,7 +27,7 @@ final class DVRClient {
                 guard !self.connectDone else { return }
                 self.connectDone = true
                 self.receiveLoop()
-                self.cmd(#"{"msg_id":257,"token":0}"#) { resp in
+                self.cmd(#"{"msg_id":257,"token":0,"client_type":"phone_app"}"#) { resp in
                     if let r = resp,
                        let m = r.range(of: #""param":\s*(\d+)"#,
                                        options: .regularExpression) {
