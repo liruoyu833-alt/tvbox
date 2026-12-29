@@ -1,4 +1,4 @@
-# 小智门锁 iOS 版（第一版）
+# 小智门锁 iOS 版（第三版 2.1）
 
 九邻 S18FV 智能锁的个人 App，走涂鸦官方云 API（中国数据中心 openapi.tuyacn.com）。
 液态玻璃界面（iOS 26 glassEffect，低版本降级毛玻璃），无第三方依赖。
@@ -7,7 +7,7 @@
 1. 自签安装后打开「设置」，填涂鸦开发者平台「小智门锁」项目的 Access ID、Access Secret 和设备列表里的 Device ID，保存（只存本机 Keychain，界面打码显示，可截图）。
 2. 到「诊断」页跑一键诊断，逐项实测 token、设备详情、DP、开门/告警记录、远程开锁方式、WebRTC 配置、HLS/RTSP 取流，返回 JSON 已打码。
 3. 首页看在线状态、电量、DP 和开门记录；远程开锁走官方免密开门接口，二次确认，绝不自动开锁。
-4. 视频页取 HLS 地址用 AVPlayer 播放猫眼画面；对讲与门铃推送第一版待验证（涂鸦云 API 只给 WebRTC 配置，信令协商未公开）。
+4. 视频页取 HLS 地址，第三版经代理拦截清单/密钥/分片并补 signInfo 后用 AVPlayer 播放猫眼画面（带 uid 取流遇 rtc server busy 自动重试）；对讲 WebRTC 配置实测不支持（115029），门铃推送待后续。
 
 ## 已核实的官方端点（出处）
 - 取 token `GET /v1.0/token?grant_type=1`：https://developer.tuya.com/cn/docs/iot/guide?id=Ka5olkhxcwnro
