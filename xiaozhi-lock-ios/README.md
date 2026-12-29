@@ -33,3 +33,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 云存储开关查询 `POST /v1.0/cloud/ipc/{device_id}/storage/switch/status/query`：https://developer.tuya.com/en/docs/cloud/1d5afc66a7?id=Keh3635ppipu5
 - 门锁相册 `GET /v1.0/smart-lock/devices/{device_id}/albums-media`（legacy）：https://developer.tuya.com/en/docs/legacy-reference-of-cloud-service-apis/doorlock-api-photovideos?id=Kcojq99nwzuav
 - 云存储 HLS 回放强制 callback 回调取密钥，纯手机 App 缺回调服务，第一版只预留事件录像入口、不承诺可播；套餐剩余时长无官方云接口。
+- 第四版 v2.2：猫眼改本地 HTTP 服务轮询清单+AES 解密托管明文 HLS；通透玻璃+背景预设/自定义色；开关门记录标注开门/锁门（锁门合并上报日志 lock_record）；手绘锁去左竖线、把手收短对齐。
