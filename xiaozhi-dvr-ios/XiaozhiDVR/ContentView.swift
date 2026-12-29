@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var playing: PlayItem?
     @State private var dragPos: CGFloat?
     @State private var liveFull = false
+    @State private var obs: NSKeyValueObservation?
     private let client = DVRClient()
     private let tabs = ["实时画面", "普通录像", "紧急录像", "图片", "设置"]
     private let icons = ["eye.fill", "video.fill", "exclamationmark.triangle.fill",
@@ -287,7 +288,7 @@ struct ContentView: View {
     private let settingDefs: [(String, String, [String])] = [
         ("video_resolution", "录像分辨率", ["1080P@30fps", "720P@30fps"]),
         ("video_log_duration", "分段时长", ["1minute", "3minute", "5minute"]),
-        ("g_sensor_sensitivity", "紧急录像灵敏度", ["low", "mid", "high", "off"]),
+        ("g_sensor_sensitity", "紧急录像灵敏度", ["low", "mid", "high", "off"]),
         ("sound_switch", "录像录音", ["on", "off"]),
         ("record_switch", "录像开关", ["on", "off"]),
         ("wdr_switch", "宽动态 WDR", ["on", "off"]),
@@ -352,11 +353,10 @@ struct ContentView: View {
 
     private func prettyCapacity(_ r: String) -> String {
         func num(_ key: String) -> Double {
-            let pattern = "\"\\(key)\"\\s*:\\s*(\\d+)"
-            guard let re = try? NSRegularExpression(pattern: pattern),
-                  let m = re.firstMatch(in: r, range: NSRange(r.startIndex..., in: r)),
-                  let range = Range(m.range(at: 1), in: r) else { return 0 }
-            return Double(r[range]) ?? 0
+            let marker = "\"" + key + "\":"
+            guard let r = r.range(of: marker) else { return 0 }
+            let digits = r[r.upperBound...].prefix { $0.isNumber }
+            return Double(digits) ?? 0
         }
         let total = num("total_space") / 1024
         let free = num("free_space") / 1024
@@ -370,10 +370,12 @@ struct ContentView: View {
     }
 
     private func saveToAlbum(url: URL, name: String) {
-        status = "下载中，保存到相册…"
-        URLSession.shared.downloadTask(with: url) { tmp, _, error in
+        status = "下载中 0%…"
+        let task = URLSession.shared.downloadTask(with: url) { tmp, _, error in
             guard let tmp, error == nil else {
-                DispatchQueue.main.async { status = "下载失败，确认连着记录仪热点" }
+                DispatchQueue.main.async {
+                    status = "下载失败：" + (error?.localizedDescription ?? "无文件")
+                }
                 return
             }
             let ext = (name as NSString).pathExtension.lowercased()
@@ -404,7 +406,13 @@ struct ContentView: View {
                     }
                 }
             }
-        }.resume()
+        }
+        obs = task.progress.observe(\.fractionCompleted) { prog, _ in
+            DispatchQueue.main.async {
+                status = "下载中 \(Int(prog.fractionCompleted * 100))%…"
+            }
+        }
+        task.resume()
     }
 
     private func pretty(_ name: String) -> String {
