@@ -208,9 +208,23 @@ final class TuyaClient {
                       query: ["file_type": "\(fileType)"])
     }
 
+    /// 确保拿到 uid（token 接口 result.uid）。为空时强制刷新 token 再取。
+    /// 返回 uid（可能仍为空，调用方必须如实显示，不能假装走了带 uid 变体）。
+    func ensureUID() async -> String {
+        if !uid.isEmpty { return uid }
+        _ = await fetchToken()
+        return uid
+    }
+
     /// 分配 HLS/RTSP 流地址，type 小写 hls/rtsp（按官方示例）。
+    /// withUID=true 但 uid 为空时直接失败并说明，绝不静默退回无 uid 路径冒充。
     func allocateStream(type: String, withUID: Bool = false) async -> APIResult {
-        let path = withUID && !uid.isEmpty
+        if withUID && uid.isEmpty {
+            return APIResult(success: false, code: nil,
+                             msg: "uid 为空，未发带 uid 取流请求（token 接口没返回 uid）",
+                             result: nil, raw: [:], httpStatus: 0)
+        }
+        let path = withUID
             ? "/v1.0/users/\(uid)/devices/\(deviceID)/stream/actions/allocate"
             : "/v1.0/devices/\(deviceID)/stream/actions/allocate"
         return await request(method: "POST", path: path, body: ["type": type])

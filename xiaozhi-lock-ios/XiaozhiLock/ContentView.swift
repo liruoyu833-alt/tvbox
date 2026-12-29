@@ -1,5 +1,7 @@
 import SwiftUI
 import AVKit
+import Combine
+import CoreMedia
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
@@ -172,29 +174,142 @@ struct HomeView: View {
 
 // MARK: - 视频
 
+/// 播放器盒子：AVPlayerLayer 自定义视图 + 播放诊断。
+/// 第一版 bug：重取流时 hlsURL 先置 nil 使 VideoPlayer 被移除，旧 player 还在，
+/// 新地址出现时 onAppear 因 player 非 nil 不重建、onChange 又不触发，播的还是旧过期地址。
+/// 第二版每次取流用 generation 强制换 item，诊断行如实显示状态/轨道/错误。
+@MainActor
+final class PlayerBox: ObservableObject {
+    let player = AVPlayer()
+    @Published var diag: [String] = ["播放器：未开始"]
+    private var cancellables: Set<AnyCancellable> = []
+    private var timer: Timer? = nil
+    private var loadedGeneration = -1
+
+    func load(url: URL, generation: Int) {
+        guard generation != loadedGeneration else { return }
+        loadedGeneration = generation
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 2
+        player.automaticallyWaitsToMinimizeStalling = false
+        player.replaceCurrentItem(with: item)
+        observe(item: item)
+        player.play()
+        diag = ["播放器：已换新地址（第 \(generation) 次取流），开始播放"]
+        startTimer()
+    }
+
+    private func observe(item: AVPlayerItem) {
+        cancellables.removeAll()
+        item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshDiag() }
+            .store(in: &cancellables)
+        item.publisher(for: \.presentationSize)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshDiag() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in
+                let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+                self?.diag.append("播放中断错误：\(err.map { "code \($0.code) \($0.localizedDescription)" } ?? "未知")")
+            }
+            .store(in: &cancellables)
+        Task { @MainActor in
+            let tracks = (try? await item.asset.loadTracks(withMediaType: .video)) ?? []
+            let audio = (try? await item.asset.loadTracks(withMediaType: .audio)) ?? []
+            var lines = ["轨道：视频 \(tracks.count) 条，音频 \(audio.count) 条"]
+            for t in tracks {
+                if let size = try? await t.load(.naturalSize) {
+                    lines.append("视频轨尺寸：\(Int(size.width))x\(Int(size.height))")
+                }
+                if let descs = try? await t.load(.formatDescriptions) {
+                    for d in descs {
+                        let codec = CMFormatDescriptionGetMediaSubType(d)
+                        let fourCC = String(bytes: [UInt8((codec >> 24) & 0xff), UInt8((codec >> 16) & 0xff),
+                                                    UInt8((codec >> 8) & 0xff), UInt8(codec & 0xff)],
+                                            encoding: .ascii) ?? "?"
+                        lines.append("视频编码 fourCC：\(fourCC)")
+                    }
+                }
+            }
+            diag.append(contentsOf: lines)
+            refreshDiag()
+        }
+    }
+
+    private func startTimer() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshDiag() }
+        }
+    }
+
+    func refreshDiag() {
+        guard let item = player.currentItem else { return }
+        let statusText: String
+        switch item.status {
+        case .readyToPlay: statusText = "readyToPlay"
+        case .failed: statusText = "failed"
+        case .unknown: statusText = "unknown"
+        @unknown default: statusText = "other"
+        }
+        var lines: [String] = []
+        lines.append("播放状态：item=\(statusText)，timeControl=\(player.timeControlStatus.rawValue)，rate=\(player.rate)")
+        let size = item.presentationSize
+        lines.append("presentationSize：\(Int(size.width))x\(Int(size.height))\(size == .zero ? "（为 0 = 还没解出画面）" : "")")
+        lines.append("缓冲：isPlaybackLikelyToKeepUp=\(item.isPlaybackLikelyToKeepUp)，bufferEmpty=\(item.isPlaybackBufferEmpty)")
+        if let err = item.error as NSError? {
+            lines.append("播放错误：code \(err.code) \(err.localizedDescription)")
+        }
+        if let event = item.accessLog()?.events.last {
+            lines.append("码率：indicated \(Int(event.indicatedBitrate / 1000))kbps，observed \(Int(event.observedBitrate / 1000))kbps，已下载 \(event.numberOfBytesTransferred / 1024)KB")
+        }
+        if let errEvent = item.errorLog()?.events.last {
+            lines.append("错误日志：status \(errEvent.errorStatusCode) \(errEvent.errorComment ?? "")")
+        }
+        // 保留轨道/编码等一次性行，只替换状态类行
+        let keep = diag.filter { $0.hasPrefix("轨道") || $0.hasPrefix("视频轨") || $0.hasPrefix("视频编码") || $0.hasPrefix("播放中断") }
+        diag = lines + keep
+    }
+}
+
+struct PlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+    func makeUIView(context: Context) -> PlayerUIView {
+        let v = PlayerUIView()
+        v.playerLayer.player = player
+        v.playerLayer.videoGravity = .resizeAspect
+        v.backgroundColor = .black
+        return v
+    }
+    func updateUIView(_ uiView: PlayerUIView, context: Context) {
+        if uiView.playerLayer.player !== player { uiView.playerLayer.player = player }
+    }
+    final class PlayerUIView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+}
+
 struct VideoView: View {
     @EnvironmentObject var model: AppModel
-    @State private var player: AVPlayer? = nil
+    @StateObject private var box = PlayerBox()
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
                     if let url = model.hlsURL {
-                        VideoPlayer(player: player)
-                            .frame(height: 240)
+                        PlayerLayerView(player: box.player)
+                            .frame(height: 440)
                             .clipShape(RoundedRectangle(cornerRadius: 20))
-                            .onAppear {
-                                if player == nil {
-                                    player = AVPlayer(url: url)
-                                    player?.play()
-                                }
-                            }
-                            .onChange(of: model.hlsURL) { _, newURL in
-                                if let newURL {
-                                    player = AVPlayer(url: newURL)
-                                    player?.play()
-                                }
+                            .onAppear { box.load(url: url, generation: model.hlsGeneration) }
+                            .onChange(of: model.hlsGeneration) { _, _ in
+                                if let u = model.hlsURL { box.load(url: u, generation: model.hlsGeneration) }
                             }
                     } else {
                         VStack(spacing: 10) {
@@ -203,14 +318,14 @@ struct VideoView: View {
                             Text("还没取到画面").foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity)
-                        .frame(height: 240)
+                        .frame(height: 440)
                         .glassCard()
                     }
 
                     Button {
                         Task { await model.loadVideo() }
                     } label: {
-                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS）",
+                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS，第二版带 uid 优先）",
                               systemImage: "play.circle.fill")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -220,6 +335,31 @@ struct VideoView: View {
                     .tint(.orange)
                     .disabled(!model.hasCredentials || model.loadingVideo)
 
+                    if !model.videoMessage.isEmpty {
+                        Text(model.videoMessage).font(.footnote)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("播放诊断（可截图，已打码）", systemImage: "waveform.path.ecg")
+                            .font(.subheadline.bold())
+                        ForEach(Array(model.videoDiag.enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.caption.monospaced())
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        ForEach(Array(box.diag.enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.caption.monospaced())
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if model.videoDiag.isEmpty {
+                            Text("点上面按钮取流后这里显示取流变体、m3u8 清单与播放状态。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .glassCard(corner: 18)
+
                     if let supports = model.supportsWebRTC {
                         Label(supports ? "WebRTC 配置：设备支持（supports_webrtc=true）"
                                        : "WebRTC 配置：设备不支持（supports_webrtc=false）",
@@ -228,21 +368,17 @@ struct VideoView: View {
                             .foregroundStyle(supports ? .green : .red)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    if !model.videoMessage.isEmpty {
-                        Text(model.videoMessage).font(.footnote)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
                     VStack(alignment: .leading, spacing: 6) {
                         Label("事件录像（云存储）", systemImage: "film.stack")
                             .font(.headline)
-                        Text("入口预留：先在诊断页看第 11–14 项——云存储开关、录像时间线、门锁相册、封面图。官方云存储 HLS 回放强制要回调服务取解密密钥，纯手机 App 缺这一环；门锁事件封面/视频走开门与告警记录的 media_infos（加密，需实测解密）。诊断结果出来再决定回放怎么做。")
+                        Text("入口预留：云存储开关、录像时间线、门锁相册诊断均已成功；官方云存储 HLS 回放强制要回调服务取解密密钥，纯手机 App 缺这一环，后续再攻。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .padding()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .glassCard(corner: 18)
 
-                    Text("对讲与门铃来电推送：第一版待验证。涂鸦云 API 只给 WebRTC 配置，信令协商未公开；先验证 HLS 单向看画面和 supports_webrtc 结果，再决定对讲路线。")
+                    Text("对讲：WebRTC 已实测不支持（115029），双向对讲需另寻路线；先把猫眼画面看通。")
                         .font(.caption).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -371,6 +507,7 @@ struct SettingsView: View {
                     LabeledContent("Access Secret", value: model.hasSecret ? "已保存 ••••" : "（未填）")
                     LabeledContent("Device ID", value: Mask.middle(model.deviceID))
                     LabeledContent("数据中心", value: "中国 openapi.tuyacn.com")
+                    LabeledContent("版本", value: "第二版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                 }
                 Section {
                     Button("清除全部凭据", role: .destructive) {
