@@ -354,8 +354,8 @@ struct ContentView: View {
     private func prettyCapacity(_ r: String) -> String {
         func num(_ key: String) -> Double {
             let marker = "\"" + key + "\":"
-            guard let r = r.range(of: marker) else { return 0 }
-            let digits = r[r.upperBound...].prefix { $0.isNumber }
+            guard let m = r.range(of: marker) else { return 0 }
+            let digits = r[m.upperBound...].prefix { $0.isNumber }
             return Double(digits) ?? 0
         }
         let total = num("total_space") / 1024
