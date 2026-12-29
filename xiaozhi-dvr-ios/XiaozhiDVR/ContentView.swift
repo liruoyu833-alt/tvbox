@@ -13,6 +13,8 @@ struct ContentView: View {
     @State private var liveFull = false
     @State private var obs: NSKeyValueObservation?
     @State private var capacity = ""
+    @State private var confirmFormat = false
+    @State private var firmware = ""
     private let client = DVRClient()
     private let tabs = ["实时画面", "普通录像", "紧急录像", "图片", "设置"]
     private let icons = ["eye.fill", "video.fill", "exclamationmark.triangle.fill",
@@ -210,6 +212,35 @@ struct ContentView: View {
                     .padding(18)
                 }
                 .buttonStyle(.plain).glassCard()
+                Button {
+                    client.action(14) { r in
+                        DispatchQueue.main.async {
+                            firmware = r ?? "无回应"
+                            status = "固件：" + firmware
+                        }
+                    }
+                } label: {
+                    HStack { Text("设备信息"); Spacer()
+                        Text(firmware).foregroundStyle(.secondary)
+                            .font(.subheadline).lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .foregroundStyle(.tertiary) }
+                    .padding(18)
+                }
+                .buttonStyle(.plain).glassCard()
+                Button(role: .destructive) {
+                    confirmFormat = true
+                } label: {
+                    HStack { Spacer(); Text("格式化存储卡"); Spacer() }
+                        .padding(18)
+                }
+                .buttonStyle(.plain).glassCard()
+                .confirmationDialog("格式化会删掉全部录像，确定？",
+                                    isPresented: $confirmFormat,
+                                    titleVisibility: .visible) {
+                    Button("确定格式化", role: .destructive) { action(4) }
+                    Button("取消", role: .cancel) {}
+                }
             }
             .padding(.vertical, 4)
         }
