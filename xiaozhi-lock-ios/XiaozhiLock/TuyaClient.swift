@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import CommonCrypto
 
 /// 涂鸦云 API 客户端（中国数据中心）。
 /// 端点与签名均按涂鸦官方文档核实，出处见 README。
@@ -244,4 +245,179 @@ final class TuyaClient {
             : "/v1.0/devices/\(deviceID)/stream/actions/allocate"
         return await request(method: "POST", path: path, body: ["type": type])
     }
+    // MARK: - 第六版新增接口（智能生活功能对齐，均为官方云 API）
+
+    /// 日志记录（含关门 close_record）。官方文档为 action 形式 doorLock.operateRecords，
+    /// REST 路径未公开，这里按命名惯例试两个候选路径，成败都如实显示在诊断探针里。
+    func operateRecords(path: String) async -> APIResult {
+        await request(method: "GET", path: path,
+                      query: ["start_time": "0", "end_time": "0",
+                              "log_categories": "unlock_record,close_record,alarm_record,operation",
+                              "page_size": "50"])
+    }
+
+    /// 开门/告警合并记录（文档标注 Wi-Fi 门禁，门锁是否给数据实测为准）。
+    func doorLockRecords() async -> APIResult {
+        await request(method: "GET",
+                      path: "/v1.0/devices/\(deviceID)/door-lock/records",
+                      query: ["target_standard_dp_codes":
+                              "unlock_fingerprint,unlock_password,unlock_temporary,unlock_card,unlock_face,unlock_app,lock_record,closed_opened,alarm_lock,doorbell",
+                              "start_time": "0", "end_time": "0",
+                              "page_no": "1", "page_size": "50"])
+    }
+
+    /// 临时密码列表 GET /v1.0/devices/{id}/door-lock/temp-passwords
+    func tempPasswords() async -> APIResult {
+        await request(method: "GET",
+                      path: "/v1.0/devices/\(deviceID)/door-lock/temp-passwords")
+    }
+
+    /// 创建临时密码。加密按官方文档：ticket_key 先用 Access Secret 做
+    /// AES-256-ECB 解密得原始密钥，再用它 AES-128-ECB/PKCS7 加密 7 位密码，输出 hex。
+    func createTempPassword(name: String, password: String,
+                            effective: Int, invalid: Int,
+                            schedule: [[String: Any]]?) async -> APIResult {
+        let ticket = await passwordTicket()
+        guard ticket.success, let r = ticket.result as? [String: Any],
+              let ticketID = r["ticket_id"] as? String,
+              let ticketKeyHex = r["ticket_key"] as? String else {
+            return APIResult(success: false, code: ticket.code,
+                             msg: "取票据失败：\(ticket.summaryLine)",
+                             result: nil, raw: ticket.raw, httpStatus: ticket.httpStatus)
+        }
+        guard let rawKey = Self.decryptTicketKey(ticketKeyHex, secret: accessSecret),
+              let cipherHex = Self.encryptPassword(password, key: rawKey) else {
+            return APIResult(success: false, code: nil,
+                             msg: "密码加密失败（ticket_key 解密异常，密钥长度 \(ticketKeyHex.count)）",
+                             result: nil, raw: [:], httpStatus: 0)
+        }
+        var body: [String: Any] = ["name": name, "password": cipherHex,
+                                   "password_type": "ticket", "ticket_id": ticketID,
+                                   "effective_time": effective, "invalid_time": invalid]
+        if let schedule, !schedule.isEmpty {
+            body["schedule_list"] = schedule
+            body["time_zone"] = "Asia/Shanghai"
+        }
+        return await request(method: "POST",
+                             path: "/v1.0/devices/\(deviceID)/door-lock/temp-password",
+                             body: body)
+    }
+
+    func deleteTempPassword(id: String) async -> APIResult {
+        await request(method: "DELETE",
+                      path: "/v1.0/devices/\(deviceID)/door-lock/temp-passwords/\(id)")
+    }
+
+    /// 门锁成员（家庭用户+解锁方式）GET /v1.0/smart-lock/devices/{id}/users
+    func lockUsers() async -> APIResult {
+        await request(method: "GET",
+                      path: "/v1.0/smart-lock/devices/\(deviceID)/users",
+                      query: ["codes": "unlock_fingerprint,unlock_password,unlock_card,unlock_face,unlock_hand,unlock_finger_vein"])
+    }
+
+    /// 设备指令集（可下发 DP）GET /v1.0/iot-03/devices/{id}/functions
+    func deviceFunctions() async -> APIResult {
+        await request(method: "GET", path: "/v1.0/iot-03/devices/\(deviceID)/functions")
+    }
+
+    /// 下发 DP 指令 POST /v1.0/iot-03/devices/{id}/commands
+    func sendCommand(code: String, value: Any) async -> APIResult {
+        await request(method: "POST",
+                      path: "/v1.0/iot-03/devices/\(deviceID)/commands",
+                      body: ["commands": [["code": code, "value": value]]])
+    }
+
+    /// 远程开锁开关 POST /v1.0/devices/{id}/door-lock/remote-unlock/config
+    func remoteUnlockConfig(type: String, open: Bool) async -> APIResult {
+        await request(method: "POST",
+                      path: "/v1.0/devices/\(deviceID)/door-lock/remote-unlock/config",
+                      body: ["remote_unlock_type": type, "open": open])
+    }
+
+    /// 用户家庭列表 GET /v1.0/users/{uid}/homes
+    func userHomes() async -> APIResult {
+        let u = await ensureUID()
+        guard !u.isEmpty else {
+            return APIResult(success: false, code: nil, msg: "uid 为空，查不了家庭",
+                             result: nil, raw: [:], httpStatus: 0)
+        }
+        return await request(method: "GET", path: "/v1.0/users/\(u)/homes")
+    }
+
+    /// 家庭成员 GET /v1.0/homes/{home_id}/members
+    func homeMembers(homeID: String) async -> APIResult {
+        await request(method: "GET", path: "/v1.0/homes/\(homeID)/members")
+    }
+
+    /// 场景列表 GET /v1.1/homes/{home_id}/scenes
+    func scenes(homeID: String) async -> APIResult {
+        await request(method: "GET", path: "/v1.1/homes/\(homeID)/scenes")
+    }
+
+    /// 触发场景 POST /v1.0/homes/{home_id}/scenes/{scene_id}/trigger
+    func triggerScene(homeID: String, sceneID: String) async -> APIResult {
+        await request(method: "POST",
+                      path: "/v1.0/homes/\(homeID)/scenes/\(sceneID)/trigger")
+    }
+
+    // MARK: - AES-ECB（临时密码/相册封面解密共用）
+
+    static func aesECB(data: Data, key: Data, encrypt: Bool, pkcs7: Bool) -> Data? {
+        let keyLen = key.count
+        guard [16, 24, 32].contains(keyLen) else { return nil }
+        var out = Data(count: data.count + kCCBlockSizeAES128)
+        var outLen = 0
+        let status = data.withUnsafeBytes { inPtr in
+            key.withUnsafeBytes { keyPtr in
+                out.withUnsafeMutableBytes { outPtr in
+                    CCCrypt(CCOperation(encrypt ? kCCEncrypt : kCCDecrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionECBMode | (pkcs7 ? kCCOptionPKCS7Padding : 0)),
+                            keyPtr.baseAddress, keyLen, nil,
+                            inPtr.baseAddress, data.count,
+                            outPtr.baseAddress, out.count, &outLen)
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return out.prefix(outLen)
+    }
+
+    static func hexData(_ hex: String) -> Data? {
+        let clean = hex.trimmingCharacters(in: .whitespaces)
+        guard clean.count % 2 == 0 else { return nil }
+        var data = Data(capacity: clean.count / 2)
+        var idx = clean.startIndex
+        while idx < clean.endIndex {
+            let next = clean.index(idx, offsetBy: 2)
+            guard let byte = UInt8(clean[idx..<next], radix: 16) else { return nil }
+            data.append(byte)
+            idx = next
+        }
+        return data
+    }
+
+    /// ticket_key(hex) --AES-256-ECB(Access Secret)--> 原始密钥。
+    /// 解密结果可能带 PKCS7 填充或为 hex 文本，逐一兼容，最终取 16 字节密钥。
+    static func decryptTicketKey(_ ticketKeyHex: String, secret: String) -> Data? {
+        guard let cipher = hexData(ticketKeyHex) else { return nil }
+        let secretData = Data(secret.utf8)
+        for pkcs7 in [true, false] {
+            guard let plain = aesECB(data: cipher, key: secretData,
+                                     encrypt: false, pkcs7: pkcs7) else { continue }
+            if plain.count == 16 { return plain }
+            if let text = String(data: plain, encoding: .utf8)?
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\0 ")),
+               let key = hexData(text), key.count == 16 { return key }
+            if plain.count > 16 { return plain.prefix(16) }
+        }
+        return nil
+    }
+
+    static func encryptPassword(_ password: String, key: Data) -> String? {
+        guard let cipher = aesECB(data: Data(password.utf8), key: key,
+                                  encrypt: true, pkcs7: true) else { return nil }
+        return cipher.map { String(format: "%02X", $0) }.joined()
+    }
+
 }

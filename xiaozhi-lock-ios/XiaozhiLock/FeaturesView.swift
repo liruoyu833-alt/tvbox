@@ -1,0 +1,671 @@
+import SwiftUI
+import UIKit
+
+// MARK: - 记录页（相册 / 日志 / 通知，对齐智能生活）
+
+struct RecordsView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var tab = 0
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("记录", selection: $tab) {
+                    Text("相册").tag(0)
+                    Text("日志").tag(1)
+                    Text("通知").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .padding()
+                ScrollView {
+                    VStack(spacing: 12) {
+                        switch tab {
+                        case 0: albumSection
+                        case 1: logSection
+                        default: alarmSection
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.bottom)
+                }
+            }
+            .background(WarmBackground())
+            .navigationTitle("相册 / 日志")
+            .toolbar {
+                Button {
+                    Task { await reload() }
+                } label: {
+                    if model.featureBusy { ProgressView() }
+                    else { Image(systemName: "arrow.clockwise") }
+                }
+            }
+            .task { if model.hasCredentials { await reload() } }
+            .onChange(of: tab) { _, _ in Task { await reload() } }
+        }
+    }
+
+    private func reload() async {
+        switch tab {
+        case 0: await model.loadAlbums()
+        case 1: await model.refreshHome()
+        default: await model.loadAlarms()
+        }
+    }
+
+    private var albumSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !model.albumMessage.isEmpty {
+                Text(model.albumMessage).font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ForEach(model.albumItems) { item in
+                HStack(spacing: 12) {
+                    AlbumCoverView(item: item)
+                        .frame(width: 84, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.typeName).font(.subheadline.bold())
+                        Text(item.timeText).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .glassCard(corner: 16)
+            }
+            Text("封面图为加密文件，能解的直接显示，解不开显示占位。免费 3 天视频/14 天图片是智能生活权益，云 API 未必全给。")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    private var logSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("日志", selection: .constant(1)) {
+                Text("告警消息").tag(0)
+                Text("开门记录").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .disabled(true)
+            if model.openLogs.isEmpty {
+                Text("暂无记录，或还没刷新成功").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ForEach(model.openLogs) { log in
+                    HStack(spacing: 10) {
+                        Label(log.kindText,
+                              systemImage: log.kind == .lock ? "lock.fill" : "lock.open.fill")
+                            .font(.caption.bold()).foregroundStyle(.white)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(log.kind == .lock ? Color.green : Color.orange,
+                                        in: Capsule())
+                        Text(log.title)
+                        Spacer()
+                        Text(log.timeText).foregroundStyle(.secondary).font(.subheadline)
+                    }
+                    .padding(10)
+                    .glassCard(corner: 14)
+                }
+                Text(model.hasLockRecords
+                     ? "含关锁记录（来源见诊断第 16 项探针）。"
+                     : "涂鸦接口暂未返回关锁事件；诊断第 15/16 项探针可定位来源。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var alarmSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !model.alarmMessage.isEmpty {
+                Text(model.alarmMessage).font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ForEach(model.alarmEntries) { entry in
+                NavigationLink {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label(entry.title, systemImage: "bell.fill")
+                            .font(.title3.bold())
+                        Text("时间：\(entry.timeText)")
+                        if !entry.detail.isEmpty {
+                            Text("详情：\(entry.detail)").foregroundStyle(.secondary)
+                        }
+                        Text("门铃/告警事件来自 alarm-logs 接口。实时弹窗推送需要涂鸦消息订阅服务，暂未接入，这里是事件列表。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(WarmBackground())
+                    .navigationTitle("通知详情")
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "bell.fill").foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(entry.title).font(.subheadline.bold())
+                                .foregroundStyle(.primary)
+                            Text(entry.timeText).font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(12)
+                    .glassCard(corner: 16)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+/// 相册封面：先直读，失败再用 fileKey 做 AES-128-ECB 解密（涂鸦封面图加密惯例）。
+struct AlbumCoverView: View {
+    let item: AlbumItem
+    @State private var image: UIImage? = nil
+    @State private var failed = false
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.25)
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else if failed {
+                VStack(spacing: 3) {
+                    Image(systemName: "photo").foregroundStyle(.secondary)
+                    Text("封面解不开").font(.caption2).foregroundStyle(.secondary)
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .task { await load() }
+    }
+
+    private func load() async {
+        guard image == nil, !item.fileURL.isEmpty,
+              let url = URL(string: item.fileURL) else { failed = true; return }
+        guard let (data, _) = try? await URLSession.shared.data(from: url) else {
+            failed = true; return
+        }
+        if let img = UIImage(data: data) { image = img; return }
+        let key = Data(item.fileKey.utf8)
+        if key.count == 16,
+           let plain = TuyaClient.aesECB(data: data, key: key,
+                                         encrypt: false, pkcs7: false),
+           let img = UIImage(data: plain) {
+            image = img; return
+        }
+        failed = true
+    }
+}
+
+// MARK: - 功能页（临时密码 / 成员 / 联动 / 锁设置）
+
+struct FeaturesView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    navRow(icon: "number.square.fill", title: "临时密码",
+                           subtitle: "创建/列表/删除，7 位密码") { TempPasswordView() }
+                    navRow(icon: "person.2.fill", title: "成员管理",
+                           subtitle: "家庭成员与指纹等解锁方式") { MembersView() }
+                    navRow(icon: "link.circle.fill", title: "智能联动",
+                           subtitle: "家庭场景列表与触发") { ScenesView() }
+                    navRow(icon: "lock.shield.fill", title: "锁设置",
+                           subtitle: "远程开锁开关与可下发 DP") { LockSettingsView() }
+                    Text("能加的都按涂鸦官方云 API 接入；接口未开放的项目在各自页面如实标注，不做假开关。")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding()
+            }
+            .background(WarmBackground())
+            .navigationTitle("功能")
+        }
+    }
+
+    private func navRow<Destination: View>(icon: String, title: String,
+                                           subtitle: String,
+                                           @ViewBuilder destination: () -> Destination) -> some View {
+        NavigationLink {
+            destination()
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.title3).foregroundStyle(.white)
+                    .frame(width: 46, height: 46)
+                    .background(Color.teal, in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline).foregroundStyle(.primary)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .glassCard(corner: 20)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - 临时密码
+
+struct TempPasswordView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var showAdd = false
+    @State private var note = ""
+    @State private var deleteTarget: TempPasswordItem? = nil
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                if !model.tempPasswordMessage.isEmpty {
+                    Text(model.tempPasswordMessage).font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                ForEach(model.tempPasswords) { item in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.name).font(.subheadline.bold())
+                            Text("\(item.effectiveText) 生效 · \(item.invalidText) 失效")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text(item.phaseText).font(.caption)
+                                .foregroundStyle(item.phaseText == "已下发" ? .green : .orange)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            deleteTarget = item
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                    }
+                    .padding(12)
+                    .glassCard(corner: 16)
+                }
+                if !note.isEmpty {
+                    Text(note).font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("Wi-Fi 锁临时密码为 7 位。创建走官方 password-ticket 加密流程；列表不回显密码原文，创建时自己记好。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding()
+        }
+        .background(WarmBackground())
+        .navigationTitle("临时密码")
+        .toolbar {
+            Button { showAdd = true } label: { Image(systemName: "plus") }
+            Button {
+                Task { await model.loadTempPasswords() }
+            } label: {
+                if model.featureBusy { ProgressView() }
+                else { Image(systemName: "arrow.clockwise") }
+            }
+        }
+        .task { if model.hasCredentials { await model.loadTempPasswords() } }
+        .sheet(isPresented: $showAdd) {
+            AddTempPasswordView { msg in note = msg }
+                .environmentObject(model)
+        }
+        .alert("删除临时密码？", isPresented: Binding(
+            get: { deleteTarget != nil },
+            set: { if !$0 { deleteTarget = nil } })) {
+            Button("取消", role: .cancel) { deleteTarget = nil }
+            Button("删除", role: .destructive) {
+                if let target = deleteTarget {
+                    Task { note = await model.deleteTempPassword(target) }
+                }
+                deleteTarget = nil
+            }
+        } message: {
+            Text("删除后该密码立即失效。")
+        }
+    }
+}
+
+struct AddTempPasswordView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    var onDone: (String) -> Void
+
+    @State private var password = ""
+    @State private var name = ""
+    @State private var effective = Date()
+    @State private var invalid = Date().addingTimeInterval(24 * 3600)
+    @State private var repeatOn = false
+    @State private var weekdays: Set<Int> = [0, 1, 2, 3, 4, 5, 6]
+    @State private var dayStart = Calendar.current.date(
+        bySettingHour: 0, minute: 0, second: 0, of: Date()) ?? Date()
+    @State private var dayEnd = Calendar.current.date(
+        bySettingHour: 23, minute: 59, second: 0, of: Date()) ?? Date()
+    @State private var note = ""
+    @State private var saving = false
+
+    private let weekdayNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("密码（7 位数字）") {
+                    HStack {
+                        TextField("输入 7 位密码", text: $password)
+                            .keyboardType(.numberPad)
+                            .font(.title3.monospaced())
+                        Button("随机生成") {
+                            password = (0..<7).map { _ in String(Int.random(in: 0...9)) }
+                                .joined()
+                        }
+                    }
+                    TextField("密码名称（选填）", text: $name)
+                }
+                Section("有效期") {
+                    DatePicker("生效时间", selection: $effective)
+                    DatePicker("失效时间", selection: $invalid)
+                }
+                Section {
+                    Toggle("重复（周期性）", isOn: $repeatOn)
+                    if repeatOn {
+                        HStack(spacing: 6) {
+                            ForEach(0..<7, id: \.self) { d in
+                                Button(weekdayNames[d]) {
+                                    if weekdays.contains(d) { weekdays.remove(d) }
+                                    else { weekdays.insert(d) }
+                                }
+                                .font(.caption)
+                                .padding(.horizontal, 7).padding(.vertical, 5)
+                                .background(weekdays.contains(d)
+                                            ? Color.orange : Color.gray.opacity(0.2),
+                                            in: Capsule())
+                                .foregroundStyle(weekdays.contains(d) ? .white : .primary)
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        DatePicker("每天开始", selection: $dayStart,
+                                   displayedComponents: .hourAndMinute)
+                        DatePicker("每天结束", selection: $dayEnd,
+                                   displayedComponents: .hourAndMinute)
+                        Text("周期性是否被这把锁支持以创建结果为准。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if !note.isEmpty {
+                    Section { Text(note).font(.footnote) }
+                }
+            }
+            .navigationTitle("添加临时密码")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "保存中…" : "保存") {
+                        Task { await save() }
+                    }
+                    .disabled(saving)
+                }
+            }
+        }
+    }
+
+    private func save() async {
+        guard password.count == 7, password.allSatisfy(\.isNumber) else {
+            note = "密码必须是 7 位数字（Wi-Fi 锁规格）"; return
+        }
+        guard invalid > effective else { note = "失效时间要晚于生效时间"; return }
+        saving = true
+        defer { saving = false }
+        let cal = Calendar.current
+        let startMin = cal.component(.hour, from: dayStart) * 60
+            + cal.component(.minute, from: dayStart)
+        let endMin = cal.component(.hour, from: dayEnd) * 60
+            + cal.component(.minute, from: dayEnd)
+        let msg = await model.createTempPassword(
+            name: name, password: password, effective: effective, invalid: invalid,
+            repeatOn: repeatOn, weekdays: weekdays,
+            dayStartMin: startMin, dayEndMin: endMin)
+        note = msg
+        if msg.hasPrefix("已创建") {
+            onDone(msg)
+            dismiss()
+        }
+    }
+}
+
+// MARK: - 成员
+
+struct MembersView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                if !model.membersMessage.isEmpty {
+                    Text(model.membersMessage).font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                ForEach(model.members) { member in
+                    HStack(spacing: 12) {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.largeTitle).foregroundStyle(.teal)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(member.name).font(.subheadline.bold())
+                                Text(member.roleText).font(.caption)
+                                    .padding(.horizontal, 8).padding(.vertical, 2)
+                                    .background(Color.teal.opacity(0.15), in: Capsule())
+                            }
+                            if member.unlockNames.isEmpty {
+                                Text("未关联解锁方式").font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text(member.unlockNames.joined(separator: "、"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(12)
+                    .glassCard(corner: 16)
+                }
+                Text("成员增删与指纹关联的云 API 未对本项目开放，这里只读列表；添加成员/关联指纹请在智能生活里操作。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding()
+        }
+        .background(WarmBackground())
+        .navigationTitle("成员管理")
+        .toolbar {
+            Button {
+                Task { await model.loadMembers() }
+            } label: {
+                if model.featureBusy { ProgressView() }
+                else { Image(systemName: "arrow.clockwise") }
+            }
+        }
+        .task { if model.hasCredentials { await model.loadMembers() } }
+    }
+}
+
+// MARK: - 智能联动
+
+struct ScenesView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var note = ""
+    @State private var triggerTarget: SceneItem? = nil
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                if !model.scenesMessage.isEmpty {
+                    Text(model.scenesMessage).font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                ForEach(model.scenes) { scene in
+                    HStack(spacing: 12) {
+                        Image(systemName: "link.circle.fill")
+                            .font(.title2).foregroundStyle(.teal)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(scene.name).font(.subheadline.bold())
+                            Text(scene.homeName).font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("触发") { triggerTarget = scene }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.teal)
+                    }
+                    .padding(12)
+                    .glassCard(corner: 16)
+                }
+                if !note.isEmpty {
+                    Text(note).font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("只列手动场景并可触发；自动化（条件触发）不在此列，编辑请在智能生活里操作。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding()
+        }
+        .background(WarmBackground())
+        .navigationTitle("智能联动")
+        .toolbar {
+            Button {
+                Task { await model.loadScenes() }
+            } label: {
+                if model.featureBusy { ProgressView() }
+                else { Image(systemName: "arrow.clockwise") }
+            }
+        }
+        .task { if model.hasCredentials { await model.loadScenes() } }
+        .alert("触发场景？", isPresented: Binding(
+            get: { triggerTarget != nil },
+            set: { if !$0 { triggerTarget = nil } })) {
+            Button("取消", role: .cancel) { triggerTarget = nil }
+            Button("触发") {
+                if let target = triggerTarget {
+                    Task { note = await model.triggerScene(target) }
+                }
+                triggerTarget = nil
+            }
+        } message: {
+            Text(triggerTarget.map { "将执行「\($0.name)」的全部动作。" } ?? "")
+        }
+    }
+}
+
+// MARK: - 锁设置
+
+struct LockSettingsView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var note = ""
+    @State private var pending: (label: String, action: () async -> String)? = nil
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                if !model.remoteUnlockTypes.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("开锁设置").font(.headline)
+                        ForEach(Array(model.remoteUnlockTypes.enumerated()),
+                                id: \.offset) { _, item in
+                            HStack {
+                                Text(item.label)
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { item.open },
+                                    set: { newValue in
+                                        pending = (label: "\(item.label)\(newValue ? "开" : "关")",
+                                                   action: {
+                                                       await model.setRemoteUnlock(
+                                                           type: item.type, open: newValue)
+                                                   })
+                                    }))
+                                    .labelsHidden()
+                            }
+                        }
+                        Text("权限设置（仅管理员可用）、语音密码、手势密码、门铃短信电话通知：云 API 未开放时不在此显示假开关，见下方说明。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .glassCard(corner: 18)
+                }
+
+                if !model.lockSettings.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("摄像头 / 设备开关（指令集下发）").font(.headline)
+                        ForEach(model.lockSettings) { item in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.label)
+                                    if item.label != item.code {
+                                        Text(item.code).font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { item.isOn },
+                                    set: { newValue in
+                                        pending = (label: "\(item.label)\(newValue ? "开" : "关")",
+                                                   action: {
+                                                       await model.setLockSetting(
+                                                           item, on: newValue)
+                                                   })
+                                    }))
+                                    .labelsHidden()
+                            }
+                        }
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .glassCard(corner: 18)
+                }
+
+                if !model.lockSettingsMessage.isEmpty {
+                    Text(model.lockSettingsMessage).font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if !note.isEmpty {
+                    Text(note).font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding()
+        }
+        .background(WarmBackground())
+        .navigationTitle("锁设置")
+        .toolbar {
+            Button {
+                Task { await model.loadLockSettings() }
+            } label: {
+                if model.featureBusy { ProgressView() }
+                else { Image(systemName: "arrow.clockwise") }
+            }
+        }
+        .task { if model.hasCredentials { await model.loadLockSettings() } }
+        .alert("确认修改？", isPresented: Binding(
+            get: { pending != nil },
+            set: { if !$0 { pending = nil } })) {
+            Button("取消", role: .cancel) { pending = nil }
+            Button("确认") {
+                if let p = pending {
+                    Task { note = await p.action() }
+                }
+                pending = nil
+            }
+        } message: {
+            Text(pending.map { "将下发：\($0.label)。写操作请确认。" } ?? "")
+        }
+    }
+}

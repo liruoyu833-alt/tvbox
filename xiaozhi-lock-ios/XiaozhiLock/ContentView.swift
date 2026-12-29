@@ -2,6 +2,7 @@ import SwiftUI
 import AVKit
 import Combine
 import CoreMedia
+import Photos
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
@@ -21,8 +22,10 @@ struct ContentView: View {
                 .tabItem { Label("门锁", systemImage: "lock.fill") }
             VideoView()
                 .tabItem { Label("视频", systemImage: "video.fill") }
-            DiagView()
-                .tabItem { Label("诊断", systemImage: "stethoscope") }
+            RecordsView()
+                .tabItem { Label("记录", systemImage: "list.bullet.rectangle.fill") }
+            FeaturesView()
+                .tabItem { Label("功能", systemImage: "square.grid.2x2.fill") }
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
         }
@@ -85,6 +88,14 @@ struct HomeView: View {
                           systemImage: online ? "wifi" : "wifi.slash")
                         .font(.subheadline.bold())
                         .foregroundStyle(online ? .green : .red)
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                }
+                if let door = model.doorStateText {
+                    Label(door, systemImage: door == "门已关"
+                          ? "door.right.hand.closed" : "door.right.hand.open")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(door == "门已关" ? .teal : .orange)
                         .padding(.horizontal, 14).padding(.vertical, 7)
                         .background(Color.white.opacity(0.10), in: Capsule())
                 }
@@ -178,7 +189,7 @@ struct HomeView: View {
                 }
                 Text(model.hasLockRecords
                      ? "开门来自开门记录接口，锁门/关门来自设备上报日志。"
-                     : "涂鸦接口未返回关锁事件，这里只显示开门；诊断页第 15 项探针可看上报 code 分布。")
+                     : "涂鸦接口未返回关锁事件，这里只显示开门；诊断页第 15/16 项探针可定位关锁来源。")
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }
@@ -242,6 +253,7 @@ final class DisplayBox: ObservableObject {
     private var anchorWall: Date? = nil
     private var anchorPTS: Double = 0
     private var enqueuedFrames = 0
+    private(set) var lastSample: CMSampleBuffer? = nil
     private var droppedFrames = 0
 
     init() {
@@ -291,6 +303,35 @@ final class DisplayBox: ObservableObject {
 
     func toggleMute() { isMuted.toggle() }
 
+    /// 当前帧截图存相册。
+    func snapshotToPhotos(completion: @escaping (String) -> Void) {
+        guard let sample = lastSample,
+              let pixel = CMSampleBufferGetImageBuffer(sample) else {
+            completion("还没出画面，截不了图"); return
+        }
+        let ci = CIImage(cvPixelBuffer: pixel)
+        let context = CIContext()
+        guard let cg = context.createCGImage(ci, from: ci.extent) else {
+            completion("截图生成失败"); return
+        }
+        let image = UIImage(cgImage: cg)
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async { completion("相册权限没开，去系统设置里允许") }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            }) { ok, error in
+                DispatchQueue.main.async {
+                    completion(ok ? "已保存到相册"
+                               : "保存失败：\(error?.localizedDescription ?? "未知")")
+                }
+            }
+        }
+    }
+
+
     private func queueFrame(_ sample: CMSampleBuffer, pts: Double, key: Bool) {
         if anchorWall == nil {
             guard key else { droppedFrames += 1; return }
@@ -331,6 +372,7 @@ final class DisplayBox: ObservableObject {
             frameQueue.removeFirst()
             if displayLayer.isReadyForMoreMediaData || enqueuedFrames == 0 {
                 displayLayer.enqueue(first.sample)
+                lastSample = first.sample
                 enqueuedFrames += 1
                 if firstFrameAt == nil { firstFrameAt = now }
             } else {
@@ -403,15 +445,26 @@ struct SampleBufferView: UIViewRepresentable {
 struct VideoView: View {
     @EnvironmentObject var model: AppModel
     @StateObject private var box = DisplayBox()
+    @State private var snapshotNote = ""
+    @State private var showUnlockConfirm = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
                     if let url = model.hlsURL {
-                        SampleBufferView(layer: box.displayLayer)
-                            .frame(height: 440)
-                            .clipShape(RoundedRectangle(cornerRadius: 20))
+                        ZStack(alignment: .topLeading) {
+                            SampleBufferView(layer: box.displayLayer)
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                Text(Self.clockText(context.date))
+                                    .font(.subheadline.monospaced().bold())
+                                    .foregroundStyle(.white)
+                                    .shadow(color: .black, radius: 3)
+                                    .padding(12)
+                            }
+                        }
+                        .frame(height: 440)
+                        .clipShape(RoundedRectangle(cornerRadius: 20))
                             .onAppear {
                                 box.onStall = { model.retryVideoOnce() }
                                 box.load(url: url, generation: model.hlsGeneration)
@@ -433,7 +486,7 @@ struct VideoView: View {
                     Button {
                         Task { await model.loadVideo() }
                     } label: {
-                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS，第五版自研解码）",
+                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS，自研解码）",
                               systemImage: "play.circle.fill")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -444,16 +497,42 @@ struct VideoView: View {
                     .disabled(!model.hasCredentials || model.loadingVideo)
 
                     if model.hlsURL != nil {
-                        Button {
-                            box.toggleMute()
-                        } label: {
-                            Label(box.isMuted ? "打开声音" : "静音",
-                                  systemImage: box.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                .font(.subheadline)
-                                .padding(.horizontal, 16).padding(.vertical, 8)
-                                .background(Color.white.opacity(0.10), in: Capsule())
+                        HStack(spacing: 12) {
+                            Button {
+                                box.toggleMute()
+                            } label: {
+                                Label(box.isMuted ? "打开声音" : "静音",
+                                      systemImage: box.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 14).padding(.vertical, 8)
+                                    .background(Color.white.opacity(0.10), in: Capsule())
+                            }
+                            Button {
+                                box.snapshotToPhotos { snapshotNote = $0 }
+                            } label: {
+                                Label("截图", systemImage: "camera.fill")
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 14).padding(.vertical, 8)
+                                    .background(Color.white.opacity(0.10), in: Capsule())
+                            }
+                            Spacer()
+                            Label(model.unlocking ? "开锁中…" : "长按开锁",
+                                  systemImage: "lock.open.fill")
+                                .font(.subheadline.bold()).foregroundStyle(.white)
+                                .padding(.horizontal, 16).padding(.vertical, 10)
+                                .background(Color.teal, in: Capsule())
+                                .onLongPressGesture(minimumDuration: 1.0) {
+                                    if !model.unlocking { showUnlockConfirm = true }
+                                }
                         }
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        if !snapshotNote.isEmpty {
+                            Text(snapshotNote).font(.footnote)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if !model.unlockMessage.isEmpty {
+                            Text(model.unlockMessage).font(.footnote)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
 
                     if !model.videoMessage.isEmpty {
@@ -507,7 +586,21 @@ struct VideoView: View {
             }
             .background(WarmBackground())
             .navigationTitle("视频猫眼")
+            .alert("确认远程开锁？", isPresented: $showUnlockConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("确认开锁", role: .destructive) {
+                    Task { await model.remoteUnlock() }
+                }
+            } message: {
+                Text("长按已触发。请确认门前是本人或可信的人，再点确认开锁。")
+            }
         }
+    }
+
+    static func clockText(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return fmt.string(from: date)
     }
 }
 
@@ -517,13 +610,12 @@ struct DiagView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        NavigationStack {
             ScrollView {
                 VStack(spacing: 12) {
                     Button {
                         Task { await model.runDiagnostics() }
                     } label: {
-                        Label(model.diagRunning ? "诊断中…" : "一键诊断（15 项）",
+                        Label(model.diagRunning ? "诊断中…" : "一键诊断（16 项）",
                               systemImage: "stethoscope")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -545,7 +637,6 @@ struct DiagView: View {
             }
             .background(WarmBackground())
             .navigationTitle("诊断")
-        }
     }
 }
 
@@ -607,6 +698,26 @@ struct SettingsView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    NavigationLink {
+                        DiagView()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "stethoscope").foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("一键诊断（16 项）").font(.headline)
+                                    .foregroundStyle(.primary)
+                                Text("接口通断与关锁来源探针").font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding()
+                        .glassCard(corner: 26)
+                    }
+                    .buttonStyle(.plain)
+
                     sectionCard(title: "外观", icon: "circle.lefthalf.filled") {
                         Picker("外观模式", selection: $appearanceMode) {
                             Text("跟随系统").tag("system")
@@ -700,7 +811,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第五版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第六版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {
