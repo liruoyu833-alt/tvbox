@@ -353,8 +353,9 @@ struct ContentView: View {
                     return
                 }
                 status = "已连接，加载列表中…"
-                client.action(1280, timeout: 1.5) { _ in }
-                loadTab(0)
+                client.action(1280, timeout: 3) { _ in
+                    DispatchQueue.main.async { loadTab(0) }
+                }
             }
         }
     }
@@ -373,7 +374,7 @@ struct ContentView: View {
         var proceeded = false
         client.listFiles(tab: t) { names in
             DispatchQueue.main.async {
-                files[t] = names; if let d = try? JSONEncoder().encode(files) { UserDefaults.standard.set(d, forKey: "cachedFiles") }
+                if !names.isEmpty { files[t] = names }; if !names.isEmpty, let d = try? JSONEncoder().encode(files) { UserDefaults.standard.set(d, forKey: "cachedFiles") }
                 status = "列表 \(t + 1)/3 共\(names.count)个"
                 if !proceeded { proceeded = true; loadTab(t + 1) }
             }
