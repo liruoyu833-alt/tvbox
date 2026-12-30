@@ -586,6 +586,85 @@ final class TuyaClient {
         diag += "\n头64 \(hex(bytes.prefix(64)))"
         diag += "\n尾32 \(hex(bytes.suffix(32)))"
         diag += "\n原始 SOI \(soiCount(bytes)) 个"
+
+        // 第二十六版：头字段解析。头64 实测：首字节 01，其后 u32 LE 字段
+        // [0,2,20,864,480,0,105,16,0,8000]（帧率20/宽864/高480/帧数105/
+        // 采样8000），即 1+10*4=41 字节容器头，41 起为加密帧数据。
+        // 以 41 为首选起点逐组合探针（先解前64KB，SOI在头/多SOI为命中，
+        // 再整段解），模式 CTR/CFB/OFB/CFB8/CBC/ECB/XOR，IV 多来源。
+        if bytes.count > 41, bytes[0] == 1 {
+            func u32le(_ o: Int) -> Int {
+                Int(bytes[o]) | Int(bytes[o+1]) << 8 | Int(bytes[o+2]) << 16 | Int(bytes[o+3]) << 24
+            }
+            let fields = (0..<10).map { u32le(1 + $0 * 4) }
+            diag += "\n容器头41字段 \(fields.map(String.init).joined(separator: ","))"
+            func eoiCount(_ b: [UInt8]) -> Int {
+                var n = 0; var i = 0
+                while i + 1 < b.count { if b[i] == 0xFF && b[i+1] == 0xD9 { n += 1; i += 2 } else { i += 1 } }
+                return n
+            }
+            func probeHit(_ d: Data) -> Bool {
+                let b = [UInt8](d)
+                if b.count > 8, Array(b[4..<8]) == [UInt8]("ftyp".utf8) { return true }
+                if b.count > 2, b[0] == 0xFF, b[1] == 0xD8 { return true }
+                return soiCount(b) >= 3 && eoiCount(b) >= 3
+            }
+            let keyList: [(String, Data)] = [
+                ("mediaKey", Data(mediaKey.utf8)), ("fileKey", Data(fileKey.utf8)),
+                ("mediaKey-MD5", Data(Insecure.MD5.hash(data: Data(mediaKey.utf8))))]
+            let ivList: [(String, Data)] = [
+                ("零IV", Data(count: 16)),
+                ("IV=mediaKey", Data(mediaKey.utf8).prefix(16)),
+                ("IV=fileKey", Data(fileKey.utf8).prefix(16)),
+                ("IV@1", data.subdata(in: 1..<17)),
+                ("IV@25", data.subdata(in: 25..<41))]
+            let streamModes: [(String, CCMode)] = [("CTR", CCMode(kCCModeCTR)),
+                ("CFB", CCMode(kCCModeCFB)), ("OFB", CCMode(kCCModeOFB)),
+                ("CFB8", CCMode(kCCModeCFB8))]
+            for start in [41, 40, 42, 44, 48, 56, 64] where bytes.count > start + 4096 {
+                let cipherAll = data.subdata(in: start..<bytes.count)
+                let probeLen = min(cipherAll.count, 65536)
+                let probe = cipherAll.prefix(probeLen)
+                for (kname, key) in keyList where [16, 24, 32].contains(key.count) {
+                    // XOR 重复密钥
+                    let kb = [UInt8](key)
+                    var xored = [UInt8](probe)
+                    for i in xored.indices { xored[i] ^= kb[i % kb.count] }
+                    if probeHit(Data(xored)) {
+                        var full = [UInt8](cipherAll)
+                        for i in full.indices { full[i] ^= kb[i % kb.count] }
+                        let plain = Data(full)
+                        diag += "\n命中 帧头\(start)·\(kname)·XOR SOI \(soiCount(full)) EOI \(eoiCount(full))"
+                        return (plain, "帧头\(start)·\(kname)·XOR", diag)
+                    }
+                    for (ivName, iv) in ivList where iv.count == 16 {
+                        for (mname, mode) in streamModes {
+                            guard let pp = aesStream(data: Data(probe), key: key, iv: iv, mode: mode),
+                                  probeHit(pp),
+                                  let plain = aesStream(data: cipherAll, key: key, iv: iv, mode: mode)
+                            else { continue }
+                            let pb = [UInt8](plain)
+                            diag += "\n命中 帧头\(start)·\(kname)·\(mname)·\(ivName) SOI \(soiCount(pb)) EOI \(eoiCount(pb)) 首帧长\(pb.firstIndex(of: 0xD9) ?? -1)"
+                            return (plain, "帧头\(start)·\(kname)·\(mname)·\(ivName)", diag)
+                        }
+                        // CBC/ECB（探针取整块）
+                        let probeTrim = Data(probe.prefix(probeLen / 16 * 16))
+                        let allTrim = Data(cipherAll.prefix(cipherAll.count / 16 * 16))
+                        for (mname, pp, full) in [
+                            ("CBC", aesCBC(data: probeTrim, key: key, iv: iv, pkcs7: false),
+                             aesCBC(data: allTrim, key: key, iv: iv, pkcs7: false)),
+                            ("ECB", aesECB(data: probeTrim, key: key, encrypt: false, pkcs7: false),
+                             aesECB(data: allTrim, key: key, encrypt: false, pkcs7: false))] {
+                            guard let pp, probeHit(pp), let plain = full else { continue }
+                            let pb = [UInt8](plain)
+                            diag += "\n命中 帧头\(start)·\(kname)·\(mname)·\(ivName) SOI \(soiCount(pb)) EOI \(eoiCount(pb))"
+                            return (plain, "帧头\(start)·\(kname)·\(mname)·\(ivName)", diag)
+                        }
+                    }
+                }
+            }
+            diag += "\n帧头41逐组合探针未命中"
+        }
         // 重复帧头模式：文件头 4 字节再次出现的偏移
         if bytes.count > 8 {
             let pat = Array(bytes[0..<4]); var hits: [Int] = []; var i = 4
