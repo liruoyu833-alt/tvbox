@@ -57,3 +57,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第十版 v2.8 打包触发 4（同一份最终代码抢机器，用户要求再提交两版）。
 - 第十一版 v2.9：第十版猫眼已出图（RTSP 无 uid Digest 第一招，亮度 68.9）。实时视频显示层顺时针 90° 旋转修正、容器竖屏 9:16、截图同步旋转；点画面全屏（竖屏铺满、点触退出、截图/长按开锁保留、3 分钟自动退出不恢复）。事件视频三路：相册 mediaPath（官方无分页/日期参数）+ open/alarm-logs media_infos.media_url 按时间匹配合并、相对地址拼 mediaBucket、详情竖屏解密播放；云存储 HLS 回放 callback 必填需公网回调仍断。诊断新增第 17 项事件视频探针。
 - 第十一版 v2.9 打包触发 2（同一份最终代码抢机器）。
+- 第十一版 v2.9 打包触发 3（同一份最终代码抢机器，用户要求再提交两版）。
