@@ -529,15 +529,9 @@ struct AlbumDetailView: View {
         final class Box { var images: [UIImage] = [] }
         let box = Box()
         var session: VTDecompressionSession? = nil
-        let callback: VTDecompressionOutputCallback = { refCon, _, status, _, imageBuffer, _, _ in
-            guard status == noErr, let imageBuffer, let refCon else { return }
-            let box = Unmanaged<Box>.fromOpaque(refCon).takeUnretainedValue()
-            let ci = CIImage(cvPixelBuffer: imageBuffer)
-            let ctx = CIContext()
-            if let cg = ctx.createCGImage(ci, from: ci.extent) {
-                box.images.append(UIImage(cgImage: cg))
-            }
-        }
+        // 新 SDK 的 DecodeFrame 必须带 completionHandler，帧在 handler 里收；
+        // record 回调留空避免重复收帧。
+        let callback: VTDecompressionOutputCallback = { _, _, _, _, _, _, _ in }
         var record = VTDecompressionOutputCallbackRecord(
             decompressionOutputCallback: callback,
             decompressionOutputRefCon: Unmanaged.passUnretained(box).toOpaque())
@@ -613,7 +607,14 @@ struct AlbumDetailView: View {
                 sampleSizeEntryCount: 1, sampleSizeArray: &size,
                 sampleBufferOut: &sample) == noErr, let sample else { continue }
             VTDecompressionSessionDecodeFrame(
-                session, sampleBuffer: sample, flags: [], infoFlagsOut: nil)
+                session, sampleBuffer: sample, flags: [], infoFlagsOut: nil,
+                completionHandler: { status, _, imageBuffer, _, _ in
+                    guard status == noErr, let imageBuffer else { return }
+                    let ci = CIImage(cvPixelBuffer: imageBuffer)
+                    if let cg = CIContext().createCGImage(ci, from: ci.extent) {
+                        box.images.append(UIImage(cgImage: cg))
+                    }
+                })
             if box.images.count >= 600 { break }
         }
         VTDecompressionSessionWaitForAsynchronousFrames(session)
