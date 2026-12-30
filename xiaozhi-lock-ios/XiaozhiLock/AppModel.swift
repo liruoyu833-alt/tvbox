@@ -801,7 +801,7 @@ final class AppModel: ObservableObject {
     // 官方核实（2026-12-30）：
     // ① albums-media 请求参数只有 device_id（无日期/分页/type），返回
     //    albumList[].mediaPath/mediaKey/mediaBucket + orderCode 套餐；
-    //    本锁实测 mediaPath 为空，只有封面。
+    //    旧事件 mediaPath 为空只有封面；2026-12-30 新事件已带视频。
     // ② open-logs/alarm-logs（v1.1，show_media_info=true）返回
     //    media_infos[].media_url（视频全路径）/media_key —— 第十一版解析
     //    并按时间与相册事件匹配合并，详情页解密播放。
@@ -907,6 +907,44 @@ final class AppModel: ObservableObject {
         } else {
             albumMessage = ""
         }
+    }
+
+    /// 第二十版：播放事件视频前重拉 albums-media，按时间+类型匹配
+    /// 同一事件，拿最新 mediaPath/mediaKey/mediaBucket（签名可能过期）。
+    func refreshAlbumVideo(for item: AlbumItem) async -> AlbumItem? {
+        guard let c = makeClient() else { return nil }
+        let r = await c.doorLockAlbums()
+        guard r.success, let dict = r.result as? [String: Any] else { return nil }
+        let arr = (dict["albumList"] as? [[String: Any]])
+            ?? (dict["album_list"] as? [[String: Any]]) ?? []
+        var best: AlbumItem? = nil
+        var bestDiff = Double.greatestFiniteMagnitude
+        for entry in arr {
+            var ts = (entry["uploadTime"] as? Double)
+                ?? (entry["upload_time"] as? Double) ?? 0
+            if ts > 10_000_000_000 { ts /= 1000 }
+            let mediaPath = (entry["mediaPath"] as? String)
+                ?? (entry["media_path"] as? String)
+                ?? (entry["mediaUrl"] as? String)
+                ?? (entry["media_url"] as? String) ?? ""
+            guard !mediaPath.isEmpty else { continue }
+            let diff = abs(ts - item.timestamp)
+            if diff < bestDiff {
+                bestDiff = diff
+                var fresh = item
+                fresh.mediaPath = mediaPath
+                fresh.mediaKey = (entry["mediaKey"] as? String)
+                    ?? (entry["media_key"] as? String) ?? item.mediaKey
+                fresh.mediaBucket = (entry["mediaBucket"] as? String)
+                    ?? (entry["media_bucket"] as? String)
+                    ?? (entry["bucket"] as? String) ?? item.mediaBucket
+                if let fu = (entry["fileUrl"] as? String) ?? (entry["file_url"] as? String),
+                   !fu.isEmpty { fresh.fileURL = fu }
+                best = fresh
+            }
+        }
+        // 时间差太远视为不是同一事件，不冒用
+        return bestDiff <= 600 ? best : nil
     }
 
     /// 第 17 项：事件视频结论（第十三版精简，只留一条）。

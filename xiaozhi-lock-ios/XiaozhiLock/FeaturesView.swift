@@ -271,6 +271,7 @@ struct AlbumCoverView: View {
 /// albums-media 字段（官方文档）：fileUrl/fileKey 封面图，mediaPath/mediaKey
 /// 事件视频，mediaBucket 仓库；影像 AES/CBC 文件头格式同封面解密。
 struct AlbumDetailView: View {
+    @EnvironmentObject var model: AppModel
     let item: AlbumItem
     @State private var image: UIImage? = nil
     @State private var player: AVPlayer? = nil
@@ -355,53 +356,106 @@ struct AlbumDetailView: View {
         }
     }
 
+    /// 第二十版：点播放先重拉 albums-media 拿最新 mediaPath/mediaKey
+    /// （签名地址可能过期），再逐个试候选 URL，哪个 HTTP 200 用哪个；
+    /// 非 200 不把错误页当密文解密，响应体打码显示便于定位。
     private func loadVideo() async {
         loadingVideo = true
         defer { loadingVideo = false }
-        note = ""
-        // mediaPath 可能是相对地址 + mediaBucket 仓库名（官方示例 bucket
-        // 形如 ty-cn-storage60-1254153901，文件在 *.cos.tuyacn.com 下）
-        var urlString = item.mediaPath
-        if !urlString.hasPrefix("http"), !item.mediaBucket.isEmpty {
-            let bucket = item.mediaBucket
-                .replacingOccurrences(of: "https://", with: "")
-                .replacingOccurrences(of: "http://", with: "")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let host = bucket.contains(".") ? bucket : "\(bucket).cos.tuyacn.com"
-            let path = urlString.hasPrefix("/") ? urlString : "/\(urlString)"
-            urlString = "https://\(host)\(path)"
+        note = "正在获取最新视频地址…"
+        var cur = item
+        if let fresh = await model.refreshAlbumVideo(for: item) {
+            cur = fresh
         }
-        guard urlString.hasPrefix("http"), let url = URL(string: urlString) else {
-            note = "视频地址不是完整 URL（mediaPath=\(String(item.mediaPath.prefix(40)))…，bucket=\(item.mediaBucket)），云 API 没给可直接下载的地址，截图发我定位。"
+        let candidates = Self.videoURLCandidates(cur)
+        guard !candidates.isEmpty else {
+            note = "视频地址拼不出完整 URL（mediaPath=\(String(cur.mediaPath.prefix(40)))…，bucket=\(cur.mediaBucket)），截图发我定位。"
             return
         }
-        guard let (data, response) = try? await URLSession.shared.data(from: url) else {
-            note = "视频下载失败（网络错误）"
+        var attempts: [String] = []
+        for (idx, url) in candidates.enumerated() {
+            let structure = "host=\(url.host ?? "?") 路径段=\(url.pathComponents.count - 1) query=\(url.query?.split(separator: "&").map { String($0.split(separator: "=").first ?? "") }.joined(separator: ",") ?? "无")"
+            guard let (data, response) = try? await URLSession.shared.data(from: url) else {
+                attempts.append("候选\(idx + 1) 网络错误（\(structure)）")
+                continue
+            }
+            let http = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard http == 200, data.count > 1024 else {
+                let body = Self.maskedSnippet(data)
+                attempts.append("候选\(idx + 1) HTTP \(http) \(data.count)字节（\(structure)）\(body.isEmpty ? "" : "：\(body)")")
+                continue
+            }
+            // 解密后校验文件头：mp4/mov 的 ftyp 在偏移 4
+            var plain = TuyaClient.decryptAlbumCover(data: data, fileKey: cur.mediaKey)
+            var how = "AES/CBC 解密"
+            if plain == nil || !Self.isVideoFile(plain!) {
+                if Self.isVideoFile(data) { plain = data; how = "未解密直读" }
+            }
+            guard let plain, Self.isVideoFile(plain) else {
+                let head = (plain ?? data).prefix(8).map { String(format: "%02x", $0) }.joined(separator: " ")
+                attempts.append("候选\(idx + 1) HTTP 200 \(data.count)字节但解密后不是视频文件（头 \(head)）")
+                continue
+            }
+            let ext = "mp4"
+            let file = FileManager.default.temporaryDirectory
+                .appendingPathComponent("album-\(Int(cur.timestamp)).\(ext)")
+            do {
+                try plain.write(to: file, options: .atomic)
+            } catch {
+                note = "视频落本地失败：\(error.localizedDescription)"
+                return
+            }
+            player = AVPlayer(url: file)
+            note = "视频已就绪（候选\(idx + 1)，\(how)，\(plain.count / 1024) KB）。"
             return
         }
-        let http = (response as? HTTPURLResponse)?.statusCode ?? 0
-        var plain = TuyaClient.decryptAlbumCover(data: data, fileKey: item.mediaKey)
-        var how = "AES/CBC 解密"
-        if plain == nil {
-            plain = data
-            how = "未解密直读"
-        }
-        guard let plain, plain.count > 1024 else {
-            note = "视频数据异常：HTTP \(http)，下载 \(data.count) 字节，解密后 \(plain?.count ?? 0) 字节"
-            return
-        }
-        let ext = plain.prefix(12).range(of: Data("ftyp".utf8)) != nil ? "mp4" : "mov"
-        let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent("album-\(Int(item.timestamp)).\(ext)")
-        do {
-            try plain.write(to: file, options: .atomic)
-        } catch {
-            note = "视频落本地失败：\(error.localizedDescription)"
-            return
-        }
-        player = AVPlayer(url: file)
-        note = "视频已就绪（\(how)，\(plain.count / 1024) KB），点播放；黑屏把这行截图。"
+        note = "事件视频下载失败：\n" + attempts.joined(separator: "\n")
     }
+
+    static func isVideoFile(_ d: Data) -> Bool {
+        d.count > 12 && d.subdata(in: 4..<8) == Data("ftyp".utf8)
+    }
+
+    /// 响应体前 200 字，长串（签名/路径段）打码。
+    static func maskedSnippet(_ data: Data) -> String {
+        guard let text = String(data: data.prefix(600), encoding: .utf8) else { return "" }
+        let masked = text.replacingOccurrences(
+            of: "[A-Za-z0-9+/=_-]{24,}", with: "•••", options: .regularExpression)
+        return String(masked.prefix(200))
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+
+    /// 候选 URL：原样完整地址优先；相对路径依次拼封面图域名（同仓库
+    /// 大概率同域）、bucket.cos.tuyacn.com、bucket 本身（带点时）、
+    /// bucket.cos.ap-shanghai.myqcloud.com。去重保序。
+    static func videoURLCandidates(_ item: AlbumItem) -> [URL] {
+        var out: [URL] = []
+        func add(_ str: String) {
+            if let u = URL(string: str), !out.contains(u) { out.append(u) }
+        }
+        let raw = item.mediaPath.trimmingCharacters(in: .whitespaces)
+        if raw.hasPrefix("http") { add(raw); return out }
+        let path = raw.hasPrefix("/") ? raw : "/\(raw)"
+        let bucket = item.mediaBucket
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var hosts: [String] = []
+        if let coverHost = URL(string: item.fileURL)?.host { hosts.append(coverHost) }
+        if bucket.contains(".") { hosts.append(bucket) }
+        if !bucket.isEmpty {
+            hosts.append("\(bucket).cos.tuyacn.com")
+            hosts.append("\(bucket).cos.ap-shanghai.myqcloud.com")
+        }
+        for h in hosts { add("https://\(h)\(path)") }
+        // 路径首段若已含 bucket 名，再试去掉首段的变体
+        if !bucket.isEmpty, path.hasPrefix("/\(bucket)/") {
+            let stripped = String(path.dropFirst(bucket.count + 1))
+            for h in hosts { add("https://\(h)\(stripped)") }
+        }
+        return out
+    }
+
 }
 
 // MARK: - 功能页（临时密码 / 成员 / 联动 / 锁设置）
