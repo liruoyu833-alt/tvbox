@@ -50,3 +50,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第八版 v2.6 打包触发 2（同一份最终代码抢机器）。
 - 第九版 v2.7：第八版 4 招全黑（wireless_awake 本锁 2008 不支持、带 uid 恒 115001、无 uid HLS 纯黑、RTSP DESCRIBE 401）——RTSP 改 Digest 鉴权（官方地址带 userinfo echo:密码，解析 WWW-Authenticate 重试 DESCRIBE/SETUP/PLAY，allocate 返回字段/地址结构打码诊断）；DP 探针只下发指令集列出且官方可写的视频 DP（video_request_realtime/doorbell 官方仅上报不下发）；allocate type 大写变体探针；全黑时诊断给结论与 SDK 下一步路线；相册方向改顺时针 90° 烘焙像素（180° 后人横躺头朝东）。
 - 第九版 v2.7 打包触发 2（同一份最终代码抢机器）。
+- 第九版 v2.7 编译修复后打包触发 2（同一份最终代码抢机器）。
