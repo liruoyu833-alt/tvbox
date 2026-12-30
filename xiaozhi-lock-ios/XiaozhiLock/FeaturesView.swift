@@ -87,8 +87,6 @@ struct RecordsView: View {
                 }
                 .buttonStyle(.plain)
             }
-            Text("封面/视频按官方 AES/CBC 格式解密，点开看大图和事件视频。免费 3 天视频/14 天图片是智能生活权益，云 API 未必全给。")
-                .font(.caption2).foregroundStyle(.secondary)
         }
     }
 
@@ -148,10 +146,6 @@ struct RecordsView: View {
                     .padding(10)
                     .glassCard(corner: 14)
                 }
-                Text(model.hasLockRecords
-                     ? "含关锁记录（来源见诊断第 16 项探针）。"
-                     : "涂鸦接口暂未返回关锁事件；诊断第 15/16 项探针可定位来源。")
-                    .font(.caption2).foregroundStyle(.secondary)
             }
         }
     }
@@ -179,8 +173,6 @@ struct RecordsView: View {
                             if !entry.detail.isEmpty {
                                 Text("详情：\(entry.detail)").foregroundStyle(.secondary)
                             }
-                            Text("门铃/告警事件来自 alarm-logs 接口，这条没带图片/视频。实时弹窗推送需要涂鸦消息订阅服务，暂未接入。")
-                                .font(.caption).foregroundStyle(.secondary)
                             Spacer()
                         }
                         .padding()
@@ -331,20 +323,11 @@ struct AlbumDetailView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .disabled(loadingVideo)
-                } else {
-                    Text("这条事件云 API 只给了封面图，没有事件视频（智能生活免费 3 天视频是其 App 权益）。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                if !item.mediaSource.isEmpty {
-                    Text("视频来源：\(item.mediaSource)")
-                        .font(.caption2).foregroundStyle(.secondary)
                 }
                 if !note.isEmpty {
                     Text(note).font(.footnote)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("画面方向按顺时针 \(item.angle)° 修正。")
-                    .font(.caption2).foregroundStyle(.secondary)
             }
             .padding()
         }
@@ -433,9 +416,6 @@ struct FeaturesView: View {
                            subtitle: "家庭场景列表与触发") { ScenesView() }
                     navRow(icon: "lock.shield.fill", title: "锁设置",
                            subtitle: "远程开锁开关与可下发 DP") { LockSettingsView() }
-                    Text("能加的都按涂鸦官方云 API 接入；接口未开放的项目在各自页面如实标注，不做假开关。")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding()
             }
@@ -509,9 +489,6 @@ struct TempPasswordView: View {
                     Text(note).font(.footnote)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("Wi-Fi 锁临时密码为 7 位。创建走官方 password-ticket 加密流程；列表不回显密码原文，创建时自己记好。")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding()
         }
@@ -608,8 +585,6 @@ struct AddTempPasswordView: View {
                                    displayedComponents: .hourAndMinute)
                         DatePicker("每天结束", selection: $dayEnd,
                                    displayedComponents: .hourAndMinute)
-                        Text("周期性是否被这把锁支持以创建结果为准。")
-                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 if !note.isEmpty {
@@ -692,9 +667,6 @@ struct MembersView: View {
                     .padding(12)
                     .glassCard(corner: 16)
                 }
-                Text("成员增删与指纹关联的云 API 未对本项目开放，这里只读列表；添加成员/关联指纹请在智能生活里操作。")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding()
         }
@@ -748,9 +720,6 @@ struct ScenesView: View {
                     Text(note).font(.footnote)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("只列手动场景并可触发；自动化（条件触发）不在此列，编辑请在智能生活里操作。")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding()
         }
@@ -811,8 +780,6 @@ struct LockSettingsView: View {
                                     .labelsHidden()
                             }
                         }
-                        Text("权限设置（仅管理员可用）、语音密码、手势密码、门铃短信电话通知：云 API 未开放时不在此显示假开关，见下方说明。")
-                            .font(.caption2).foregroundStyle(.secondary)
                     }
                     .padding()
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -834,8 +801,6 @@ struct LockSettingsView: View {
                                 Text(item.value).foregroundStyle(.secondary)
                             }
                         }
-                        Text("锁电机/门开合是状态量，只读显示，绝不下发指令。")
-                            .font(.caption2).foregroundStyle(.secondary)
                     }
                     .padding()
                     .frame(maxWidth: .infinity, alignment: .leading)

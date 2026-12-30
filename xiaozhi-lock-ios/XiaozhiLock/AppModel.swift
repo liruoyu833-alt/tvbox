@@ -98,7 +98,6 @@ final class AppModel: ObservableObject {
     @Published var isOnline: Bool? = nil
     @Published var dps: [(code: String, value: String)] = []
     @Published var openLogs: [OpenLogEntry] = []
-    @Published var hasLockRecords = false
     @Published var homeMessage: String = ""
     @Published var loadingHome = false
 
@@ -109,7 +108,6 @@ final class AppModel: ObservableObject {
     @Published var hlsGeneration: Int = 0
     @Published var videoMessage: String = ""
     @Published var videoDiag: [String] = []
-    @Published var supportsWebRTC: Bool? = nil
     @Published var loadingVideo = false
     private var videoAttempt = 0
     static let videoMaxAttempts = 3
@@ -253,7 +251,6 @@ final class AppModel: ObservableObject {
         }
         entries = Self.dedupeEntries(entries)
         openLogs = Array(entries.sorted { $0.timestamp > $1.timestamp }.prefix(30))
-        hasLockRecords = openLogs.contains { $0.kind == .lock || $0.kind == .doorClosed }
         homeMessage = messages.joined(separator: "\n")
     }
 
@@ -394,11 +391,7 @@ final class AppModel: ObservableObject {
         add("6. 告警记录", await c.alarmLogs(pageSize: 5))
         add("7. 远程开锁方式查询", await c.remoteUnlocks())
 
-        let webrtc = await c.webrtcConfigs()
-        if let r = webrtc.result as? [String: Any] {
-            supportsWebRTC = r["supports_webrtc"] as? Bool
-        }
-        add("8. WebRTC 配置", webrtc)
+        add("8. WebRTC 配置", await c.webrtcConfigs())
 
         let diagUID = await c.ensureUID()
         var hls = await c.allocateStream(type: "hls", withUID: true)
@@ -406,11 +399,6 @@ final class AppModel: ObservableObject {
         if !hls.success {
             let fallback = await c.allocateStream(type: "hls")
             if fallback.success { hls = fallback; hlsVariant = "无 uid（带 uid 失败后兜底）" }
-        }
-        if hls.success, let r = hls.result as? [String: Any],
-           let urlStr = r["url"] as? String {
-            hlsURL = URL(string: urlStr)
-            hlsGeneration += 1
         }
         items.append(DiagItem(name: "9. HLS 取流（\(hlsVariant)，uid \(diagUID.isEmpty ? "为空" : "已拿到")）",
                               state: hls.success ? .ok : .fail,
@@ -482,12 +470,12 @@ final class AppModel: ObservableObject {
         diagItems = items
     }
 
-    // MARK: - 视频（第十二版精简：只留 RTSP 无 uid Digest 一条路）
+    // MARK: - 视频（第十三版精简：只留 RTSP 无 uid Digest 一条路）
     //
     // 实测结论：HLS 无 uid 恒黑帧、带 uid 恒 115001、本锁无可下发唤醒 DP，
     // 只有 RTSP 无 uid Digest 能读画面（第十版亮度 68.9、第十一版招3 亮度
     // 70.5）。第十一版 bug：招3 已出图后旧的卡住/黑帧回调又触发招4，
-    // 把画面弄没。第十二版删掉其余招式，只做这一条：15 秒没解出帧就
+    // 把画面弄没。第十三版删掉其余招式，只做这一条：15 秒没解出帧就
     // 重新 allocate 重试（type 大小写交替，视为同一路），最多 3 次；
     // 一旦亮度确认出图立即锁定，绝不再重试/换招。
 
@@ -548,7 +536,7 @@ final class AppModel: ObservableObject {
             return
         }
         log("RTSP 取流：成功（\(url.scheme ?? "?")://\(url.host ?? "?"):\(url.port ?? -1)，Digest 鉴权）")
-        log("播放方式：RTSP/RTP 拉取+VT 硬解显示（第十二版，AAC 未播）")
+        log("播放方式：RTSP/RTP 拉取+VT 硬解显示（第十三版，AAC 未播）")
         hlsURL = url
         hlsGeneration += 1
         videoMessage = "已取到地址，解码中…"
@@ -881,17 +869,14 @@ final class AppModel: ObservableObject {
             }
         }
         albumItems = items
-        let withVideo = items.filter { !$0.mediaPath.isEmpty }.count
         if items.isEmpty {
             albumMessage = "相册暂无事件。"
-        } else if withVideo == 0 {
-            albumMessage = "这批事件云 API 只给了封面图，没有事件视频（智能生活里的免费 3 天视频是其 App 权益）。"
         } else {
             albumMessage = ""
         }
     }
 
-    /// 第 17 项：事件视频结论（第十二版精简，只留一条）。
+    /// 第 17 项：事件视频结论（第十三版精简，只留一条）。
     /// 第十一版探针已证实：相册 3 条带视频 0、open-logs 50 条媒体 0、
     /// alarm-logs 15 条带媒体 1 但无 media_url、云存储 timeline 片段 0，
     /// 云 API 拿不到事件视频。这里只复核相册带视频条数给结论。

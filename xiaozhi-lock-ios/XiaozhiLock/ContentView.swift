@@ -143,8 +143,6 @@ struct HomeView: View {
             .buttonStyle(.borderedProminent)
             .tint(.orange)
             .disabled(!model.hasCredentials || model.unlocking)
-            Text("官方免密开门接口，需二次确认，绝不自动开锁。指令受理不等于已开，以锁实际动作和开门记录为准。")
-                .font(.caption).foregroundStyle(.secondary)
             if !model.unlockMessage.isEmpty {
                 Text(model.unlockMessage).font(.footnote)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -193,10 +191,6 @@ struct HomeView: View {
                     }
                     Divider()
                 }
-                Text(model.hasLockRecords
-                     ? "开门来自开门记录接口，锁门/关门来自设备上报日志。"
-                     : "涂鸦接口未返回关锁事件，这里只显示开门；诊断页第 15/16 项探针可定位关锁来源。")
-                    .font(.caption2).foregroundStyle(.secondary)
             }
         }
         .padding()
@@ -255,7 +249,6 @@ final class DisplayBox: ObservableObject {
     private var blackNotified = false
     private var brightNotified = false
     private var rtspClient: RTSPClient? = nil
-    private var fetcher: LocalHLSServer? = nil
     private var demuxer: TSDemuxer? = nil
     private var fetchDiag: [String] = []
     private var timer: Timer? = nil
@@ -320,49 +313,27 @@ final class DisplayBox: ObservableObject {
         }
         self.demuxer = demuxer
 
-        fetcher?.stop()
         rtspClient?.stop()
         rtspClient = nil
-        if url.scheme == "rtsp" || url.scheme == "rtsps" {
-            let client = RTSPClient(url: url)
-            client.onDiag = { [weak self] line in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.fetchDiag.append(line)
-                    let rtspLines = self.fetchDiag.filter { $0.hasPrefix("RTSP") }
-                    if rtspLines.count > 8 {
-                        self.fetchDiag.removeAll { $0.hasPrefix("RTSP") }
-                        self.fetchDiag += rtspLines.suffix(8)
-                    }
-                    self.refreshDiag()
-                }
-            }
-            client.onAnnexB = { [weak demuxer] data, pts in
-                demuxer?.feedAnnexB(data, pts: pts)
-            }
-            rtspClient = client
-            client.start()
-            diag = ["显示层：RTSP 直连（第 \(generation) 次取流），VT 硬解，先静音"]
-            startTimer()
-            return
-        }
-        let fetcher = LocalHLSServer(upstream: url)
-        fetcher.onDiag = { [weak self] line in
+        let client = RTSPClient(url: url)
+        client.onDiag = { [weak self] line in
             Task { @MainActor in
                 guard let self else { return }
-                let prefix = String(line.prefix(4))
-                self.fetchDiag.removeAll { $0.hasPrefix(prefix) }
                 self.fetchDiag.append(line)
+                let rtspLines = self.fetchDiag.filter { $0.hasPrefix("RTSP") }
+                if rtspLines.count > 8 {
+                    self.fetchDiag.removeAll { $0.hasPrefix("RTSP") }
+                    self.fetchDiag += rtspLines.suffix(8)
+                }
                 self.refreshDiag()
             }
         }
-        fetcher.onSegment = { [weak demuxer] data in
-            demuxer?.feed(segment: data)
-            demuxer?.flushPending()
+        client.onAnnexB = { [weak demuxer] data, pts in
+            demuxer?.feedAnnexB(data, pts: pts)
         }
-        self.fetcher = fetcher
-        fetcher.startPollingOnly()
-        diag = ["显示层：已换新地址（第 \(generation) 次取流），VT 硬解，先静音"]
+        rtspClient = client
+        client.start()
+        diag = ["显示层：RTSP 直连（第 \(generation) 次取流），VT 硬解，先静音"]
         startTimer()
     }
 
@@ -627,8 +598,8 @@ final class DisplayBox: ObservableObject {
             lines.append("显示层错误：code \(err.code) \(err.localizedDescription)")
         }
         let dims = demuxer.dimensions.map { "\($0.0)x\($0.1)" } ?? "未知"
-        lines.append("解复用：分片 \(demuxer.segmentsFed)，PAT \(p.hasPAT ? "有" : "无")/PMT \(p.hasPMT ? "有" : "无")，视频 PES \(p.videoPES)，音频 PES \(p.audioPES)，关键帧 \(p.keyframes)，产帧 \(demuxer.framesProduced)")
-        lines.append("SPS/PPS：\(demuxer.spsPpsReady ? "已建格式描述 \(dims)" : "还没拿到")，同步占比 \(Int(p.syncRatio * 100))%")
+        lines.append("RTP 帧：视频帧 \(p.videoPES)，关键帧 \(p.keyframes)，产帧 \(demuxer.framesProduced)")
+        lines.append("SPS/PPS：\(demuxer.spsPpsReady ? "已建格式描述 \(dims)" : "还没拿到")")
         if let f = p.ptsFirst, let l = p.ptsLast {
             lines.append("视频 PTS：首 \(String(format: "%.2f", f)) 尾 \(String(format: "%.2f", l))（跨度 \(String(format: "%.2f", l - f)) 秒）")
         }
@@ -690,6 +661,7 @@ struct VideoView: View {
     @State private var snapshotNote = ""
     @State private var showUnlockConfirm = false
     @State private var showFullscreen = false
+    @State private var showDiag = false
 
     var body: some View {
         NavigationStack {
@@ -728,14 +700,13 @@ struct VideoView: View {
                                 if let u = model.hlsURL { box.load(url: u, generation: model.hlsGeneration) }
                             }
                     } else {
-                        VStack(spacing: 10) {
-                            LockIllustration()
-                                .frame(height: 260)
-                            Text("还没取到画面，点下面按钮取流").foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                        .glassCard()
+                        // 锁高 220 + 上下各 28 内边距 = 卡高 276，锁完整在卡内居中
+                        // （旧版卡片 16:9 只有约 204 高，锁 260 高顶边框压字）
+                        LockIllustration()
+                            .frame(height: 220)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 28)
+                            .glassCard()
                     }
 
                     Button {
@@ -796,46 +767,34 @@ struct VideoView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("播放诊断（可截图，已打码）", systemImage: "waveform.path.ecg")
-                            .font(.subheadline.bold())
-                        ForEach(Array(model.videoDiag.enumerated()), id: \.offset) { _, line in
-                            Text(line).font(.caption.monospaced())
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            withAnimation { showDiag.toggle() }
+                        } label: {
+                            HStack {
+                                Label("播放诊断", systemImage: "waveform.path.ecg")
+                                    .font(.subheadline.bold())
+                                Spacer()
+                                Image(systemName: showDiag ? "chevron.up" : "chevron.down")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
                         }
-                        ForEach(Array(box.diag.enumerated()), id: \.offset) { _, line in
-                            Text(line).font(.caption.monospaced())
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if model.videoDiag.isEmpty {
-                            Text("点上面按钮取流后这里显示取流与播放状态。")
-                                .font(.caption).foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                        if showDiag {
+                            ForEach(Array(model.videoDiag.enumerated()), id: \.offset) { _, line in
+                                Text(line).font(.caption.monospaced())
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            ForEach(Array(box.diag.enumerated()), id: \.offset) { _, line in
+                                Text(line).font(.caption.monospaced())
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
                     }
                     .padding()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .glassCard(corner: 18)
 
-                    if let supports = model.supportsWebRTC {
-                        Label(supports ? "WebRTC 配置：设备支持（supports_webrtc=true）"
-                                       : "WebRTC 配置：设备不支持（supports_webrtc=false）",
-                              systemImage: supports ? "checkmark.circle" : "xmark.circle")
-                            .font(.footnote)
-                            .foregroundStyle(supports ? .green : .red)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label("事件录像（云存储）", systemImage: "film.stack")
-                            .font(.headline)
-                        Text("事件在「记录-相册」点开看封面大图；云 API 只给封面图，事件视频拿不到（智能生活免费 3 天视频是其 App 权益）。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    .padding()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .glassCard(corner: 18)
-
-                    Text("对讲：WebRTC 已实测不支持（115029），双向对讲需另寻路线；先把猫眼画面看通。")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding()
             }
@@ -968,10 +927,6 @@ struct DiagView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .disabled(model.diagRunning)
-
-                    Text("逐项实测 token、设备详情、DP、开门/告警记录、开锁方式、WebRTC 配置与 HLS/RTSP 取流。返回 JSON 已打码，可直接截图。")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
 
                     ForEach(model.diagItems) { item in
                         DiagRow(item: item)
@@ -1155,7 +1110,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第十二版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第十三版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {
@@ -1168,8 +1123,6 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.bordered)
                         .tint(.red)
-                        Text("凭据只存在这台 iPhone 的 Keychain 里，不进代码、不进仓库、不要发到聊天。Access ID/Secret 在涂鸦开发者平台「小智门锁」项目概况的授权密钥里，Device ID 在设备列表里。")
-                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .padding()
