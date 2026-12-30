@@ -51,7 +51,7 @@ struct ContentView: View {
         .tint(.orange)
         .onChange(of: tab) { _, i in if i == 4 { loadConfig() } }
         .preferredColorScheme(darkMode ? .dark : .light)
-        .onAppear { refresh() }
+        .onAppear { if let d = UserDefaults.standard.data(forKey: "cachedFiles"), let f = try? JSONDecoder().decode([[String]].self, from: d), f.count == 3 { files = f }; refresh() }
         .sheet(item: $playing) { item in
             ZStack(alignment: .bottom) {
                 VideoPlayer(player: AVPlayer(url: item.url))
@@ -358,7 +358,7 @@ struct ContentView: View {
                     return
                 }
                 status = "已连接，加载列表中…"
-                client.action(1280, timeout: 3) { _ in
+                client.action(1280, timeout: 1.5) { _ in
                     DispatchQueue.main.async { loadTab(0) }
                 }
             }
@@ -378,7 +378,7 @@ struct ContentView: View {
         }
         client.listFiles(tab: t) { names in
             DispatchQueue.main.async {
-                files[t] = names
+                files[t] = names; if let d = try? JSONEncoder().encode(files) { UserDefaults.standard.set(d, forKey: "cachedFiles") }
                 status = "列表 \(t + 1)/3 共\(names.count)个 " + client.lastListRaw
                 loadTab(t + 1)
             }
@@ -456,8 +456,24 @@ struct ContentView: View {
             .appendingPathComponent(name.isEmpty ? "dvr.mp4" : name)
         try? FileManager.default.removeItem(at: dest)
         FileManager.default.createFile(atPath: dest.path, contents: nil)
-        let chunk = 4 * 1024 * 1024
-        func fetch(_ offset: Int, _ total: Int, _ retry: Int) {
+        let chunk = 2 * 1024 * 1024
+        let t0 = Date()
+        let lock = NSLock()
+        var doneBytes = 0
+        var totalBytes = 0
+        var failed = false
+        func report() {
+            lock.lock(); let d = doneBytes, t = totalBytes; lock.unlock()
+            let sec = max(0.1, Date().timeIntervalSince(t0))
+            let mbps = Double(d) / 1048576.0 / sec
+            DispatchQueue.main.async {
+                status = t > 0
+                    ? String(format: "下载中 %d%% · %.1f MB/s", d * 100 / t, mbps)
+                    : String(format: "下载中 · %.1f MB/s", mbps)
+            }
+        }
+        func fetchChunk(_ offset: Int, _ retry: Int,
+                        _ done: @escaping (Bool, Int) -> Void) {
             var req = URLRequest(url: url)
             req.setValue("bytes=\(offset)-\(offset + chunk - 1)",
                          forHTTPHeaderField: "Range")
@@ -467,41 +483,50 @@ struct ContentView: View {
                 guard let data, !data.isEmpty, error == nil,
                       http?.statusCode == 206 || http?.statusCode == 200 else {
                     if retry < 5 {
-                        DispatchQueue.main.async {
-                            status = "下载中断，自动重试 \(retry + 1)/5…"
-                        }
                         DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
-                            fetch(offset, total, retry + 1)
+                            fetchChunk(offset, retry + 1, done)
                         }
-                    } else {
-                        DispatchQueue.main.async {
-                            status = "下载失败："
-                                + (error?.localizedDescription ?? "无数据")
-                        }
-                    }
+                    } else { done(false, 0) }
                     return
                 }
                 if let h = try? FileHandle(forWritingTo: dest) {
-                    h.seekToEndOfFile(); h.write(data); try? h.close()
+                    h.seek(toFileOffset: UInt64(offset)); h.write(data)
+                    try? h.close()
                 }
-                var newTotal = total
+                var tot = 0
                 if let cr = http?.value(forHTTPHeaderField: "Content-Range"),
                    let t = cr.split(separator: "/").last,
-                   let n = Int(t) { newTotal = n }
-                let got = offset + data.count
-                if newTotal > 0 {
-                    DispatchQueue.main.async {
-                        status = "下载中 \(got * 100 / newTotal)%…"
-                    }
-                }
-                if data.count == chunk && (newTotal == 0 || got < newTotal) {
-                    fetch(got, newTotal, 0)
-                } else {
-                    finishSave(dest: dest, name: name)
-                }
+                   let n = Int(t) { tot = n }
+                lock.lock(); doneBytes += data.count
+                if tot > 0 { totalBytes = tot }; lock.unlock()
+                report()
+                done(true, tot)
             }.resume()
         }
-        fetch(0, 0, 0)
+        fetchChunk(0, 0) { ok, tot in
+            guard ok, tot > chunk else {
+                if ok { finishSave(dest: dest, name: name) }
+                else { DispatchQueue.main.async { status = "下载失败" } }
+                return
+            }
+            let offsets = Array(stride(from: chunk, to: tot, by: chunk))
+            let group = DispatchGroup()
+            let sem = DispatchSemaphore(value: 4)
+            for off in offsets {
+                group.enter()
+                DispatchQueue.global().async {
+                    sem.wait()
+                    fetchChunk(off, 0) { ok2, _ in
+                        if !ok2 { lock.lock(); failed = true; lock.unlock() }
+                        sem.signal(); group.leave()
+                    }
+                }
+            }
+            group.notify(queue: .main) {
+                status = failed ? "下载失败" : status
+                if !failed { finishSave(dest: dest, name: name) }
+            }
+        }
     }
 
     private func finishSave(dest: URL, name: String) {
@@ -549,7 +574,7 @@ extension View {
     @ViewBuilder
     func glassCard(corner: CGFloat = 24) -> some View {
         if #available(iOS 26.0, *) {
-            self.glassEffect(.regular,
+            self.glassEffect(.clear,
                              in: RoundedRectangle(cornerRadius: corner))
         } else {
             self.background(.ultraThinMaterial,
