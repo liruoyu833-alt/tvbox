@@ -19,6 +19,6 @@
     <string>UIInterfaceOrientationLandscapeLeft</string>
     <string>UIInterfaceOrientationLandscapeRight</string></array>
     <key>NSPhotoLibraryAddUsageDescription</key>
-    <string>把猫眼画面截图保存到相册</string>
+    <string>把猫眼截图、事件视频和封面图保存到相册</string>
 </dict>
 </plist>

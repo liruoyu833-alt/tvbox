@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AVKit
+import Photos
 
 // MARK: - 记录页（相册 / 日志 / 通知，对齐智能生活）
 
@@ -277,6 +278,8 @@ struct AlbumDetailView: View {
     @State private var player: AVPlayer? = nil
     @State private var note = ""
     @State private var loadingVideo = false
+    @State private var videoFile: URL? = nil
+    @State private var saving = false
 
     var body: some View {
         ScrollView {
@@ -327,6 +330,28 @@ struct AlbumDetailView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .disabled(loadingVideo)
+                }
+                HStack(spacing: 10) {
+                    if videoFile != nil {
+                        Button {
+                            Task { await saveVideoToPhotos() }
+                        } label: {
+                            Label("保存视频到相册", systemImage: "square.and.arrow.down")
+                                .frame(maxWidth: .infinity).padding(.vertical, 4)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(saving)
+                    }
+                    if image != nil {
+                        Button {
+                            saveImageToPhotos()
+                        } label: {
+                            Label("保存封面图", systemImage: "photo")
+                                .frame(maxWidth: .infinity).padding(.vertical, 4)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(saving)
+                    }
                 }
                 if !note.isEmpty {
                     Text(note).font(.footnote)
@@ -405,6 +430,7 @@ struct AlbumDetailView: View {
                 note = "视频落本地失败：\(error.localizedDescription)"
                 return
             }
+            videoFile = file
             player = AVPlayer(url: file)
             note = "视频已就绪（候选\(idx + 1)，\(how)，\(plain.count / 1024) KB）。"
             return
@@ -454,6 +480,108 @@ struct AlbumDetailView: View {
             for h in hosts { add("https://\(h)\(stripped)") }
         }
         return out
+    }
+
+    // MARK: 保存到系统相册（第二十版追加）
+
+    private func saveImageToPhotos() {
+        guard let image else { return }
+        saving = true
+        // image 已按 angle 顺时针旋转修正方向
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async {
+                    saving = false; note = "相册权限没开，去系统设置里允许"
+                }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            }) { ok, error in
+                DispatchQueue.main.async {
+                    saving = false
+                    note = ok ? "封面图已保存到相册"
+                        : "保存失败：\(error?.localizedDescription ?? "未知")"
+                }
+            }
+        }
+    }
+
+    private func saveVideoToPhotos() async {
+        guard let videoFile else { return }
+        saving = true
+        defer { saving = false }
+        note = "正在导出方向修正后的视频…"
+        // 先导出顺时针 90° 修正版，失败则存原文件并如实说明
+        var toSave = videoFile
+        var rotated = true
+        if let exported = await Self.exportRotated(videoFile, degrees: item.angle) {
+            toSave = exported
+        } else {
+            rotated = false
+        }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            note = "相册权限没开，去系统设置里允许"; return
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: toSave)
+            }
+            note = rotated ? "视频已保存到相册（方向已修正）"
+                           : "视频已保存到相册（方向修正导出失败，存的是原方向）"
+        } catch {
+            note = "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 把横躺视频导出为顺时针旋转后的竖屏文件（angle=90 时）。
+    static func exportRotated(_ url: URL, degrees: Int) async -> URL? {
+        let deg = ((degrees % 360) + 360) % 360
+        guard deg == 90 || deg == 270 else { return url }
+        let asset = AVURLAsset(url: url)
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let natural = try? await track.load(.naturalSize),
+              let duration = try? await asset.load(.duration)
+        else { return nil }
+        let comp = AVMutableComposition()
+        guard let compTrack = comp.addMutableTrack(
+            withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              (try? compTrack.insertTimeRange(
+                CMTimeRange(start: .zero, duration: duration),
+                of: track, at: .zero)) != nil
+        else { return nil }
+        if let audio = try? await asset.loadTracks(withMediaType: .audio).first,
+           let compAudio = comp.addMutableTrack(
+            withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            try? compAudio.insertTimeRange(
+                CMTimeRange(start: .zero, duration: duration), of: audio, at: .zero)
+        }
+        let instruction = AVMutableVideoCompositionInstruction()
+        instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
+        let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: compTrack)
+        // 顺时针 90°：先平移再旋转（与封面图 rotatedClockwise 同向）
+        let transform = deg == 90
+            ? CGAffineTransform(translationX: natural.height, y: 0)
+                .rotated(by: .pi / 2)
+            : CGAffineTransform(translationX: 0, y: natural.width)
+                .rotated(by: -.pi / 2)
+        layer.setTransform(transform, at: .zero)
+        instruction.layerInstructions = [layer]
+        let videoComp = AVMutableVideoComposition()
+        videoComp.instructions = [instruction]
+        videoComp.renderSize = CGSize(width: natural.height, height: natural.width)
+        videoComp.frameDuration = CMTime(value: 1, timescale: 30)
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("album-rotated-\(Int(Date().timeIntervalSince1970)).mp4")
+        guard let session = AVAssetExportSession(
+            asset: comp, presetName: AVAssetExportPresetHighestQuality)
+        else { return nil }
+        session.videoComposition = videoComp
+        session.outputURL = out
+        session.outputFileType = .mp4
+        await session.export()
+        return session.status == .completed ? out : nil
     }
 
 }
