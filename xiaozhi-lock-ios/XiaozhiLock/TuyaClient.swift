@@ -495,7 +495,72 @@ final class TuyaClient {
         return nil
     }
 
-    static func aesCBC(data: Data, key: Data, iv: Data) -> Data? {
+    /// 第二十四版：事件视频多变体解密探针。官方文档（门锁图像和视频）：
+    /// 影像 AES/CBC/PKCS5Padding，布局 4 占位+16 IV+44 占位+密文，
+    /// 密钥为字符串原文 getBytes()。第二十三版按此解 mediaKey 未命中，
+    /// 说明本锁 mediaKey 处理不同，逐变体试：密钥原文/hex/Base64/MD5/
+    /// 首尾16/封面 fileKey × CBC布局/CBC头IV/CBC零IV/ECB，含无填充。
+    static func mediaPlainCandidates(data: Data, mediaKey: String,
+                                     fileKey: String) -> [(name: String, plain: Data)] {
+        var keys: [(String, Data)] = []
+        func addKey(_ name: String, _ key: Data?) {
+            guard let key, [16, 24, 32].contains(key.count),
+                  !keys.contains(where: { $0.1 == key }) else { return }
+            keys.append((name, key))
+        }
+        let mk = mediaKey.trimmingCharacters(in: .whitespaces)
+        addKey("mediaKey原文", Data(mk.utf8))
+        if mk.count > 16 {
+            addKey("mediaKey首16", Data(mk.prefix(16).utf8))
+            addKey("mediaKey尾16", Data(mk.suffix(16).utf8))
+        }
+        addKey("mediaKey-hex", hexData(mk))
+        addKey("mediaKey-base64", Data(base64Encoded: mk))
+        addKey("mediaKey-MD5", Data(Insecure.MD5.hash(data: Data(mk.utf8))))
+        addKey("mediaKey-MD5hex首16",
+               Data(Insecure.MD5.hash(data: Data(mk.utf8))
+                   .map { String(format: "%02x", $0) }.joined().prefix(16).utf8))
+        addKey("fileKey原文", Data(fileKey.utf8))
+        addKey("fileKey-hex", hexData(fileKey))
+
+        var out: [(String, Data)] = [("未解密直读", data)]
+        let trimmed = data.prefix(data.count / 16 * 16)
+        for (kname, key) in keys {
+            var variants: [(String, Data?)] = []
+            if data.count > 64 {
+                let iv = data.subdata(in: 4..<20)
+                let cipher = data.subdata(in: 64..<data.count)
+                let cipherTrim = cipher.prefix(cipher.count / 16 * 16)
+                variants.append(("CBC官方布局", aesCBC(data: cipher, key: key, iv: iv)))
+                variants.append(("CBC官方布局无填充",
+                                 aesCBC(data: Data(cipherTrim), key: key, iv: iv, pkcs7: false)))
+            }
+            if data.count > 16 {
+                let iv = data.subdata(in: 0..<16)
+                let cipher = data.subdata(in: 16..<data.count)
+                let cipherTrim = cipher.prefix(cipher.count / 16 * 16)
+                variants.append(("CBC头IV", aesCBC(data: cipher, key: key, iv: iv)))
+                variants.append(("CBC头IV无填充",
+                                 aesCBC(data: Data(cipherTrim), key: key, iv: iv, pkcs7: false)))
+            }
+            variants.append(("CBC零IV", aesCBC(data: Data(trimmed), key: key,
+                                              iv: Data(count: 16))))
+            variants.append(("CBC零IV无填充", aesCBC(data: Data(trimmed), key: key,
+                                                    iv: Data(count: 16), pkcs7: false)))
+            variants.append(("ECB", aesECB(data: Data(trimmed), key: key,
+                                           encrypt: false, pkcs7: true)))
+            variants.append(("ECB无填充", aesECB(data: Data(trimmed), key: key,
+                                               encrypt: false, pkcs7: false)))
+            for (vname, plain) in variants {
+                if let plain, plain.count > 1024 {
+                    out.append(("\(kname)·\(vname)", plain))
+                }
+            }
+        }
+        return out
+    }
+
+    static func aesCBC(data: Data, key: Data, iv: Data, pkcs7: Bool = true) -> Data? {
         guard [16, 24, 32].contains(key.count), iv.count == 16,
               data.count % kCCBlockSizeAES128 == 0 else { return nil }
         var out = Data(count: data.count + kCCBlockSizeAES128)
@@ -505,7 +570,7 @@ final class TuyaClient {
                 iv.withUnsafeBytes { ivPtr in
                     out.withUnsafeMutableBytes { outPtr in
                         CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
-                                CCOptions(kCCOptionPKCS7Padding),
+                                CCOptions(pkcs7 ? kCCOptionPKCS7Padding : 0),
                                 keyPtr.baseAddress, key.count, ivPtr.baseAddress,
                                 inPtr.baseAddress, data.count,
                                 outPtr.baseAddress, data.count + kCCBlockSizeAES128,

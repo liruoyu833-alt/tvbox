@@ -422,10 +422,21 @@ struct AlbumDetailView: View {
             diag += "\n下载 \(data.count) 字节：\(Self.maskedSnippet(data))"
             return
         }
-        let decrypted = TuyaClient.decryptAlbumCover(data: data, fileKey: cur.mediaKey)
-        for (plain, how) in [(decrypted, "AES/CBC 解密"), (data, "未解密直读")] {
-            guard let plain else { continue }
-            if Self.isVideoFile(plain) {
+        // 第二十四版：多变体探针逐个试，命中即播；诊断标注命中变体。
+        let candidates = TuyaClient.mediaPlainCandidates(
+            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey)
+        var tried: [String] = []
+        for (how, rawPlain) in candidates {
+            // 偏移扫描：ftyp 不在标准位置时从 ftyp 前 4 字节截起
+            var plain = rawPlain
+            if !Self.isVideoFile(plain),
+               let range = plain.range(of: Data("ftyp".utf8),
+                                       in: 0..<min(plain.count, 8192)),
+               range.lowerBound >= 4 {
+                plain = plain.subdata(in: (range.lowerBound - 4)..<plain.count)
+            }
+            tried.append("\(how) 头 \(rawPlain.prefix(6).map { String(format: "%02x", $0) }.joined(separator: " "))")
+            if Self.isVideoFile(plain) || Self.isTSFile(plain) {
                 let file = FileManager.default.temporaryDirectory
                     .appendingPathComponent("album-\(Int(cur.timestamp)).mp4")
                 do { try plain.write(to: file, options: .atomic) } catch {
@@ -434,9 +445,11 @@ struct AlbumDetailView: View {
                 mjpegTask?.cancel(); mjpegFrames = []
                 videoFile = file; player = AVPlayer(url: file)
                 note = "视频已就绪（\(how)，\(plain.count / 1024) KB）。"
+                diag += "\n命中变体：\(how)"
                 return
             }
-            let frames = Self.mjpegFrames(plain)
+            let frames = plain.prefix(8192).range(of: Data([0xFF, 0xD8])) != nil
+                ? Self.mjpegFrames(plain) : []
             if frames.count > 1 {
                 player = nil; videoFile = nil
                 mjpegFrames = frames.map { $0.rotatedClockwise(degrees: cur.angle) }
@@ -454,11 +467,16 @@ struct AlbumDetailView: View {
             }
         }
         note = "事件视频解密后识别不出格式，暂时播不了。"
-        diag += "\n下载 \(data.count) 字节，解密 \(decrypted?.count ?? 0) 字节，头 \((decrypted ?? data).prefix(8).map { String(format: "%02x", $0) }.joined(separator: " "))"
+        diag += "\n下载 \(data.count) 字节，mediaKey 长 \(cur.mediaKey.count)，已试 \(candidates.count) 个变体：\n"
+            + tried.joined(separator: "\n")
     }
 
     static func isVideoFile(_ d: Data) -> Bool {
         d.count > 12 && d.subdata(in: 4..<8) == Data("ftyp".utf8)
+    }
+
+    static func isTSFile(_ d: Data) -> Bool {
+        d.count > 376 && d[0] == 0x47 && d[188] == 0x47 && d[376] == 0x47
     }
 
     /// MJPEG：按 JPEG SOI(FFD8)/EOI(FFD9) 切帧（容忍帧间填充）。
