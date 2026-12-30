@@ -66,3 +66,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 
 <!-- 第十三版 v3.1 打包触发2 -->
 <!-- 第十三版 v3.1 打包触发3 -->
+<!-- 第十三版 v3.1 打包触发4 -->
