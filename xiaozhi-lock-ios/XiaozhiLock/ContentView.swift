@@ -41,6 +41,7 @@ struct HomeView: View {
     @EnvironmentObject var model: AppModel
     @State private var showUnlockConfirm1 = false
     @State private var showUnlockConfirm2 = false
+    @State private var showDP = false
 
     var body: some View {
         NavigationStack {
@@ -216,12 +217,25 @@ struct HomeView: View {
 
     private var dpCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("设备状态 DP").font(.headline)
-            ForEach(model.dps, id: \.code) { dp in
+            Button {
+                withAnimation { showDP.toggle() }
+            } label: {
                 HStack {
-                    Text(dp.code).font(.footnote.monospaced())
+                    Text("设备状态 DP").font(.headline)
                     Spacer()
-                    Text(dp.value).font(.footnote).foregroundStyle(.secondary)
+                    Image(systemName: showDP ? "chevron.up" : "chevron.down")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if showDP {
+                ForEach(model.dps, id: \.code) { dp in
+                    HStack {
+                        Text(dp.code).font(.footnote.monospaced())
+                        Spacer()
+                        Text(dp.value).font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -746,7 +760,7 @@ struct VideoView: View {
                                   systemImage: "lock.open.fill")
                                 .font(.subheadline.bold()).foregroundStyle(.white)
                                 .padding(.horizontal, 16).padding(.vertical, 10)
-                                .background(Color.teal, in: Capsule())
+                                .background(Color(red: 0.07, green: 0.38, blue: 0.42), in: Capsule())
                                 .onLongPressGesture(minimumDuration: 1.0) {
                                     if !model.unlocking { showUnlockConfirm = true }
                                 }
@@ -882,7 +896,7 @@ struct FullscreenVideoView: View {
                           systemImage: "lock.open.fill")
                         .font(.subheadline.bold()).foregroundStyle(.white)
                         .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(Color.teal, in: Capsule())
+                        .background(Color(red: 0.07, green: 0.38, blue: 0.42), in: Capsule())
                         .onLongPressGesture(minimumDuration: 1.0) {
                             if !model.unlocking { showUnlockConfirm = true }
                         }
@@ -1110,7 +1124,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第十三版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第十四版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {

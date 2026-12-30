@@ -434,7 +434,7 @@ struct FeaturesView: View {
                 Image(systemName: icon)
                     .font(.title3).foregroundStyle(.white)
                     .frame(width: 46, height: 46)
-                    .background(Color.teal, in: Circle())
+                    .background(Color(red: 0.07, green: 0.38, blue: 0.42), in: Circle())
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.headline).foregroundStyle(.primary)
                     Text(subtitle).font(.caption).foregroundStyle(.secondary)
@@ -646,7 +646,7 @@ struct MembersView: View {
                 ForEach(model.members) { member in
                     HStack(spacing: 12) {
                         Image(systemName: "person.crop.circle.fill")
-                            .font(.largeTitle).foregroundStyle(.teal)
+                            .font(.largeTitle).foregroundStyle(Color(red: 0.10, green: 0.45, blue: 0.50))
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text(member.name).font(.subheadline.bold())
@@ -702,7 +702,7 @@ struct ScenesView: View {
                 ForEach(model.scenes) { scene in
                     HStack(spacing: 12) {
                         Image(systemName: "link.circle.fill")
-                            .font(.title2).foregroundStyle(.teal)
+                            .font(.title2).foregroundStyle(Color(red: 0.10, green: 0.45, blue: 0.50))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(scene.name).font(.subheadline.bold())
                             Text(scene.homeName).font(.caption)
@@ -711,7 +711,7 @@ struct ScenesView: View {
                         Spacer()
                         Button("触发") { triggerTarget = scene }
                             .buttonStyle(.borderedProminent)
-                            .tint(.teal)
+                            .tint(Color(red: 0.07, green: 0.38, blue: 0.42))
                     }
                     .padding(12)
                     .glassCard(corner: 16)
