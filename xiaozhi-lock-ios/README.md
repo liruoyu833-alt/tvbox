@@ -106,3 +106,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第三十二版 v5.0：载荷子结构深挖（明文子头/偏移解密/只加密首段/换位密钥/派生/RC4/3DES）。触发 1。
 - 第三十二版 v5.0 触发 2。
 - 第三十二版 v5.0 触发 3。
+- 第三十二版 v5.0 触发 4。
