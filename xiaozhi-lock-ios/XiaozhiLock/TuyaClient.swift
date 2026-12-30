@@ -801,7 +801,7 @@ final class TuyaClient {
         // 第三十版：密钥变体（AES-256 拼接/逆序/大小写/MD5hex32/SHA256）
         addKey("mediaKey×2", Data((mediaKey + mediaKey).utf8))
         addKey("fileKey×2", Data((fileKey + fileKey).utf8))
-        addKey("mediaKey逆序", Data(mediaKey.reversed().utf8))
+        addKey("mediaKey逆序", Data(String(mediaKey.reversed()).utf8))
         addKey("mediaKey大写", Data(mediaKey.uppercased().utf8))
         addKey("mediaKey小写", Data(mediaKey.lowercased().utf8))
         addKey("mediaKey-MD5hex32", Data(Insecure.MD5.hash(data: Data(mediaKey.utf8))
