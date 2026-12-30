@@ -98,3 +98,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第三十版 v4.8：帧结构定版（40起/24帧头/长@20/176帧），帧头字段全解析+IV偏移+部分加密+密钥变体。触发 13。
 - 第三十一版 v4.9：帧头16字节IV逐帧解密+AVCC长度前缀验证/转AnnexB，localKey进帧链，首帧明文头32诊断。触发 1。
 - 第三十一版 v4.9 触发 2。
+- 第三十一版 v4.9 触发 3。
