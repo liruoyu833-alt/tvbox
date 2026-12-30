@@ -1453,6 +1453,223 @@ final class TuyaClient {
         return (nil, "", diag)
     }
 
+    // MARK: 第三十四版 载荷子头明文组装
+    // 第三十三版实测：P 帧载荷 = 20 字节子头（时间戳递增/a2 01/序号）
+    // + 明文 Annex B（00 00 00 01 06 SEI pic_timing 计数 02/04/06/08
+    // + 00 00 00 01 01 9a slice）。即大部分明文，子头挡住组装；
+    // 帧0（类型1 关键帧）子头后 4a 48 f6 62… 无起始码，疑仅关键帧
+    // 头部加密。本版：①偏移 16/17/18/19/20/21/24 直接组装扫 Annex B；
+    // ②子头字段/类型分布/帧0 起始码位置诊断；③只解帧0（或全部帧）
+    // 头部 16..16384 字节、其余明文拼接，SPS/PPS/IDR 严格验证。
+
+    static func mediaSubheaderPlainParse(data: Data, mediaKey: String,
+                                         fileKey: String,
+                                         extraKeys: [(name: String, value: String)] = [])
+        -> (plain: Data?, how: String, diag: String) {
+        let bytes = [UInt8](data)
+        func u32le(_ o: Int) -> Int {
+            guard o >= 0, o + 4 <= bytes.count else { return -1 }
+            return Int(UInt32(bytes[o]) | UInt32(bytes[o + 1]) << 8
+                       | UInt32(bytes[o + 2]) << 16 | UInt32(bytes[o + 3]) << 24)
+        }
+        var frames: [(head: Int, type: Int, payload: Int, len: Int)] = []
+        var pos = 40
+        while pos + 24 <= bytes.count, frames.count < 2000 {
+            let len = u32le(pos + 20)
+            guard len >= 16, len <= 2_000_000,
+                  pos + 24 + len <= bytes.count else { break }
+            frames.append((pos, u32le(pos + 16), pos + 24, len))
+            pos += 24 + len
+        }
+        var diag = "子头明文：帧 \(frames.count) 尾余 \(bytes.count - pos)"
+        guard frames.count >= 10, let first = frames.first else {
+            return (nil, "", diag + "\n帧链不成立，跳过")
+        }
+        var typeCount: [Int: Int] = [:]
+        for f in frames { typeCount[f.type, default: 0] += 1 }
+        diag += " 类型分布 "
+            + typeCount.sorted { $0.key < $1.key }
+                .map { "\($0.key):\($0.value)" }.joined(separator: " ")
+        // 子头 20 字节 = 5×u32le（时间戳/a2 01/序号/0/0）
+        for (i, f) in frames.prefix(5).enumerated() {
+            let fields = (0..<5).map { u32le(f.payload + $0 * 4) }
+            diag += "\n帧\(i)子头u32le \(fields.map(String.init).joined(separator: ","))"
+        }
+        // 帧0 载荷内起始码位置（前 10 个）+ 其后 NAL 类型
+        var scPos: [String] = []
+        var i = 0
+        while i + 4 < first.len, scPos.count < 10 {
+            let o = first.payload + i
+            if bytes[o] == 0, bytes[o + 1] == 0, bytes[o + 2] == 0,
+               bytes[o + 3] == 1 {
+                scPos.append("@\(i)型\(bytes[o + 4] & 0x1F)")
+                i += 4
+            } else { i += 1 }
+        }
+        diag += "\n帧0起始码 \(scPos.isEmpty ? "无" : scPos.joined(separator: " "))"
+
+        func nalCounts(_ d: Data) -> (sps: Int, pps: Int, idr: Int,
+                                      sei: Int, slice: Int, total: Int) {
+            var sps = 0, pps = 0, idr = 0, sei = 0, slice = 0
+            let nals = TSDemuxer.splitNALs(d)
+            for nal in nals {
+                guard let h = nal.first, h & 0x80 == 0 else { continue }
+                switch h & 0x1F {
+                case 7: sps += 1
+                case 8: pps += 1
+                case 5: idr += 1
+                case 6: sei += 1
+                case 1: slice += 1
+                default: break
+                }
+            }
+            return (sps, pps, idr, sei, slice, nals.count)
+        }
+        func assemble(offset: Int, insertStartCode: Bool,
+                      frame0Head: Data? = nil) -> Data {
+            var out = Data()
+            out.reserveCapacity(min(data.count, 8_000_000))
+            for (idx, f) in frames.enumerated() {
+                guard f.len > offset else { continue }
+                if insertStartCode { out.append(contentsOf: [0, 0, 0, 1]) }
+                if idx == 0, let head = frame0Head {
+                    out.append(head)
+                    let rest = f.payload + offset + head.count
+                    if rest < f.payload + f.len {
+                        out.append(data.subdata(in: rest..<(f.payload + f.len)))
+                    }
+                } else {
+                    out.append(data.subdata(
+                        in: (f.payload + offset)..<(f.payload + f.len)))
+                }
+                if out.count > 8_000_000 { break }
+            }
+            return out
+        }
+        // ① 偏移直接组装（明文假设）
+        for offset in [20, 17, 18, 19, 16, 21, 24, 0] {
+            for insert in [false, true] {
+                let plain = assemble(offset: offset, insertStartCode: insert)
+                let c = nalCounts(plain)
+                if offset == 20 || c.sps > 0 || c.idr > 0 {
+                    diag += "\n组装偏移\(offset)\(insert ? "+起始码" : "")"
+                        + " SPS\(c.sps) PPS\(c.pps) IDR\(c.idr)"
+                        + " SEI\(c.sei) slice\(c.slice) 共\(c.total)"
+                }
+                if let h = h264Info(plain) {
+                    let how = "子头明文·偏移\(offset)\(insert ? "·补起始码" : "")"
+                    diag += "\n严格命中 \(how) H.264 \(h.width)×\(h.height) IDR\(h.idrCount)"
+                    return (plain, how, diag)
+                }
+            }
+        }
+        // ③ 只解帧0 头部、其余明文拼接
+        let mk = Data(mediaKey.utf8), fk = Data(fileKey.utf8)
+        var localKey = Data()
+        for e in extraKeys where e.name.contains("localKey") {
+            localKey = Data(e.value.trimmingCharacters(in: .whitespaces).utf8)
+        }
+        var keys: [(String, Data)] = []
+        func addKey(_ name: String, _ key: Data) {
+            guard [16, 24, 32].contains(key.count),
+                  !keys.contains(where: { $0.1 == key }) else { return }
+            keys.append((name, key))
+        }
+        addKey("mediaKey", mk); addKey("fileKey", fk)
+        addKey("localKey", localKey)
+        addKey("mediaKey-MD5", Data(Insecure.MD5.hash(data: mk)))
+        addKey("fileKey-MD5", Data(Insecure.MD5.hash(data: fk)))
+        if !localKey.isEmpty {
+            addKey("localKey-MD5", Data(Insecure.MD5.hash(data: localKey)))
+        }
+        let frame0IV = data.subdata(in: first.head..<(first.head + 16))
+        let ivs: [(String, Data)] = [("帧头前16", frame0IV),
+                                     ("零IV", Data(count: 16)),
+                                     ("mediaKey", Data(mk.prefix(16))),
+                                     ("载荷首16", data.subdata(
+                                        in: first.payload..<(first.payload + 16)))]
+        // 解密后头部是否出现 SPS/PPS/IDR 起始码（探针关，防组装爆炸）
+        func headHasParamOrIDR(_ d: Data) -> Bool {
+            let b = [UInt8](d)
+            guard b.count > 5 else { return false }
+            for j in 0..<(b.count - 4) {
+                if b[j] == 0, b[j + 1] == 0, b[j + 2] == 0, b[j + 3] == 1,
+                   [5, 7, 8].contains(Int(b[j + 4] & 0x1F)),
+                   b[j + 4] & 0x80 == 0 { return true }
+                if b[j] == 0, b[j + 1] == 0, b[j + 2] == 1,
+                   [5, 7, 8].contains(Int(b[j + 3] & 0x1F)),
+                   b[j + 3] & 0x80 == 0 { return true }
+            }
+            // 头部直接以 SPS/PPS/IDR NAL 开头（起始码在子头零串里）
+            return [5, 7, 8].contains(Int(b[0] & 0x1F)) && b[0] & 0x80 == 0
+                && (b[0] & 0x60) != 0
+        }
+        var tried = 0, assemblies = 0
+        for offset in [20, 16, 24, 0] {
+            for headLen in [16, 32, 48, 64, 96, 128, 192, 256, 384, 512,
+                            768, 1024, 2048, 4096, 8192, 16384] {
+                guard first.len > offset + headLen else { continue }
+                let cipher = data.subdata(
+                    in: (first.payload + offset)..<(first.payload + offset + headLen))
+                for (kname, key) in keys {
+                    for (ivName, iv) in ivs {
+                        for mode in ["CBC", "CTR", "CFB", "OFB", "ECB",
+                                     "XOR", "RC4"] {
+                            tried += 1
+                            let plainHead: Data?
+                            switch mode {
+                            case "CBC":
+                                plainHead = aesCBC(
+                                    data: Data(cipher.prefix(headLen / 16 * 16)),
+                                    key: key, iv: iv, pkcs7: false)
+                            case "ECB":
+                                if ivName != "零IV" { continue }
+                                plainHead = aesECB(
+                                    data: Data(cipher.prefix(headLen / 16 * 16)),
+                                    key: key, encrypt: false, pkcs7: false)
+                            case "CTR", "CFB", "OFB":
+                                let code: CCMode = mode == "CTR"
+                                    ? CCMode(kCCModeCTR)
+                                    : mode == "CFB" ? CCMode(kCCModeCFB)
+                                    : CCMode(kCCModeOFB)
+                                plainHead = aesStream(data: cipher, key: key,
+                                                      iv: iv, mode: code)
+                            case "XOR":
+                                if ivName != "零IV" { continue }
+                                let kb = [UInt8](key)
+                                var b = [UInt8](cipher)
+                                for j in b.indices { b[j] ^= kb[j % kb.count] }
+                                plainHead = Data(b)
+                            default:
+                                if ivName != "零IV" { continue }
+                                plainHead = rc4(data: cipher, key: key)
+                            }
+                            guard let plainHead,
+                                  headHasParamOrIDR(plainHead) else { continue }
+                            assemblies += 1
+                            if assemblies > 24 { continue }
+                            for insert in [false, true] {
+                                let plain = assemble(offset: offset,
+                                                     insertStartCode: insert,
+                                                     frame0Head: plainHead)
+                                guard let h = h264Info(plain) else { continue }
+                                let how = "子头明文·帧0解首\(headLen)·\(kname)"
+                                    + "·\(mode)·IV=\(ivName)·偏移\(offset)"
+                                    + (insert ? "·补起始码" : "")
+                                diag += "\n严格命中 \(how) H.264 "
+                                    + "\(h.width)×\(h.height) IDR\(h.idrCount)"
+                                return (plain, how, diag)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        diag += "\n子头明文结论：组装/帧0解首\(tried)组合未命中"
+            + "（组装验证 \(assemblies) 次）"
+        return (nil, "", diag)
+    }
+
     static func rc4(data: Data, key: Data) -> Data? {
         guard !key.isEmpty else { return nil }
         var s = [UInt8](0...255)

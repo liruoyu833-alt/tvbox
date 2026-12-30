@@ -445,6 +445,17 @@ struct AlbumDetailView: View {
         let probe = await Task.detached(priority: .userInitiated) {
             () -> (diag: String, candidates: [(name: String, plain: Data)]) in
             var d = ""
+            // 第三十四版：子头明文组装先跑（P 帧已见明文 SEI/slice），
+            // 命中就跳过数千组合的重探针。
+            let sub = TuyaClient.mediaSubheaderPlainParse(
+                data: data, mediaKey: mediaKey, fileKey: fileKey,
+                extraKeys: extraKeys)
+            d += "\n" + sub.diag
+            var cands: [(name: String, plain: Data)] = []
+            if let plain = sub.plain {
+                cands.append((name: sub.how, plain: plain))
+                return (d, cands)
+            }
             let container = TuyaClient.mediaContainerParse(
                 data: data, mediaKey: mediaKey, fileKey: fileKey,
                 extraKeys: extraKeys)
@@ -457,7 +468,6 @@ struct AlbumDetailView: View {
                 data: data, mediaKey: mediaKey, fileKey: fileKey,
                 extraKeys: extraKeys)
             d += "\n" + deep.diag
-            var cands: [(name: String, plain: Data)] = []
             if let plain = deep.plain {
                 cands.append((name: deep.how, plain: plain))
             }
