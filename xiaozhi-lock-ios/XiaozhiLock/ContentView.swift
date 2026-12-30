@@ -699,6 +699,9 @@ struct VideoView: View {
     @State private var showUnlockConfirm = false
     @State private var showFullscreen = false
     @State private var showDiag = false
+    // 第二十三版：占位/出图共用同一 frame 常量，外框严格同宽同高
+    static let cardWidth: CGFloat = 320
+    static let cardHeight: CGFloat = 320 * 16.0 / 9.0  // 568.9
 
     var body: some View {
         NavigationStack {
@@ -715,8 +718,7 @@ struct VideoView: View {
                                     .padding(12)
                             }
                         }
-                        .aspectRatio(9.0 / 16.0, contentMode: .fit)
-                        .frame(maxWidth: 320)
+                        .frame(width: Self.cardWidth, height: Self.cardHeight)
                         .clipShape(RoundedRectangle(cornerRadius: 18))
                         // 第二十一版：画面嵌进毛玻璃卡，与背景融合不突兀
                         .padding(6)
@@ -740,12 +742,14 @@ struct VideoView: View {
                                 if let u = model.hlsURL { box.load(url: u, generation: model.hlsGeneration) }
                             }
                     } else {
-                        // 第二十二版：占位与出图后同为 9:16、同宽 320，
-                        // 同样 6pt 玻璃内边距，出图不跳版。
-                        LockIllustration()
-                            .frame(height: 380)
-                            .frame(maxWidth: 320)
-                            .aspectRatio(9.0 / 16.0, contentMode: .fit)
+                        // 第二十三版：与出图状态同一 frame（320×568.9），
+                        // 锁图在框内居中缩放，外框不跳。
+                        ZStack {
+                            Color.clear
+                            LockIllustration()
+                                .frame(height: 500)
+                        }
+                        .frame(width: Self.cardWidth, height: Self.cardHeight)
                             .padding(6)
                             .frame(maxWidth: .infinity)
                             .glassCard(corner: 28)
@@ -1160,7 +1164,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第二十二版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第二十三版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {

@@ -959,7 +959,7 @@ final class AppModel: ObservableObject {
         return bestDiff <= 600 ? best : nil
     }
 
-    /// 第二十二版：官方 door-lock/media/url 换签名 media_url。
+    /// 第二十三版：官方 door-lock/media/url 换签名 media_url。
     /// bucket/file_path 相册未必直给，从封面 URL 推导候选逐个试；
     /// 成功返回签名地址，失败返回逐候选错误码（界面折叠显示）。
     func signedAlbumVideoURL(for item: AlbumItem) async -> (url: URL?, diag: String) {
@@ -978,22 +978,32 @@ final class AppModel: ObservableObject {
         if buckets.isEmpty { buckets = [item.mediaBucket] }
         if paths.isEmpty { paths = [item.mediaPath] }
         var lines: [String] = []
-        for bucket in buckets {
-            for path in paths {
-                let r = await c.doorLockMediaURL(
-                    bucket: bucket, filePath: path,
-                    mediaBucket: item.mediaBucket, mediaPath: item.mediaPath)
-                if r.success, let d = r.result as? [String: Any] {
-                    let raw = (d["media_url"] as? String)
-                        ?? (d["mediaUrl"] as? String) ?? ""
-                    if let u = URL(string: raw), raw.hasPrefix("http") {
-                        return (u, "官方签名地址已获取（host=\(u.host ?? "?")，query=\(u.query == nil ? "无" : "有")）")
+        // 第二十三版：1004 是签名拼法问题，逐拼法试；首选线上编码/签名原始值
+        // （服务端按解码后 query 验签）。某拼法返回非 1004 即签名已过，不再换拼法。
+        let styles: [TuyaClient.QuerySignStyle] =
+            [.encodedWireRawSign, .rawWireRawSign, .encodedWireEncodedSign]
+        for style in styles {
+            var signPassed = false
+            for bucket in buckets {
+                for path in paths {
+                    let r = await c.doorLockMediaURL(
+                        bucket: bucket, filePath: path,
+                        mediaBucket: item.mediaBucket, mediaPath: item.mediaPath,
+                        style: style)
+                    if r.code != 1004 { signPassed = true }
+                    if r.success, let d = r.result as? [String: Any] {
+                        let raw = (d["media_url"] as? String)
+                            ?? (d["mediaUrl"] as? String) ?? ""
+                        if let u = URL(string: raw), raw.hasPrefix("http") {
+                            return (u, "官方签名地址已获取（拼法=\(style.label)，host=\(u.host ?? "?")，query=\(u.query == nil ? "无" : "有")）")
+                        }
+                        lines.append("[\(style.label)] bucket=\(bucket) path段=\(path.split(separator: "/").count)：成功但无 media_url，字段=\(d.keys.sorted().joined(separator: ","))")
+                    } else {
+                        lines.append("[\(style.label)] bucket=\(bucket) path段=\(path.split(separator: "/").count)：\(r.summaryLine)")
                     }
-                    lines.append("bucket=\(bucket) path段=\(path.split(separator: "/").count)：成功但无 media_url，字段=\(d.keys.sorted().joined(separator: ","))")
-                } else {
-                    lines.append("bucket=\(bucket) path段=\(path.split(separator: "/").count)：\(r.summaryLine)")
                 }
             }
+            if signPassed { break }
         }
         return (nil, lines.joined(separator: "\n"))
     }

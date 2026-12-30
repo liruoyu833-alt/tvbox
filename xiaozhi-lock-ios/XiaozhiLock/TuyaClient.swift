@@ -60,23 +60,52 @@ final class TuyaClient {
 
     // MARK: - 通用请求
 
+    /// query 拼法。涂鸦服务端按解码后的 query 验签（逗号实测同理）：
+    /// 线上可百分号编码，但 stringToSign 里必须放原始值，%2F 进签名必 1004。
+    enum QuerySignStyle {
+        case rawWireRawSign          // 既有接口：线上原始、签名原始
+        case encodedWireRawSign      // 第二十三版首选：线上编码、签名原始
+        case encodedWireEncodedSign  // 旧拼法兜底
+        var label: String {
+            switch self {
+            case .rawWireRawSign: return "线上原始/签名原始"
+            case .encodedWireRawSign: return "线上编码/签名原始"
+            case .encodedWireEncodedSign: return "线上编码/签名编码"
+            }
+        }
+    }
+
     func request(method: String, path: String, query: [String: String] = [:],
                  body: [String: Any]? = nil, useToken: Bool = true,
-                 encodeQuery: Bool = false) async -> APIResult {
+                 querySignStyle: QuerySignStyle = .rawWireRawSign) async -> APIResult {
         if useToken {
             let tokenResult = await ensureToken()
             if !tokenResult.success { return tokenResult }
         }
         var pathWithQuery = path
+        var signPathWithQuery = path
         if !query.isEmpty {
-            let qs = query.keys.sorted().map { key in
-                let value = query[key] ?? ""
-                let shown = encodeQuery
-                    ? (value.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? value)
-                    : value
-                return "\(key)=\(shown)"
-            }.joined(separator: "&")
-            pathWithQuery += "?" + qs
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+            func qs(encoded: Bool) -> String {
+                query.keys.sorted().map { key in
+                    let value = query[key] ?? ""
+                    let shown = encoded
+                        ? (value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value)
+                        : value
+                    return "\(key)=\(shown)"
+                }.joined(separator: "&")
+            }
+            switch querySignStyle {
+            case .rawWireRawSign:
+                pathWithQuery += "?" + qs(encoded: false)
+                signPathWithQuery = pathWithQuery
+            case .encodedWireRawSign:
+                pathWithQuery += "?" + qs(encoded: true)
+                signPathWithQuery += "?" + qs(encoded: false)
+            case .encodedWireEncodedSign:
+                pathWithQuery += "?" + qs(encoded: true)
+                signPathWithQuery = pathWithQuery
+            }
         }
         guard let url = URL(string: Self.baseURL + pathWithQuery) else {
             return APIResult(success: false, code: nil, msg: "URL 无效", result: nil, raw: [:], httpStatus: 0)
@@ -90,7 +119,7 @@ final class TuyaClient {
         req.httpMethod = method
         req.timeoutInterval = 20
         req.setValue(accessID, forHTTPHeaderField: "client_id")
-        req.setValue(sign(method: method, pathWithQuery: pathWithQuery, body: bodyData, useToken: useToken, t: t),
+        req.setValue(sign(method: method, pathWithQuery: signPathWithQuery, body: bodyData, useToken: useToken, t: t),
                      forHTTPHeaderField: "sign")
         req.setValue("HMAC-SHA256", forHTTPHeaderField: "sign_method")
         req.setValue(t, forHTTPHeaderField: "t")
@@ -237,13 +266,14 @@ final class TuyaClient {
     /// 官方签名媒体地址：裸 mediaPath 无签名直下 COS 必 403，
     /// 须先经此接口换 media_url（归档文档 door-lock/media/url）。
     func doorLockMediaURL(bucket: String, filePath: String,
-                          mediaBucket: String, mediaPath: String) async -> APIResult {
+                          mediaBucket: String, mediaPath: String,
+                          style: QuerySignStyle = .encodedWireRawSign) async -> APIResult {
         await request(method: "GET",
                       path: "/v1.0/devices/\(deviceID)/door-lock/media/url",
                       query: ["bucket": bucket, "file_path": filePath,
                               "media_bucket": mediaBucket,
                               "media_path": mediaPath],
-                      encodeQuery: true)
+                      querySignStyle: style)
     }
 
     /// 确保拿到 uid（token 接口 result.uid）。为空时强制刷新 token 再取。
