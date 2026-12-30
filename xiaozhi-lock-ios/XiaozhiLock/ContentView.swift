@@ -8,6 +8,11 @@ import VideoToolbox
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @AppStorage("appearanceMode") private var appearanceMode = "system"
+    // 第十八版启动遮罩：第十七版加启动屏底色后打开仍闪一下。首帧闪烁推测来自
+    // 玻璃材质/径向光晕/底栏首帧渲染与启动屏纯色之间的跳变。根层盖一层与主题
+    // 背景完全相同的 WarmBackground，首帧稳定后淡出，把跳变盖住。
+    @State private var launchCoverOpacity = 1.0
+    @State private var launchDone = false
 
     private var colorScheme: ColorScheme? {
         switch appearanceMode {
@@ -20,20 +25,37 @@ struct ContentView: View {
     var body: some View {
         // 第十六版：TabView 自带不透明底，根层背景会被挡住（第十五版整页纯黑）。
         // 改每页用 .themedBackground() 自带主题背景，全屏几何一致，push 不闪。
-        TabView {
-            HomeView()
-                .tabItem { Label("门锁", systemImage: "lock.fill") }
-            VideoView()
-                .tabItem { Label("视频", systemImage: "video.fill") }
-            RecordsView()
-                .tabItem { Label("记录", systemImage: "list.bullet.rectangle.fill") }
-            FeaturesView()
-                .tabItem { Label("功能", systemImage: "square.grid.2x2.fill") }
-            SettingsView()
-                .tabItem { Label("设置", systemImage: "gearshape.fill") }
+        ZStack {
+            TabView {
+                HomeView()
+                    .tabItem { Label("门锁", systemImage: "lock.fill") }
+                VideoView()
+                    .tabItem { Label("视频", systemImage: "video.fill") }
+                RecordsView()
+                    .tabItem { Label("记录", systemImage: "list.bullet.rectangle.fill") }
+                FeaturesView()
+                    .tabItem { Label("功能", systemImage: "square.grid.2x2.fill") }
+                SettingsView()
+                    .tabItem { Label("设置", systemImage: "gearshape.fill") }
+            }
+            .tint(.orange)
+            // 启动遮罩：与各页 themedBackground 同一张 WarmBackground，几何一致，
+            // 淡出时背景无跳变，只露出已渲染稳定的内容。
+            if launchCoverOpacity > 0 {
+                WarmBackground()
+                    .opacity(launchCoverOpacity)
+                    .allowsHitTesting(false)
+            }
         }
-        .tint(.orange)
         .preferredColorScheme(colorScheme)
+        // 启动期关隐式动画（遮罩淡出后恢复，不影响导航等后续动画）
+        .transaction { if !launchDone { $0.animation = nil } }
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                launchDone = true
+                withAnimation(.easeOut(duration: 0.25)) { launchCoverOpacity = 0 }
+            }
+        }
     }
 }
 
@@ -1135,7 +1157,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第十七版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第十八版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {
@@ -1503,27 +1525,18 @@ extension View {
     }
 }
 
-/// 玻璃图标圆底（第十五版）：不再固定色块，圆底通透玻璃+描边，
-/// 图标色取当前背景主题光晕色，随预设/自定义/深浅模式变色。
+/// 玻璃图标圆底（第十八版）：图标本身始终白色，不再随主题变色；
+/// 周边保留液态玻璃圆底+描边。白色图标加一层淡暗影，浅色背景上也不糊。
 struct GlassIcon: View {
     let icon: String
     var size: CGFloat = 46
     @Environment(\.colorScheme) private var scheme
-    @AppStorage("bgPreset") private var bgPreset = "amber"
-    @AppStorage("bgCustomHex") private var bgCustomHex = "FF8C2E"
-
-    private var accent: Color {
-        let base = bgPreset == "custom" ? Color(hex: bgCustomHex)
-            : BGPreset.by(id: bgPreset).glows[0]
-        // 浅色模式压暗保证对比，深色模式原色发光
-        return scheme == .dark ? base : base.darkened(0.62)
-    }
 
     var body: some View {
         Image(systemName: icon)
             .font(.system(size: size * 0.44, weight: .semibold))
-            .foregroundStyle(accent)
-            .shadow(color: accent.opacity(0.45), radius: 4)
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.45), radius: 3, y: 1)
             .frame(width: size, height: size)
             .modifier(GlassCircleModifier(scheme: scheme))
             .overlay(
@@ -1546,11 +1559,3 @@ struct GlassCircleModifier: ViewModifier {
     }
 }
 
-extension Color {
-    func darkened(_ factor: CGFloat) -> Color {
-        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        UIColor(self).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-        return Color(hue: h, saturation: min(1, s * 1.1),
-                     brightness: b * factor, opacity: a)
-    }
-}
