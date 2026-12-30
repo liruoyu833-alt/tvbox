@@ -31,6 +31,7 @@ struct RecordsView: View {
                     .padding(.bottom)
                 }
             }
+            .themedBackground()
             .navigationTitle("相册 / 日志")
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
@@ -177,6 +178,7 @@ struct RecordsView: View {
                         }
                         .padding()
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .themedBackground()
                         .navigationTitle("通知详情")
                         .toolbarBackground(.hidden, for: .navigationBar)
                         .navigationBarTitleDisplayMode(.inline)
@@ -332,6 +334,7 @@ struct AlbumDetailView: View {
             }
             .padding()
         }
+        .themedBackground()
         .navigationTitle("事件详情")
         .toolbarBackground(.hidden, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
@@ -421,6 +424,7 @@ struct FeaturesView: View {
                 }
                 .padding()
             }
+            .themedBackground()
             .navigationTitle("功能")
             .toolbarBackground(.hidden, for: .navigationBar)
         }
@@ -491,6 +495,7 @@ struct TempPasswordView: View {
             }
             .padding()
         }
+        .themedBackground()
         .navigationTitle("临时密码")
         .toolbarBackground(.hidden, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
@@ -591,6 +596,8 @@ struct AddTempPasswordView: View {
                     Section { Text(note).font(.footnote) }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .themedBackground()
             .navigationTitle("添加临时密码")
             .toolbarBackground(.hidden, for: .navigationBar)
             .navigationBarTitleDisplayMode(.inline)
@@ -671,6 +678,7 @@ struct MembersView: View {
             }
             .padding()
         }
+        .themedBackground()
         .navigationTitle("成员管理")
         .toolbarBackground(.hidden, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
@@ -724,6 +732,7 @@ struct ScenesView: View {
             }
             .padding()
         }
+        .themedBackground()
         .navigationTitle("智能联动")
         .toolbarBackground(.hidden, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
@@ -852,6 +861,7 @@ struct LockSettingsView: View {
             }
             .padding()
         }
+        .themedBackground()
         .navigationTitle("锁设置")
         .toolbarBackground(.hidden, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)

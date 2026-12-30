@@ -18,11 +18,9 @@ struct ContentView: View {
     }
 
     var body: some View {
-        // 第十五版：背景只在根层铺一份，各页不再各自铺 WarmBackground。
-        // 二级页 push 时背景层不重建/不错位，消除进出闪烁一帧。
-        ZStack {
-            WarmBackground()
-            TabView {
+        // 第十六版：TabView 自带不透明底，根层背景会被挡住（第十五版整页纯黑）。
+        // 改每页用 .themedBackground() 自带主题背景，全屏几何一致，push 不闪。
+        TabView {
             HomeView()
                 .tabItem { Label("门锁", systemImage: "lock.fill") }
             VideoView()
@@ -33,7 +31,6 @@ struct ContentView: View {
                 .tabItem { Label("功能", systemImage: "square.grid.2x2.fill") }
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
-            }
         }
         .tint(.orange)
         .preferredColorScheme(colorScheme)
@@ -65,6 +62,7 @@ struct HomeView: View {
                 }
                 .padding()
             }
+            .themedBackground()
             .navigationTitle("小智门锁")
             .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
@@ -818,6 +816,7 @@ struct VideoView: View {
                 }
                 .padding()
             }
+            .themedBackground()
             .navigationTitle("视频猫眼")
             .toolbarBackground(.hidden, for: .navigationBar)
             .fullScreenCover(isPresented: $showFullscreen) {
@@ -955,6 +954,7 @@ struct DiagView: View {
                 }
                 .padding()
             }
+            .themedBackground()
             .navigationTitle("诊断")
             .toolbarBackground(.hidden, for: .navigationBar)
             .navigationBarTitleDisplayMode(.inline)
@@ -1132,7 +1132,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第十五版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第十六版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {
@@ -1149,6 +1149,7 @@ struct SettingsView: View {
                 }
                 .padding()
             }
+            .themedBackground()
             .navigationTitle("设置")
             .toolbarBackground(.hidden, for: .navigationBar)
             .alert("清除全部凭据？", isPresented: $showClearConfirm) {
@@ -1247,6 +1248,14 @@ extension Color {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         ui.getRed(&r, green: &g, blue: &b, alpha: &a)
         return String(format: "%02X%02X%02X", Int(r * 255), Int(g * 255), Int(b * 255))
+    }
+}
+
+extension View {
+    /// 每页自带主题背景（第十六版）：背景铺在页面自身之下、忽略安全区全屏，
+    /// 各页几何一致，push/pop 时两页背景对齐不闪；预设/自定义/深浅由 WarmBackground 读。
+    func themedBackground() -> some View {
+        background(WarmBackground())
     }
 }
 

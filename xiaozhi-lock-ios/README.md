@@ -69,3 +69,5 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 <!-- 第十五版打包触发2 -->
 <!-- 第十五版打包触发3 -->
 <!-- 第十五版打包触发4 -->
+
+- 第十六版 v3.4 紧急修复背景：第十五版根层背景被 TabView 不透明底挡住整页纯黑；改每页 .themedBackground() 自带主题背景（13 页全覆盖、全屏几何一致 push 不闪），预设/自定义/深浅恢复，图标玻璃随主题保留。
