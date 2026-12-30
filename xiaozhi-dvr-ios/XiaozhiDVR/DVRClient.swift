@@ -152,7 +152,9 @@ final class DVRClient {
                 let names = r.components(separatedBy: "\"")
                     .filter { $0.hasSuffix(".mp4") || $0.hasSuffix(".jpg") }
                 all.append(contentsOf: names)
-                if names.count >= 20 { page(offset + 20) } else { completion(all) }
+                let sorted = Array(Set(all)).sorted(by: >)
+                completion(sorted)
+                if names.count >= 20 { page(offset + 20) }
             }
         }
         page(0)
