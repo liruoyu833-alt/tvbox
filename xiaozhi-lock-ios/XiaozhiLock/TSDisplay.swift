@@ -382,6 +382,75 @@ final class RTSPClient: @unchecked Sendable {
     private var digestNC = 0
     private var authRetriedSteps: Set<Int> = []
     private var lastRequest: (method: String, target: String, headers: [String])? = nil
+    // 第十版 SETUP 400：第九版 Digest 已过 DESCRIBE，SETUP target 是
+    // baseTarget(带 ?signInfo=...) + "/" + trackControl，query 夹在路径中间
+    // 必然 400。改轨道段插到 query 之前，并备多候选逐个试。
+    private var sessionControl = ""
+    private var contentBase = ""
+    private var setupCandidates: [(target: String, transport: String)] = []
+    private var setupIndex = 0
+
+    private static func masked(_ target: String) -> String {
+        // 诊断打码：signInfo 等 query 值只留前 4 位
+        guard let q = target.firstIndex(of: "?") else { return target }
+        let head = String(target[..<q])
+        let query = String(target[target.index(after: q)...])
+        let pairs = query.split(separator: "&").map { pair -> String in
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { return String(pair) }
+            return "\(kv[0])=\(kv[1].prefix(4))…"
+        }
+        return head + "?" + pairs.joined(separator: "&")
+    }
+
+    /// 组 SETUP 候选：轨道段在 query 前 / 无 query / SDP 绝对地址 /
+    /// Content-Base 拼接；去重保序。
+    private func buildSetupCandidates() -> [(String, String)] {
+        let transport = "Transport: RTP/AVP/TCP;unicast;interleaved=0-1"
+        var targets: [String] = []
+        func add(_ t: String) {
+            if !t.isEmpty, !targets.contains(t) { targets.append(t) }
+        }
+        let control = trackControl
+        if control.hasPrefix("rtsp://") || control.hasPrefix("rtsps://") {
+            add(control)
+            // 绝对地址无 query 时补 signInfo
+            if !control.contains("?"), let q = baseTarget.split(separator: "?", maxSplits: 1).last,
+               baseTarget.contains("?") {
+                add(control + "?" + q)
+            }
+        } else if !control.isEmpty {
+            let parts = baseTarget.split(separator: "?", maxSplits: 1)
+            let pathPart = String(parts[0])
+            let queryPart = parts.count > 1 ? "?" + parts[1] : ""
+            let sep = pathPart.hasSuffix("/") ? "" : "/"
+            add(pathPart + sep + control + queryPart)   // 轨道在 query 前（首选）
+            add(pathPart + sep + control)               // 不带 query
+            if !contentBase.isEmpty {
+                let cb = contentBase.hasSuffix("/") ? contentBase : contentBase + "/"
+                add(cb + control + queryPart)
+                add(cb + control)
+            }
+            if sessionControl.hasPrefix("rtsp") {
+                let sc = sessionControl.hasSuffix("/") ? sessionControl : sessionControl + "/"
+                add(sc + control + queryPart)
+            }
+        } else {
+            add(baseTarget)
+        }
+        return targets.map { ($0, transport) }
+    }
+
+    private func sendSetup() {
+        guard setupIndex < setupCandidates.count else {
+            onDiag?("RTSP：SETUP 候选全失败（\(setupCandidates.count) 种 target 都被拒）")
+            return
+        }
+        let cand = setupCandidates[setupIndex]
+        onDiag?("RTSP：SETUP 候选 \(setupIndex + 1)/\(setupCandidates.count) 请求行 SETUP \(Self.masked(cand.target)) RTSP/1.0，\(cand.transport)")
+        sendRequest(method: "SETUP", target: cand.target,
+                    extraHeaders: [cand.transport])
+    }
 
     init(url: URL) { self.url = url }
 
@@ -610,17 +679,32 @@ final class RTSPClient: @unchecked Sendable {
             guard ok else {
                 onDiag?("RTSP：DESCRIBE 失败 \(statusLine)"); return
             }
+            for line in header.components(separatedBy: "\r\n") {
+                let lower = line.lowercased()
+                if lower.hasPrefix("content-base:") || lower.hasPrefix("content-location:") {
+                    contentBase = String(line.dropFirst(line.firstIndex(of: ":")!
+                        .utf16Offset(in: line) + 1))
+                        .trimmingCharacters(in: .whitespaces)
+                }
+            }
             parseSDP(String(data: body, encoding: .utf8) ?? "")
             step = 2
-            let target = trackControl.hasPrefix("rtsp")
-                ? trackControl
-                : baseTarget + (baseTarget.hasSuffix("/") ? "" : "/") + trackControl
-            sendRequest(method: "SETUP", target: target,
-                        extraHeaders: ["Transport: RTP/AVP/TCP;unicast;interleaved=0-1"])
+            setupCandidates = buildSetupCandidates()
+            setupIndex = 0
+            sendSetup()
         case 2:
             guard ok else {
-                onDiag?("RTSP：SETUP 失败 \(statusLine)"); return
+                onDiag?("RTSP：SETUP 候选 \(setupIndex + 1) 失败 \(statusLine)")
+                setupIndex += 1
+                if setupIndex < setupCandidates.count {
+                    authRetriedSteps.remove(2)
+                    sendSetup()
+                } else {
+                    onDiag?("RTSP：SETUP 全部候选失败，看上面 SDP 摘要与请求行")
+                }
+                return
             }
+            onDiag?("RTSP：SETUP 成功（候选 \(setupIndex + 1)），Session=\(sessionID.isEmpty ? "无" : "有")")
             step = 3
             sendRequest(method: "PLAY", target: baseTarget,
                         extraHeaders: ["Range: npt=0.000-"])
@@ -638,10 +722,12 @@ final class RTSPClient: @unchecked Sendable {
 
     private func parseSDP(_ sdp: String) {
         var inVideo = false
+        var summary: [String] = []
         for rawLine in sdp.components(separatedBy: "\r\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("m=") {
                 inVideo = line.hasPrefix("m=video")
+                summary.append(line)
                 if inVideo {
                     let parts = line.split(separator: " ")
                     if parts.count >= 4, let pt = UInt8(parts[3]) {
@@ -650,10 +736,13 @@ final class RTSPClient: @unchecked Sendable {
                 }
                 continue
             }
-            guard inVideo else { continue }
             if line.hasPrefix("a=control:") {
-                trackControl = String(line.dropFirst(10))
+                let value = String(line.dropFirst(10))
+                summary.append("a=control:\(Self.masked(value))\(inVideo ? "(video)" : "(session)")")
+                if inVideo { trackControl = value } else { sessionControl = value }
+                continue
             }
+            guard inVideo else { continue }
             if line.contains("sprop-parameter-sets=") {
                 let value = line.components(separatedBy: "sprop-parameter-sets=")
                     .last?.components(separatedBy: ";").first ?? ""
@@ -664,6 +753,7 @@ final class RTSPClient: @unchecked Sendable {
                 }
             }
         }
+        onDiag?("RTSP：SDP 摘要 \(summary.joined(separator: " | "))，Content-Base=\(contentBase.isEmpty ? "无" : Self.masked(contentBase))")
     }
 
     private func startKeepalive() {

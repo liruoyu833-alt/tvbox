@@ -639,7 +639,7 @@ final class AppModel: ObservableObject {
             }
         }
         log("实际使用：\(variant.isEmpty ? "无（本招取流全失败）" : variant)")
-        log("播放方式：分片/RTP 拉取+TS 解复用+VT 硬解显示（第九版，AAC 未播）")
+        log("播放方式：分片/RTP 拉取+TS 解复用+VT 硬解显示（第十版，AAC 未播）")
 
         if let r, r.success, let result = r.result as? [String: Any],
            let urlStr = result["url"] as? String, let url = URL(string: urlStr) {
