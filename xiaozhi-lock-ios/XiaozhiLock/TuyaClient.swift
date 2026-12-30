@@ -1699,9 +1699,9 @@ final class TuyaClient {
                         var out = head
                         let rest = min(frame.len, limit)
                         if rest > head.count {
-                            out.append(data.subdata(
-                                in: (frame.payload + head.count)
-                                    ..<(frame.payload + rest)))
+                            let lo = frame.payload + head.count
+                            let hi = frame.payload + rest
+                            out.append(data.subdata(in: lo..<hi))
                         }
                         return out
                     }
