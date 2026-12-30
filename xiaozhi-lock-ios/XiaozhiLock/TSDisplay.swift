@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CoreMedia
+import Network
 
 /// 第五版猫眼自研解码显示。
 ///
@@ -197,6 +198,14 @@ final class TSDemuxer: @unchecked Sendable {
         if let a = audioPID { flushPES(pid: a) }
     }
 
+    /// RTSP 路径：RTP 重组出的 Annex B 一帧直接进同一解码管线。
+    func feedAnnexB(_ data: Data, pts: Double) {
+        probe.videoPES += 1
+        if probe.ptsFirst == nil { probe.ptsFirst = pts }
+        probe.ptsLast = pts
+        emitFrame(annexB: data, rawPTS: pts, rawDTS: pts)
+    }
+
     private func emitFrame(annexB: Data, rawPTS: Double?, rawDTS: Double?) {
         let nals = Self.splitNALs(annexB)
         var avcc = Data()
@@ -332,5 +341,331 @@ final class TSDemuxer: @unchecked Sendable {
                                  Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
         return sample
+    }
+}
+
+// MARK: - RTSP 客户端（第八版：HLS 黑帧时换 RTSP 同管线解码）
+// 最小实现：OPTIONS/DESCRIBE/SETUP(TCP interleaved)/PLAY，RTP H.264
+// 单 NAL/STAP-A/FU-A 重组 Annex B，喂 TSDemuxer.feedAnnexB 同一硬解管线。
+
+final class RTSPClient: @unchecked Sendable {
+    var onDiag: ((String) -> Void)?
+    var onAnnexB: ((Data, Double) -> Void)?
+
+    private let url: URL
+    private var connection: NWConnection?
+    private let queue = DispatchQueue(label: "rtsp.client")
+    private var buffer = Data()
+    private var cseq = 0
+    private var sessionID = ""
+    private var step = 0  // 0 OPTIONS 1 DESCRIBE 2 SETUP 3 PLAY 4 streaming
+    private var trackControl = ""
+    private var sdpSPS: Data? = nil
+    private var sdpPPS: Data? = nil
+    private var videoPayloadType: UInt8 = 96
+    private var stopped = false
+    private var rtpPackets = 0
+    private var framesOut = 0
+    private var firstTimestamp: UInt32? = nil
+    private var auBuffer = Data()
+    private var auTimestamp: UInt32? = nil
+    private var fuBuffer = Data()
+    private var keepaliveTimer: DispatchSourceTimer? = nil
+
+    init(url: URL) { self.url = url }
+
+    func start() {
+        guard let host = url.host else {
+            onDiag?("RTSP：地址无主机名"); return
+        }
+        let port = UInt16(url.port ?? 554)
+        let params: NWParameters = url.scheme == "rtsps" ? .tls : .tcp
+        let conn = NWConnection(host: NWEndpoint.Host(host),
+                                port: NWEndpoint.Port(rawValue: port) ?? 554,
+                                using: params)
+        connection = conn
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.onDiag?("RTSP：已连接 \(host):\(port)\(self.url.scheme == "rtsps" ? "（TLS）" : "")")
+                self.sendRequest(method: "OPTIONS", target: self.baseTarget)
+            case .failed(let error):
+                self.onDiag?("RTSP：连接失败 \(error.localizedDescription)")
+            case .waiting(let error):
+                self.onDiag?("RTSP：等待连接 \(error.localizedDescription)")
+            default: break
+            }
+        }
+        conn.start(queue: queue)
+        receiveLoop()
+    }
+
+    func stop() {
+        stopped = true
+        keepaliveTimer?.cancel()
+        connection?.cancel()
+        connection = nil
+    }
+
+    private var baseTarget: String {
+        var s = url.absoluteString
+        if let user = url.user {
+            s = s.replacingOccurrences(of: "\(user)@", with: "")
+            if let password = url.password {
+                s = s.replacingOccurrences(of: ":\(password)@", with: "@")
+                    .replacingOccurrences(of: "@", with: "")
+            }
+        }
+        return s
+    }
+
+    private func sendRequest(method: String, target: String,
+                             extraHeaders: [String] = []) {
+        cseq += 1
+        var lines = ["\(method) \(target) RTSP/1.0",
+                     "CSeq: \(cseq)",
+                     "User-Agent: XiaozhiLock"]
+        if let user = url.user, let password = url.password {
+            let cred = Data("\(user):\(password)".utf8).base64EncodedString()
+            lines.append("Authorization: Basic \(cred)")
+        }
+        if !sessionID.isEmpty { lines.append("Session: \(sessionID)") }
+        lines += extraHeaders
+        let text = lines.joined(separator: "\r\n") + "\r\n\r\n"
+        connection?.send(content: Data(text.utf8), completion: .contentProcessed { _ in })
+    }
+
+    private func receiveLoop() {
+        connection?.receive(minimumIncompleteLength: 1, maximumLength: 65536) {
+            [weak self] data, _, isComplete, error in
+            guard let self, !self.stopped else { return }
+            if let data, !data.isEmpty {
+                self.buffer.append(data)
+                self.processBuffer()
+            }
+            if isComplete || error != nil {
+                self.onDiag?("RTSP：连接关闭（RTP 包 \(self.rtpPackets)，出帧 \(self.framesOut)）")
+                return
+            }
+            self.receiveLoop()
+        }
+    }
+
+    private func processBuffer() {
+        while true {
+            guard !buffer.isEmpty else { return }
+            if buffer[buffer.startIndex] == 0x24 {  // '$' interleaved RTP
+                guard buffer.count >= 4 else { return }
+                let len = (Int(buffer[buffer.startIndex + 2]) << 8)
+                    | Int(buffer[buffer.startIndex + 3])
+                guard buffer.count >= 4 + len else { return }
+                let channel = buffer[buffer.startIndex + 1]
+                let payload = buffer.subdata(in: (buffer.startIndex + 4)..<(buffer.startIndex + 4 + len))
+                buffer.removeFirst(4 + len)
+                if channel == 0 { handleRTP(payload) }
+                continue
+            }
+            // RTSP 响应：找 header 结束
+            guard let headerEnd = findHeaderEnd() else { return }
+            let headerData = buffer.subdata(in: buffer.startIndex..<headerEnd)
+            let header = String(data: headerData, encoding: .utf8) ?? ""
+            var contentLength = 0
+            for line in header.components(separatedBy: "\r\n") {
+                let lower = line.lowercased()
+                if lower.hasPrefix("content-length:") {
+                    contentLength = Int(line.dropFirst(15)
+                        .trimmingCharacters(in: .whitespaces)) ?? 0
+                }
+                if lower.hasPrefix("session:") {
+                    sessionID = line.dropFirst(8)
+                        .trimmingCharacters(in: .whitespaces)
+                        .components(separatedBy: ";").first ?? ""
+                }
+            }
+            guard buffer.count >= (headerEnd - buffer.startIndex) + contentLength else { return }
+            let bodyStart = headerEnd
+            let body = buffer.subdata(in: bodyStart..<(bodyStart + contentLength))
+            buffer.removeFirst((headerEnd - buffer.startIndex) + contentLength)
+            handleResponse(header: header, body: body)
+        }
+    }
+
+    private func findHeaderEnd() -> Int? {
+        let bytes = [UInt8](buffer)
+        guard bytes.count >= 4 else { return nil }
+        for i in 0...(bytes.count - 4) {
+            if bytes[i] == 13, bytes[i + 1] == 10, bytes[i + 2] == 13, bytes[i + 3] == 10 {
+                return buffer.startIndex + i + 4
+            }
+        }
+        return nil
+    }
+
+    private func handleResponse(header: String, body: Data) {
+        let statusLine = header.components(separatedBy: "\r\n").first ?? ""
+        let ok = statusLine.contains(" 200")
+        switch step {
+        case 0:
+            step = 1
+            sendRequest(method: "DESCRIBE", target: baseTarget,
+                        extraHeaders: ["Accept: application/sdp"])
+        case 1:
+            guard ok else {
+                onDiag?("RTSP：DESCRIBE 失败 \(statusLine)"); return
+            }
+            parseSDP(String(data: body, encoding: .utf8) ?? "")
+            step = 2
+            let target = trackControl.hasPrefix("rtsp")
+                ? trackControl
+                : baseTarget + (baseTarget.hasSuffix("/") ? "" : "/") + trackControl
+            sendRequest(method: "SETUP", target: target,
+                        extraHeaders: ["Transport: RTP/AVP/TCP;unicast;interleaved=0-1"])
+        case 2:
+            guard ok else {
+                onDiag?("RTSP：SETUP 失败 \(statusLine)"); return
+            }
+            step = 3
+            sendRequest(method: "PLAY", target: baseTarget,
+                        extraHeaders: ["Range: npt=0.000-"])
+        case 3:
+            guard ok else {
+                onDiag?("RTSP：PLAY 失败 \(statusLine)"); return
+            }
+            step = 4
+            onDiag?("RTSP：PLAY 成功，收 RTP 中（视频 PT=\(videoPayloadType)，SPS/PPS \(sdpSPS != nil ? "SDP 已带" : "等流内")）")
+            startKeepalive()
+        default:
+            break  // keepalive 响应忽略
+        }
+    }
+
+    private func parseSDP(_ sdp: String) {
+        var inVideo = false
+        for rawLine in sdp.components(separatedBy: "\r\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("m=") {
+                inVideo = line.hasPrefix("m=video")
+                if inVideo {
+                    let parts = line.split(separator: " ")
+                    if parts.count >= 4, let pt = UInt8(parts[3]) {
+                        videoPayloadType = pt
+                    }
+                }
+                continue
+            }
+            guard inVideo else { continue }
+            if line.hasPrefix("a=control:") {
+                trackControl = String(line.dropFirst(10))
+            }
+            if line.contains("sprop-parameter-sets=") {
+                let value = line.components(separatedBy: "sprop-parameter-sets=")
+                    .last?.components(separatedBy: ";").first ?? ""
+                let sets = value.split(separator: ",")
+                if sets.count >= 2 {
+                    sdpSPS = Data(base64Encoded: String(sets[0]))
+                    sdpPPS = Data(base64Encoded: String(sets[1]))
+                }
+            }
+        }
+    }
+
+    private func startKeepalive() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 25, repeating: 25)
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.sendRequest(method: "OPTIONS", target: self.baseTarget)
+        }
+        timer.resume()
+        keepaliveTimer = timer
+    }
+
+    private func handleRTP(_ packet: Data) {
+        guard packet.count >= 12 else { return }
+        let b = [UInt8](packet)
+        let cc = Int(b[0] & 0x0f)
+        let hasExtension = b[0] & 0x10 != 0
+        let marker = b[1] & 0x80 != 0
+        let pt = b[1] & 0x7f
+        guard pt == videoPayloadType else { return }
+        let timestamp = (UInt32(b[4]) << 24) | (UInt32(b[5]) << 16)
+            | (UInt32(b[6]) << 8) | UInt32(b[7])
+        var offset = 12 + cc * 4
+        if hasExtension, packet.count >= offset + 4 {
+            let extLen = (Int(b[offset + 2]) << 8) | Int(b[offset + 3])
+            offset += 4 + extLen * 4
+        }
+        guard offset < packet.count else { return }
+        rtpPackets += 1
+        if firstTimestamp == nil { firstTimestamp = timestamp }
+        if auTimestamp != timestamp {
+            flushAU()
+            auTimestamp = timestamp
+        }
+        let payload = packet.subdata(in: offset..<packet.count)
+        appendNALPayload(payload)
+        if marker { flushAU(); auTimestamp = nil }
+    }
+
+    private func appendAnnexB(_ nal: Data) {
+        auBuffer.append(contentsOf: [0, 0, 0, 1])
+        auBuffer.append(nal)
+    }
+
+    private func appendNALPayload(_ payload: Data) {
+        guard let first = payload.first else { return }
+        switch first & 0x1f {
+        case 1...23:
+            appendAnnexB(payload)
+        case 24:  // STAP-A
+            var i = 1
+            let bytes = [UInt8](payload)
+            while i + 2 <= bytes.count {
+                let size = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
+                i += 2
+                guard size > 0, i + size <= bytes.count else { break }
+                appendAnnexB(Data(bytes[i..<(i + size)]))
+                i += size
+            }
+        case 28:  // FU-A
+            guard payload.count >= 2 else { return }
+            let fuHeader = payload[payload.startIndex + 1]
+            let start = fuHeader & 0x80 != 0
+            let end = fuHeader & 0x40 != 0
+            if start {
+                fuBuffer = Data([(first & 0xe0) | (fuHeader & 0x1f)])
+            }
+            fuBuffer.append(payload.subdata(in: (payload.startIndex + 2)..<payload.endIndex))
+            if end {
+                appendAnnexB(fuBuffer)
+                fuBuffer = Data()
+            }
+        default:
+            break
+        }
+    }
+
+    private func flushAU() {
+        guard !auBuffer.isEmpty, let ts = auTimestamp,
+              let first = firstTimestamp else { auBuffer = Data(); return }
+        var frame = auBuffer
+        auBuffer = Data()
+        // 关键帧前补 SDP 的 SPS/PPS（流内已带则解复用器会覆盖，无害）
+        let isKey = frame.range(of: Data([0, 0, 0, 1, 0x65])) != nil
+            || frame.range(of: Data([0, 0, 0, 1, 0x41])) != nil
+        if isKey, let sps = sdpSPS, let pps = sdpPPS,
+           frame.range(of: Data([0, 0, 0, 1, 0x67])) == nil {
+            var withParams = Data([0, 0, 0, 1]); withParams.append(sps)
+            withParams.append(contentsOf: [0, 0, 0, 1]); withParams.append(pps)
+            withParams.append(frame)
+            frame = withParams
+        }
+        let pts = Double(Int64(ts) - Int64(first)) / 90000.0
+        framesOut += 1
+        if framesOut == 1 {
+            onDiag?("RTSP：首帧已重组（RTP 包 \(rtpPackets)）")
+        }
+        onAnnexB?(frame, max(pts, 0))
     }
 }

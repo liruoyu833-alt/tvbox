@@ -45,6 +45,10 @@ struct AlbumItem: Identifiable {
     var timestamp: Double
     var fileURL: String
     var fileKey: String
+    var mediaPath: String = ""
+    var mediaKey: String = ""
+    var mediaBucket: String = ""
+    var angle: Int = 180
 }
 
 struct TempPasswordItem: Identifiable {
@@ -101,7 +105,8 @@ final class AppModel: ObservableObject {
     @Published var videoDiag: [String] = []
     @Published var supportsWebRTC: Bool? = nil
     @Published var loadingVideo = false
-    private var videoAutoRetried = false
+    private var videoAttempt = 0
+    static let videoMaxAttempts = 4
 
     @Published var unlockMessage: String = ""
     @Published var unlocking = false
@@ -469,65 +474,177 @@ final class AppModel: ObservableObject {
         diagItems = items
     }
 
-    // MARK: - 视频
+    // MARK: - 视频（第八版：唤醒 + 取流变体自动逐个试，黑帧自动下一招）
+    //
+    // 第七版实测：VT 解 312 帧错误 0、已上屏 311，但首帧亮度 0.4/255 纯黑，
+    // 即服务器发的就是黑帧。官方文档：videolock 标准 DP 含 wireless_awake
+    // （唤醒状态 Boolean，只下发 true 唤醒，低功耗设备建连前至少发 3 次间隔
+    // 200ms）、basic_private（隐私模式）、basic_nightvision（夜视枚举）。
+    // 锁摄像头睡着时 allocate 给的流可能是黑屏占位。第八版每次取流前先唤醒，
+    // 亮度探针持续监测，解满 90 帧仍纯黑就自动换下一招（上限 4 招）：
+    //   1 唤醒×3 → HLS 带 uid（115001 重试）→ 无 uid
+    //   2 唤醒×3+等3秒 → RTSP 带 uid → 无 uid（RTSP 客户端同管线解码）
+    //   3 唤醒×3+关隐私(若开) → HLS 无 uid（大写 HLS 类型）
+    //   4 唤醒×3+等5秒 → RTSP 无 uid
+    // 绝不下发任何开锁类 code；唤醒/隐私均为官方标准 DP。
 
-    func loadVideo(autoRetry: Bool = false) async {
+    func loadVideo() async {
+        videoAttempt = 0
+        videoDiag = []
+        await runVideoAttempt()
+    }
+
+    /// 黑帧/卡住时 DisplayBox 回调：自动下一招（有上限）。
+    func videoNeedsNextAttempt(reason: String) {
+        guard !loadingVideo else { return }
+        if videoAttempt >= Self.videoMaxAttempts {
+            videoDiag.append("自动尝试已达上限 \(Self.videoMaxAttempts) 招仍无画面（\(reason)）。把诊断整块截图。")
+            videoMessage = "试了 \(Self.videoMaxAttempts) 种取流方式仍是黑帧，诊断整块截图发我。"
+            return
+        }
+        videoDiag.append("上一招无画面（\(reason)），自动换下一招…")
+        Task { await runVideoAttempt() }
+    }
+
+    func videoBrightnessOK(avg: Double) {
+        videoDiag.append("亮度探针：平均亮度 \(String(format: "%.1f", avg))/255，帧有内容，猫眼出图（第 \(videoAttempt) 招）")
+        videoMessage = "猫眼画面已出（第 \(videoAttempt) 招取流方式）。"
+    }
+
+    private func runVideoAttempt() async {
         guard let c = makeClient() else {
             videoMessage = "还没填凭据，先去设置页填写"
             return
         }
-        if !autoRetry { videoAutoRetried = false }
+        videoAttempt += 1
+        let attempt = videoAttempt
         loadingVideo = true
         defer { loadingVideo = false }
-        videoMessage = ""
-        videoDiag = autoRetry ? ["自动重试：上一流一直不出画面，重新取流再试一次"] : []
         hlsURL = nil
-
-        // 第四版：带 uid 只试 1 次（115001 已证实恒忙，不再重试拖时间），失败直接无 uid；
-        // 播放走本地 HTTP 服务解密托管（见 LocalHLS.swift）。
-        let uid = await c.ensureUID()
         var lines = videoDiag
-        lines.append("uid：\(uid.isEmpty ? "为空（token 接口没返回）" : "已拿到（打码 \(Mask.middle(uid, keep: 3))）")")
+        lines.append("—— 第 \(attempt)/\(Self.videoMaxAttempts) 招 ——")
+        videoDiag = lines
+        func log(_ line: String) { lines.append(line); videoDiag = lines }
+
+        // 1) DP/指令集快照：找唤醒/视频相关 code
+        let status = await c.deviceStatusDP()
+        var dpValues: [String: String] = [:]
+        if status.success, let arr = status.result as? [[String: Any]] {
+            parseDPs(arr)
+            for dp in dps { dpValues[dp.code] = dp.value }
+        }
+        var functionCodes: Set<String> = []
+        let funcs = await c.deviceFunctions()
+        if funcs.success, let dict = funcs.result as? [String: Any],
+           let arr = dict["functions"] as? [[String: Any]] {
+            functionCodes = Set(arr.compactMap { $0["code"] as? String })
+        }
+        let hints = ["awake", "wake", "video", "camera", "private", "night",
+                     "dormant", "photo", "doorbell", "pir", "motion", "record",
+                     "sleep", "ipc"]
+        let relevant = Set(dpValues.keys).union(functionCodes)
+            .filter { code in hints.contains { code.contains($0) } }
+            .sorted()
+        if relevant.isEmpty {
+            log("视频相关 DP：状态/指令集里都没找到唤醒类 code（状态 \(dpValues.count) 个、指令集 \(functionCodes.count) 个）")
+        } else {
+            log("视频相关 DP：" + relevant.map {
+                "\($0)=\(dpValues[$0] ?? "（未上报）")\(functionCodes.contains($0) ? "[可下发]" : "")"
+            }.joined(separator: "，"))
+        }
+
+        // 2) 唤醒：wireless_awake=true ×3 间隔 200ms（官方低功耗唤醒写法）
+        let awakeKnown = functionCodes.contains("wireless_awake")
+            || dpValues["wireless_awake"] != nil
+        if awakeKnown || attempt >= 2 {
+            var results: [String] = []
+            for i in 0..<3 {
+                let r = await c.sendCommand(code: "wireless_awake", value: true)
+                results.append(r.success ? "成功" : r.summaryLine)
+                if i < 2 { try? await Task.sleep(nanoseconds: 200_000_000) }
+            }
+            log("唤醒 wireless_awake=true ×3：\(results.joined(separator: " / "))\(awakeKnown ? "" : "（指令集未列出，仍试）")")
+            // 轮询唤醒状态
+            for _ in 0..<3 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                let s = await c.deviceStatusDP()
+                if s.success, let arr = s.result as? [[String: Any]] {
+                    parseDPs(arr)
+                    for dp in dps { dpValues[dp.code] = dp.value }
+                }
+                if dpValues["wireless_awake"]?.lowercased() == "true" { break }
+            }
+            log("唤醒后 wireless_awake=\(dpValues["wireless_awake"] ?? "未上报")，basic_private=\(dpValues["basic_private"] ?? "未上报")，basic_nightvision=\(dpValues["basic_nightvision"] ?? "未上报")")
+        } else {
+            log("唤醒：指令集/状态里没有 wireless_awake，本招先不下发未知 code")
+        }
+
+        // 3) 隐私模式开着会黑屏：第 3 招起若 basic_private=true 且可下发，关掉
+        if attempt >= 3, dpValues["basic_private"]?.lowercased() == "true",
+           functionCodes.contains("basic_private") {
+            let r = await c.sendCommand(code: "basic_private", value: false)
+            log("关隐私模式 basic_private=false：\(r.success ? "成功" : r.summaryLine)")
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        if attempt == 2 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+        if attempt >= 4 { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+
+        // 4) 取流变体
+        let uid = await c.ensureUID()
+        log("uid：\(uid.isEmpty ? "为空" : "已拿到（打码 \(Mask.middle(uid, keep: 3))）")")
         var r: APIResult? = nil
         var variant = ""
-        let res = await c.allocateStream(type: "hls", withUID: true)
-        if res.success {
-            r = res
-            variant = "带 uid（官方 HLS 文档写法）"
-            lines.append("带 uid 取流：成功")
-        } else {
-            lines.append("带 uid 取流：失败（\(res.summaryLine)），直接改无 uid")
-            let r2 = await c.allocateStream(type: "hls")
-            if r2.success {
-                r = r2
-                variant = "无 uid（带 uid 失败后兜底）"
-                lines.append("无 uid 取流：成功")
-            } else {
-                lines.append("无 uid 取流：失败（\(r2.summaryLine)）")
-                r = r2
+        func allocate(_ type: String, withUID: Bool, label: String,
+                      retries115001: Int = 0) async -> Bool {
+            for i in 0...retries115001 {
+                let res = await c.allocateStream(type: type, withUID: withUID)
+                if res.success {
+                    r = res; variant = label
+                    log("\(label) 取流：成功")
+                    return true
+                }
+                log("\(label) 取流：失败（\(res.summaryLine)）\(i < retries115001 ? "，2 秒后重试" : "")")
+                if res.code != 115001 { break }
+                if i < retries115001 {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+            }
+            return false
+        }
+        switch attempt {
+        case 1:
+            if !(await allocate("hls", withUID: true, label: "HLS 带 uid", retries115001: 2)) {
+                _ = await allocate("hls", withUID: false, label: "HLS 无 uid")
+            }
+        case 2:
+            if !(await allocate("rtsp", withUID: true, label: "RTSP 带 uid", retries115001: 1)) {
+                _ = await allocate("rtsp", withUID: false, label: "RTSP 无 uid")
+            }
+        case 3:
+            if !(await allocate("HLS", withUID: false, label: "HLS(大写) 无 uid")) {
+                _ = await allocate("hls", withUID: false, label: "HLS 无 uid")
+            }
+        default:
+            if !(await allocate("rtsp", withUID: false, label: "RTSP 无 uid")) {
+                _ = await allocate("hls", withUID: true, label: "HLS 带 uid", retries115001: 2)
             }
         }
-        lines.append("实际使用：\(variant.isEmpty ? "无（两种变体都失败）" : variant)")
-        lines.append("播放方式：分片拉取解密+TS 解复用+VT 硬解显示（第七版，AAC 未播）")
-        videoDiag = lines
+        log("实际使用：\(variant.isEmpty ? "无（本招取流全失败）" : variant)")
+        log("播放方式：分片/RTP 拉取+TS 解复用+VT 硬解显示（第八版，AAC 未播）")
 
         if let r, r.success, let result = r.result as? [String: Any],
            let urlStr = result["url"] as? String, let url = URL(string: urlStr) {
             hlsURL = url
             hlsGeneration += 1
-            videoMessage = "已取到 HLS 地址（\(variant)），自研解码播放中。黑屏把下面诊断整块截图。"
+            videoMessage = "第 \(attempt) 招已取到地址（\(variant)），解码中；黑帧会自动换下一招。"
         } else {
-            videoMessage = "HLS 取流失败：\(r?.summaryLine ?? "未知")。看下面诊断行是哪种变体失败。"
+            videoMessage = "第 \(attempt) 招取流失败，看诊断行。"
+            // 取流全失败也自动下一招（不超上限）
+            if attempt < Self.videoMaxAttempts {
+                Task { await runVideoAttempt() }
+            }
         }
     }
-
-    /// 播放器卡住（rate 一直 0）时由 PlayerBox 回调，自动重取流一次。
-    func retryVideoOnce() {
-        guard !videoAutoRetried, !loadingVideo else { return }
-        videoAutoRetried = true
-        Task { await loadVideo(autoRetry: true) }
-    }
-
     // MARK: - 远程开锁（仅用户二次确认后调用）
 
     func remoteUnlock() async {
@@ -765,7 +882,17 @@ final class AppModel: ObservableObject {
                              fileURL: (item["fileUrl"] as? String)
                                  ?? (item["file_url"] as? String) ?? "",
                              fileKey: (item["fileKey"] as? String)
-                                 ?? (item["file_key"] as? String) ?? "")
+                                 ?? (item["file_key"] as? String) ?? "",
+                             mediaPath: (item["mediaPath"] as? String)
+                                 ?? (item["media_path"] as? String)
+                                 ?? (item["mediaUrl"] as? String)
+                                 ?? (item["media_url"] as? String) ?? "",
+                             mediaKey: (item["mediaKey"] as? String)
+                                 ?? (item["media_key"] as? String) ?? "",
+                             mediaBucket: (item["mediaBucket"] as? String)
+                                 ?? (item["media_bucket"] as? String)
+                                 ?? (item["bucket"] as? String) ?? "",
+                             angle: (item["angle"] as? Int) ?? 180)
         }.sorted { $0.timestamp > $1.timestamp }
         let order = dict["orderCode"] as? String ?? ""
         albumMessage = albumItems.isEmpty

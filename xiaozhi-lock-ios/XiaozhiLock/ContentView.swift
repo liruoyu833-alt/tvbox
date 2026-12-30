@@ -250,6 +250,11 @@ final class DisplayBox: ObservableObject {
     @Published var diag: [String] = ["显示层：未开始"]
     @Published var isMuted = true
     var onStall: (() -> Void)?
+    var onBlackFrame: ((String) -> Void)?
+    var onBrightFrame: ((Double) -> Void)?
+    private var blackNotified = false
+    private var brightNotified = false
+    private var rtspClient: RTSPClient? = nil
     private var fetcher: LocalHLSServer? = nil
     private var demuxer: TSDemuxer? = nil
     private var fetchDiag: [String] = []
@@ -266,8 +271,7 @@ final class DisplayBox: ObservableObject {
     private var decodedFrames = 0
     private var decodeErrors = 0
     private var lastDecodeStatus: OSStatus = noErr
-    private var brightnessText = "首帧亮度探针：还没解出像素帧"
-    private var brightnessDone = false
+    private var brightnessText = "亮度探针：还没解出像素帧"
     private(set) var lastPixelBuffer: CVPixelBuffer? = nil
     private var droppedFrames = 0
     private var decodeSession: VTDecompressionSession? = nil
@@ -300,8 +304,9 @@ final class DisplayBox: ObservableObject {
         decodedFrames = 0
         decodeErrors = 0
         droppedFrames = 0
-        brightnessDone = false
-        brightnessText = "首帧亮度探针：还没解出像素帧"
+        blackNotified = false
+        brightNotified = false
+        brightnessText = "亮度探针：还没解出像素帧"
         lastPixelBuffer = nil
         fetchDiag = []
         teardownDecoder()
@@ -316,6 +321,27 @@ final class DisplayBox: ObservableObject {
         self.demuxer = demuxer
 
         fetcher?.stop()
+        rtspClient?.stop()
+        rtspClient = nil
+        if url.scheme == "rtsp" || url.scheme == "rtsps" {
+            let client = RTSPClient(url: url)
+            client.onDiag = { [weak self] line in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.fetchDiag.removeAll { $0.hasPrefix("RTSP") }
+                    self.fetchDiag.append(line)
+                    self.refreshDiag()
+                }
+            }
+            client.onAnnexB = { [weak demuxer] data, pts in
+                demuxer?.feedAnnexB(data, pts: pts)
+            }
+            rtspClient = client
+            client.start()
+            diag = ["显示层：RTSP 直连（第 \(generation) 次取流），VT 硬解，先静音"]
+            startTimer()
+            return
+        }
         let fetcher = LocalHLSServer(upstream: url)
         fetcher.onDiag = { [weak self] line in
             Task { @MainActor in
@@ -496,9 +522,18 @@ final class DisplayBox: ObservableObject {
         decodedFrames += 1
         lastPixelBuffer = pixel
         if firstFrameAt == nil { firstFrameAt = Date() }
-        if !brightnessDone {
-            brightnessDone = true
-            brightnessText = Self.brightnessProbe(pixel)
+        if decodedFrames == 30 || decodedFrames == 90
+            || (decodedFrames > 90 && decodedFrames % 150 == 0) {
+            let probe = Self.brightnessProbe(pixel)
+            brightnessText = probe.text + "（已解 \(decodedFrames) 帧时测）"
+            if probe.avg >= 2, !brightNotified {
+                brightNotified = true
+                onBrightFrame?(probe.avg)
+            }
+            if decodedFrames >= 90, probe.avg < 2, !blackNotified, !brightNotified {
+                blackNotified = true
+                onBlackFrame?("解满 \(decodedFrames) 帧平均亮度 \(String(format: "%.1f", probe.avg))/255 纯黑")
+            }
         }
         // 像素帧包成 sample 上屏，PTS 对齐显示层 timebase 并立即显示
         var format: CMVideoFormatDescription? = nil
@@ -531,13 +566,13 @@ final class DisplayBox: ObservableObject {
     }
 
     /// 首帧平均亮度探针：BGRA 抽样统计，区分帧本身黑/显示层没上屏。
-    static func brightnessProbe(_ pixel: CVPixelBuffer) -> String {
+    static func brightnessProbe(_ pixel: CVPixelBuffer) -> (text: String, avg: Double) {
         CVPixelBufferLockBaseAddress(pixel, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
         let w = CVPixelBufferGetWidth(pixel)
         let h = CVPixelBufferGetHeight(pixel)
         guard let base = CVPixelBufferGetBaseAddress(pixel), w > 0, h > 0 else {
-            return "首帧亮度探针：像素缓冲读不到（\(w)x\(h)）"
+            return ("亮度探针：像素缓冲读不到（\(w)x\(h)）", 0)
         }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixel)
         let ptr = base.assumingMemoryBound(to: UInt8.self)
@@ -555,12 +590,12 @@ final class DisplayBox: ObservableObject {
             }
             y += 16
         }
-        guard count > 0 else { return "首帧亮度探针：抽样为空" }
+        guard count > 0 else { return ("亮度探针：抽样为空", 0) }
         let avg = sum / Double(count)
         let pct = Int(Double(nonBlack) / Double(count) * 100)
-        let verdict = avg < 2 ? "帧本身接近纯黑（流/解密/夜视问题）"
+        let verdict = avg < 2 ? "帧本身接近纯黑（服务器发黑帧/摄像头未唤醒）"
             : "帧有内容（若仍黑是显示层上屏问题）"
-        return "首帧亮度探针：\(w)x\(h) 平均亮度 \(String(format: "%.1f", avg))/255，非黑像素 \(pct)% → \(verdict)"
+        return ("亮度探针：\(w)x\(h) 平均亮度 \(String(format: "%.1f", avg))/255，非黑像素 \(pct)% → \(verdict)", avg)
     }
 
     func refreshDiag() {
@@ -593,7 +628,7 @@ final class DisplayBox: ObservableObject {
             lines.append("视频 PTS：首 \(String(format: "%.2f", f)) 尾 \(String(format: "%.2f", l))（跨度 \(String(format: "%.2f", l - f)) 秒）")
         }
         if stallNotified {
-            lines.append("卡住检测：15 秒没解出帧，已自动重取流一次")
+            lines.append("卡住检测：15 秒没解出帧，已自动换下一招")
         }
         diag = fetchDiag + lines
     }
@@ -657,7 +692,9 @@ struct VideoView: View {
                         .frame(maxWidth: .infinity)
                         .clipShape(RoundedRectangle(cornerRadius: 20))
                             .onAppear {
-                                box.onStall = { model.retryVideoOnce() }
+                                box.onStall = { model.videoNeedsNextAttempt(reason: "15 秒没解出帧") }
+                                box.onBlackFrame = { model.videoNeedsNextAttempt(reason: $0) }
+                                box.onBrightFrame = { model.videoBrightnessOK(avg: $0) }
                                 box.load(url: url, generation: model.hlsGeneration)
                             }
                             .onChange(of: model.hlsGeneration) { _, _ in
@@ -677,7 +714,7 @@ struct VideoView: View {
                     Button {
                         Task { await model.loadVideo() }
                     } label: {
-                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（HLS，自研解码）",
+                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（唤醒+自动试流）",
                               systemImage: "play.circle.fill")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -1002,7 +1039,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第七版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第八版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {

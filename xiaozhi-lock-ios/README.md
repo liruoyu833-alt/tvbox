@@ -46,3 +46,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第六版 v2.4 重新提交触发 2（同一份修复后代码抢机器）。
 - 第七版 v2.5：视频改 VideoToolbox 硬解（按 DTS 顺序送帧、首帧亮度探针、16:9 画面区、截图用像素帧）；关锁记录改解析 door-lock/records 并去重合并（operate-records 1108 不存在、report-logs 28841101 未开通已注明）；相册封面按官方 AES/CBC 文件头格式解密、事件类型补全；成员 501/联动 1106 改明确说明并试 codes 子集；lock_motor_state 等状态量改只读、永不下发；临时密码补 type=0。
 - 第七版 v2.5 打包触发 2（同一份最终代码抢机器）。
+- 第八版 v2.6：第七版实测猫眼帧本身纯黑（VT解312帧亮度0.4）——取流前按官方低功耗唤醒写法下发 wireless_awake=true×3 并轮询状态，亮度探针持续监测，黑帧自动逐招换取流方式（HLS带uid重试→RTSP同管线解码→关隐私+HLS→RTSP无uid，上限4招，诊断逐招记录）；相册事件加详情页（mediaPath/mediaKey 视频 AES/CBC 解密本地播放、大图、180°方向修正）；日志页告警/开门子页签修复（此前写死禁用）。

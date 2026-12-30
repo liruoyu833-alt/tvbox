@@ -1,11 +1,13 @@
 import SwiftUI
 import UIKit
+import AVKit
 
 // MARK: - 记录页（相册 / 日志 / 通知，对齐智能生活）
 
 struct RecordsView: View {
     @EnvironmentObject var model: AppModel
     @State private var tab = 0
+    @State private var logTab = 1
 
     var body: some View {
         NavigationStack {
@@ -59,33 +61,76 @@ struct RecordsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             ForEach(model.albumItems) { item in
-                HStack(spacing: 12) {
-                    AlbumCoverView(item: item)
-                        .frame(width: 84, height: 64)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.typeName).font(.subheadline.bold())
-                        Text(item.timeText).font(.caption).foregroundStyle(.secondary)
+                NavigationLink {
+                    AlbumDetailView(item: item)
+                } label: {
+                    HStack(spacing: 12) {
+                        AlbumCoverView(item: item)
+                            .frame(width: 84, height: 64)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.typeName).font(.subheadline.bold())
+                                .foregroundStyle(.primary)
+                            Text(item.timeText).font(.caption)
+                                .foregroundStyle(.secondary)
+                            if !item.mediaPath.isEmpty {
+                                Label("有视频，点开播放", systemImage: "play.circle.fill")
+                                    .font(.caption2).foregroundStyle(.orange)
+                            }
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                    Spacer()
+                    .padding(10)
+                    .glassCard(corner: 16)
                 }
-                .padding(10)
-                .glassCard(corner: 16)
+                .buttonStyle(.plain)
             }
-            Text("封面图按官方 AES/CBC 格式解密显示。免费 3 天视频/14 天图片是智能生活权益，云 API 未必全给。")
+            Text("封面/视频按官方 AES/CBC 格式解密，点开看大图和事件视频。免费 3 天视频/14 天图片是智能生活权益，云 API 未必全给。")
                 .font(.caption2).foregroundStyle(.secondary)
         }
     }
 
     private var logSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Picker("日志", selection: .constant(1)) {
+            Picker("日志", selection: $logTab) {
                 Text("告警消息").tag(0)
                 Text("开门记录").tag(1)
             }
             .pickerStyle(.segmented)
-            .disabled(true)
-            if model.openLogs.isEmpty {
+            .onChange(of: logTab) { _, newValue in
+                Task {
+                    if newValue == 0 { await model.loadAlarms() }
+                    else { await model.refreshHome() }
+                }
+            }
+            if logTab == 0 {
+                if model.alarmEntries.isEmpty {
+                    Text(model.alarmMessage.isEmpty
+                         ? "暂无告警/门铃事件，或还没刷新成功"
+                         : model.alarmMessage)
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.alarmEntries) { entry in
+                        HStack(spacing: 10) {
+                            Image(systemName: "bell.fill").foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.title).font(.subheadline.bold())
+                                if !entry.detail.isEmpty {
+                                    Text(entry.detail).font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Text(entry.timeText).foregroundStyle(.secondary)
+                                .font(.caption)
+                        }
+                        .padding(10)
+                        .glassCard(corner: 14)
+                    }
+                }
+            } else if model.openLogs.isEmpty {
                 Text("暂无记录，或还没刷新成功").font(.footnote).foregroundStyle(.secondary)
             } else {
                 ForEach(model.openLogs) { log in
@@ -167,6 +212,7 @@ struct AlbumCoverView: View {
             Color.black.opacity(0.25)
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
+                    .rotationEffect(.degrees(Double(item.angle)))
             } else if failed {
                 VStack(spacing: 3) {
                     Image(systemName: "photo").foregroundStyle(.secondary)
@@ -192,6 +238,126 @@ struct AlbumCoverView: View {
             image = img; return
         }
         failed = true
+    }
+}
+
+/// 相册事件详情（第八版）：大图 + 事件视频解密播放。
+/// albums-media 字段（官方文档）：fileUrl/fileKey 封面图，mediaPath/mediaKey
+/// 事件视频，mediaBucket 仓库；影像 AES/CBC 文件头格式同封面解密。
+struct AlbumDetailView: View {
+    let item: AlbumItem
+    @State private var image: UIImage? = nil
+    @State private var player: AVPlayer? = nil
+    @State private var note = ""
+    @State private var loadingVideo = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let player {
+                    VideoPlayer(player: player)
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .rotationEffect(.degrees(Double(item.angle)))
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .onAppear { player.play() }
+                        .onDisappear { player.pause() }
+                } else if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .rotationEffect(.degrees(Double(item.angle)))
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                } else {
+                    ZStack {
+                        Color.black.opacity(0.25)
+                        ProgressView()
+                    }
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.typeName).font(.headline)
+                    Text(item.timeText).font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                if !item.mediaPath.isEmpty {
+                    Button {
+                        Task { await loadVideo() }
+                    } label: {
+                        Label(loadingVideo ? "视频解密中…" : "播放事件视频",
+                              systemImage: "play.circle.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .disabled(loadingVideo)
+                } else {
+                    Text("这条事件接口没给视频地址（mediaPath 为空），只有封面图。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if !note.isEmpty {
+                    Text(note).font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("画面方向按 \(item.angle)° 修正（封面实测上下颠倒）。视频解密落本地临时文件播放，不上传。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding()
+        }
+        .background(WarmBackground())
+        .navigationTitle("事件详情")
+        .task { await loadImage() }
+    }
+
+    private func loadImage() async {
+        guard image == nil, !item.fileURL.isEmpty,
+              let url = URL(string: item.fileURL),
+              let (data, _) = try? await URLSession.shared.data(from: url)
+        else { return }
+        if let img = UIImage(data: data) { image = img; return }
+        if let plain = TuyaClient.decryptAlbumCover(data: data, fileKey: item.fileKey),
+           let img = UIImage(data: plain) {
+            image = img
+        }
+    }
+
+    private func loadVideo() async {
+        loadingVideo = true
+        defer { loadingVideo = false }
+        note = ""
+        guard item.mediaPath.hasPrefix("http"),
+              let url = URL(string: item.mediaPath) else {
+            note = "视频地址不是完整 URL（mediaPath=\(String(item.mediaPath.prefix(40)))…，bucket=\(item.mediaBucket)），云 API 没给可直接下载的地址，截图发我定位。"
+            return
+        }
+        guard let (data, response) = try? await URLSession.shared.data(from: url) else {
+            note = "视频下载失败（网络错误）"
+            return
+        }
+        let http = (response as? HTTPURLResponse)?.statusCode ?? 0
+        var plain = TuyaClient.decryptAlbumCover(data: data, fileKey: item.mediaKey)
+        var how = "AES/CBC 解密"
+        if plain == nil {
+            plain = data
+            how = "未解密直读"
+        }
+        guard let plain, plain.count > 1024 else {
+            note = "视频数据异常：HTTP \(http)，下载 \(data.count) 字节，解密后 \(plain?.count ?? 0) 字节"
+            return
+        }
+        let ext = plain.prefix(12).range(of: Data("ftyp".utf8)) != nil ? "mp4" : "mov"
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("album-\(Int(item.timestamp)).\(ext)")
+        do {
+            try plain.write(to: file, options: .atomic)
+        } catch {
+            note = "视频落本地失败：\(error.localizedDescription)"
+            return
+        }
+        player = AVPlayer(url: file)
+        note = "视频已就绪（\(how)，\(plain.count / 1024) KB），点播放；黑屏把这行截图。"
     }
 }
 
