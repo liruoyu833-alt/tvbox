@@ -633,7 +633,7 @@ final class DisplayBox: ObservableObject {
             lines.append("视频 PTS：首 \(String(format: "%.2f", f)) 尾 \(String(format: "%.2f", l))（跨度 \(String(format: "%.2f", l - f)) 秒）")
         }
         if stallNotified {
-            lines.append("卡住检测：15 秒没解出帧，已自动换下一招")
+            lines.append("卡住检测：15 秒没解出帧，已自动重新取流")
         }
         diag = fetchDiag + lines
     }
@@ -741,7 +741,7 @@ struct VideoView: View {
                     Button {
                         Task { await model.loadVideo() }
                     } label: {
-                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面（唤醒+自动试流）",
+                        Label(model.loadingVideo ? "取流中…" : "获取猫眼画面",
                               systemImage: "play.circle.fill")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -807,7 +807,7 @@ struct VideoView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         if model.videoDiag.isEmpty {
-                            Text("点上面按钮取流后这里显示取流变体、m3u8 清单与播放状态。")
+                            Text("点上面按钮取流后这里显示取流与播放状态。")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -826,7 +826,7 @@ struct VideoView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("事件录像（云存储）", systemImage: "film.stack")
                             .font(.headline)
-                        Text("事件视频在「记录-相册」点开事件播放（相册 mediaPath 与开门/告警记录 media_infos 两路合并）。云存储 HLS 回放官方强制 callback 回调服务取解密密钥，纯手机 App 缺公网回调，这一环仍断；诊断第 17 项探针显示每路结果。")
+                        Text("事件在「记录-相册」点开看封面大图；云 API 只给封面图，事件视频拿不到（智能生活免费 3 天视频是其 App 权益）。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .padding()
@@ -1155,7 +1155,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第十一版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第十二版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {

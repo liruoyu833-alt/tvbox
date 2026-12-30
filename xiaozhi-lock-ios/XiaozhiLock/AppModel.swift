@@ -112,7 +112,8 @@ final class AppModel: ObservableObject {
     @Published var supportsWebRTC: Bool? = nil
     @Published var loadingVideo = false
     private var videoAttempt = 0
-    static let videoMaxAttempts = 4
+    static let videoMaxAttempts = 3
+    private var videoSucceeded = false
 
     @Published var unlockMessage: String = ""
     @Published var unlocking = false
@@ -481,43 +482,40 @@ final class AppModel: ObservableObject {
         diagItems = items
     }
 
-    // MARK: - 视频（第九版：RTSP Digest 鉴权优先 + DP 探针 + type 变体）
+    // MARK: - 视频（第十二版精简：只留 RTSP 无 uid Digest 一条路）
     //
-    // 第八版实测 4 招全黑：wireless_awake 本锁不支持（2008，指令集/状态均无
-    // 此 DP，basic_private/nightvision 未上报）；带 uid 恒 115001；无 uid HLS
-    // 90 帧纯黑亮度 0.4；RTSP 无 uid DESCRIBE 401。
-    // 官方核实：门锁标准状态集里视频锁可下发 DP 只有 basic_osd/private/
-    // nightvision/wireless_awake/stay_*（+photo_mode/dormant_switch），
-    // video_request_realtime 是设备→云上报（DP63，SDK 回调）不可下发，
-    // doorbell 仅上报；allocate 官方 type 只有 RTSP/HLS 两值（大小写两版文档
-    // 不一）。官方 RTSP 示例地址带 userinfo（rtsps://echo:密码@主机:443/...），
-    // 第八版客户端只发 Basic 且剥 userinfo 有 bug——第九版 Digest 鉴权重试。
-    // 招式：1 RTSP 无 uid(Digest) 2 可写视频 DP 逐个试→HLS 无 uid
-    //       3 RTSP 大写 type 无 uid 4 RTSP/HLS 带 uid 重试
-    // 绝不下发开锁类 code；DP 只下发指令集里列出且官方标注可写的。
+    // 实测结论：HLS 无 uid 恒黑帧、带 uid 恒 115001、本锁无可下发唤醒 DP，
+    // 只有 RTSP 无 uid Digest 能读画面（第十版亮度 68.9、第十一版招3 亮度
+    // 70.5）。第十一版 bug：招3 已出图后旧的卡住/黑帧回调又触发招4，
+    // 把画面弄没。第十二版删掉其余招式，只做这一条：15 秒没解出帧就
+    // 重新 allocate 重试（type 大小写交替，视为同一路），最多 3 次；
+    // 一旦亮度确认出图立即锁定，绝不再重试/换招。
 
     func loadVideo() async {
         videoAttempt = 0
+        videoSucceeded = false
         videoDiag = []
         await runVideoAttempt()
     }
 
-    /// 黑帧/卡住时 DisplayBox 回调：自动下一招（有上限）。
+    /// 15 秒没解出帧/黑帧时 DisplayBox 回调：重新 allocate 重试（有上限）。
+    /// 已出图则直接忽略——出图后绝不换招（第十一版 bug 修复）。
     func videoNeedsNextAttempt(reason: String) {
-        guard !loadingVideo else { return }
+        guard !videoSucceeded, !loadingVideo else { return }
         if videoAttempt >= Self.videoMaxAttempts {
-            videoDiag.append("自动尝试已达上限 \(Self.videoMaxAttempts) 招仍无画面（\(reason)）。把诊断整块截图。")
-            videoDiag.append("结论：云 HLS 给黑帧、RTSP 鉴权结果与 DP 清单见上逐招记录；本锁指令集无 wireless_awake/basic_private 等视频 DP，video_request_realtime 官方为设备上报（DP63）不可下发，allocate 官方只有 type=RTSP/HLS 两值。云 API 这条路到顶，下一步评估 Smart App SDK + 门锁/IPC SDK（官方音视频能力走 SDK 的 P2P 通道），需确认开发版授权与是否重新配网，不假装云端能修。")
-            videoMessage = "试了 \(Self.videoMaxAttempts) 种方式仍无画面，诊断整块截图发我；下一步评估官方 SDK 路线。"
+            videoDiag.append("重试 \(Self.videoMaxAttempts) 次仍无画面（\(reason)）。把诊断整块截图。")
+            videoMessage = "重试 \(Self.videoMaxAttempts) 次仍无画面，诊断整块截图发我。"
             return
         }
-        videoDiag.append("上一招无画面（\(reason)），自动换下一招…")
+        videoDiag.append("本次无画面（\(reason)），重新取流重试…")
         Task { await runVideoAttempt() }
     }
 
     func videoBrightnessOK(avg: Double) {
-        videoDiag.append("亮度探针：平均亮度 \(String(format: "%.1f", avg))/255，帧有内容，猫眼出图（第 \(videoAttempt) 招）")
-        videoMessage = "猫眼画面已出（第 \(videoAttempt) 招取流方式）。"
+        guard !videoSucceeded else { return }
+        videoSucceeded = true
+        videoDiag.append("亮度探针：平均亮度 \(String(format: "%.1f", avg))/255，猫眼出图（第 \(videoAttempt) 次取流），不再重试。")
+        videoMessage = "猫眼画面已出。"
     }
 
     private func runVideoAttempt() async {
@@ -525,141 +523,35 @@ final class AppModel: ObservableObject {
             videoMessage = "还没填凭据，先去设置页填写"
             return
         }
+        guard !videoSucceeded else { return }
         videoAttempt += 1
         let attempt = videoAttempt
         loadingVideo = true
         defer { loadingVideo = false }
         hlsURL = nil
         var lines = videoDiag
-        lines.append("—— 第 \(attempt)/\(Self.videoMaxAttempts) 招 ——")
+        lines.append("—— 第 \(attempt)/\(Self.videoMaxAttempts) 次取流（RTSP 无 uid）——")
         videoDiag = lines
         func log(_ line: String) { lines.append(line); videoDiag = lines }
 
-        // 1) DP/指令集快照：找唤醒/视频相关 code
-        let status = await c.deviceStatusDP()
-        var dpValues: [String: String] = [:]
-        if status.success, let arr = status.result as? [[String: Any]] {
-            parseDPs(arr)
-            for dp in dps { dpValues[dp.code] = dp.value }
-        }
-        var functionCodes: Set<String> = []
-        let funcs = await c.deviceFunctions()
-        if funcs.success, let dict = funcs.result as? [String: Any],
-           let arr = dict["functions"] as? [[String: Any]] {
-            functionCodes = Set(arr.compactMap { $0["code"] as? String })
-        }
-        let hints = ["awake", "wake", "video", "camera", "private", "night",
-                     "dormant", "photo", "doorbell", "pir", "motion", "record",
-                     "sleep", "ipc"]
-        let relevant = Set(dpValues.keys).union(functionCodes)
-            .filter { code in hints.contains { code.contains($0) } }
-            .sorted()
-        if relevant.isEmpty {
-            log("视频相关 DP：状态/指令集里都没找到唤醒类 code（状态 \(dpValues.count) 个、指令集 \(functionCodes.count) 个）")
-        } else {
-            log("视频相关 DP：" + relevant.map {
-                "\($0)=\(dpValues[$0] ?? "（未上报）")\(functionCodes.contains($0) ? "[可下发]" : "")"
-            }.joined(separator: "，"))
-        }
-
-        // 2) DP 探针（第九版）：只下发指令集列出且官方可写的视频相关 DP。
-        // wireless_awake 第八版实测 2008 不支持，不再重复下发；
-        // video_request_realtime/doorbell 官方仅上报，不下发。
-        log("DP 说明：wireless_awake 本锁不支持（第八版 2008）；video_request_realtime/doorbell 官方仅上报不可下发")
-        if attempt == 2 {
-            let candidates: [(String, Any, String)] = [
-                ("basic_private", false, "关隐私模式"),
-                ("basic_nightvision", "2", "夜视开"),
-                ("photo_mode", "standard", "拍照模式标准"),
-                ("dormant_switch", false, "关休眠开关"),
-                ("basic_osd", true, "时间水印开"),
-            ]
-            let writable = candidates.filter { functionCodes.contains($0.0) }
-            if writable.isEmpty {
-                log("DP 探针：指令集里没有可写的视频 DP（basic_private/nightvision/photo_mode/dormant_switch/basic_osd 均未列出），无可下发唤醒 code")
-            } else {
-                for (code, value, label) in writable {
-                    let before = dpValues[code] ?? "未上报"
-                    let r = await c.sendCommand(code: code, value: value)
-                    log("DP 探针 \(label) \(code)=\(value)：\(r.success ? "成功" : r.summaryLine)（下发前 \(before)）")
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    let st = await c.deviceStatusDP()
-                    if st.success, let arr = st.result as? [[String: Any]] {
-                        parseDPs(arr)
-                        for dp in dps { dpValues[dp.code] = dp.value }
-                    }
-                    log("DP 探针后 \(code)=\(dpValues[code] ?? "未上报")")
-                }
-            }
-        }
-
-        // 4) 取流变体
-        let uid = await c.ensureUID()
-        log("uid：\(uid.isEmpty ? "为空" : "已拿到（打码 \(Mask.middle(uid, keep: 3))）")")
-        var r: APIResult? = nil
-        var variant = ""
-        func allocate(_ type: String, withUID: Bool, label: String,
-                      retries115001: Int = 0) async -> Bool {
-            for i in 0...retries115001 {
-                let res = await c.allocateStream(type: type, withUID: withUID)
-                if res.success {
-                    r = res; variant = label
-                    log("\(label) 取流：成功")
-                    if let dict = res.result as? [String: Any] {
-                        log("allocate 返回字段：\(dict.keys.sorted().joined(separator: ","))")
-                        let authKeys = dict.keys.filter { field in
-                            ["user", "pass", "token", "auth", "sign", "key"]
-                                .contains { field.lowercased().contains($0) }
-                        }.sorted()
-                        log("allocate 账号/令牌类字段：\(authKeys.isEmpty ? "无（只有 url）" : authKeys.joined(separator: ","))")
-                        if let urlStr = dict["url"] as? String,
-                           let u = URL(string: urlStr) {
-                            let qKeys = URLComponents(url: u, resolvingAgainstBaseURL: false)?
-                                .queryItems?.map(\.name).joined(separator: ",") ?? ""
-                            log("流地址结构：\(u.scheme ?? "?")://\(u.host ?? "?"):\(u.port ?? -1) userinfo=\(u.user != nil ? "有(用户 \(u.user ?? ""))" : "无") query=\(qKeys.isEmpty ? "无" : qKeys)")
-                        }
-                    }
-                    return true
-                }
-                log("\(label) 取流：失败（\(res.summaryLine)）\(i < retries115001 ? "，2 秒后重试" : "")")
-                if res.code != 115001 { break }
-                if i < retries115001 {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                }
-            }
-            return false
-        }
-        switch attempt {
-        case 1:
-            if !(await allocate("rtsp", withUID: false, label: "RTSP 无 uid(Digest)")) {
-                _ = await allocate("hls", withUID: false, label: "HLS 无 uid")
-            }
-        case 2:
-            _ = await allocate("hls", withUID: false, label: "HLS 无 uid(DP探针后)")
-        case 3:
-            if !(await allocate("RTSP", withUID: false, label: "RTSP大写 无 uid")) {
-                _ = await allocate("HLS", withUID: false, label: "HLS大写 无 uid")
-            }
-        default:
-            if !(await allocate("rtsp", withUID: true, label: "RTSP 带 uid", retries115001: 2)) {
-                _ = await allocate("hls", withUID: true, label: "HLS 带 uid", retries115001: 2)
-            }
-        }
-        log("实际使用：\(variant.isEmpty ? "无（本招取流全失败）" : variant)")
-        log("播放方式：分片/RTP 拉取+TS 解复用+VT 硬解显示（第十一版，AAC 未播）")
-
-        if let r, r.success, let result = r.result as? [String: Any],
-           let urlStr = result["url"] as? String, let url = URL(string: urlStr) {
-            hlsURL = url
-            hlsGeneration += 1
-            videoMessage = "第 \(attempt) 招已取到地址（\(variant)），解码中；黑帧会自动换下一招。"
-        } else {
-            videoMessage = "第 \(attempt) 招取流失败，看诊断行。"
-            // 取流全失败也自动下一招（不超上限）
+        // type 大小写两版官方文档不一，交替重试，同一条路
+        let type = attempt % 2 == 1 ? "rtsp" : "RTSP"
+        let res = await c.allocateStream(type: type, withUID: false)
+        guard res.success, let result = res.result as? [String: Any],
+              let urlStr = result["url"] as? String, let url = URL(string: urlStr) else {
+            log("RTSP 取流：失败（\(res.summaryLine)）")
+            videoMessage = "取流失败\(attempt < Self.videoMaxAttempts ? "，自动重试…" : "，看诊断行。")"
             if attempt < Self.videoMaxAttempts {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
                 Task { await runVideoAttempt() }
             }
+            return
         }
+        log("RTSP 取流：成功（\(url.scheme ?? "?")://\(url.host ?? "?"):\(url.port ?? -1)，Digest 鉴权）")
+        log("播放方式：RTSP/RTP 拉取+VT 硬解显示（第十二版，AAC 未播）")
+        hlsURL = url
+        hlsGeneration += 1
+        videoMessage = "已取到地址，解码中…"
     }
     // MARK: - 远程开锁（仅用户二次确认后调用）
 
@@ -883,7 +775,7 @@ final class AppModel: ObservableObject {
         return map[type] ?? "门锁事件（类型 \(type)）"
     }
 
-    // MARK: - 事件视频（第十一版三路合并）
+    // MARK: - 事件视频（相册封面 + 日志媒体匹配）
     //
     // 官方核实（2026-12-30）：
     // ① albums-media 请求参数只有 device_id（无日期/分页/type），返回
@@ -989,95 +881,41 @@ final class AppModel: ObservableObject {
             }
         }
         albumItems = items
-        let order = (dict["orderCode"] as? String)
-            ?? (dict["order_code"] as? String) ?? ""
         let withVideo = items.filter { !$0.mediaPath.isEmpty }.count
         if items.isEmpty {
-            albumMessage = "相册暂无事件。免费 3 天视频/14 天图片是智能生活权益，云 API 只给已开通云存储的事件\(order.isEmpty ? "" : "（套餐 \(order)）")。"
+            albumMessage = "相册暂无事件。"
         } else if withVideo == 0 {
-            albumMessage = "这批事件云 API 只给了封面图：相册 mediaPath 为空，开门/告警记录 media_infos 也没匹配到视频。诊断第 17 项探针显示三路结果；智能生活里能看的免费 3 天视频是其 App 权益，云 API 未必给。\(order.isEmpty ? "" : "套餐 \(order)。")"
+            albumMessage = "这批事件云 API 只给了封面图，没有事件视频（智能生活里的免费 3 天视频是其 App 权益）。"
         } else {
             albumMessage = ""
         }
     }
 
-    /// 第 17 项：事件视频探针（三路逐项结果，字段名全量、值不露）。
+    /// 第 17 项：事件视频结论（第十二版精简，只留一条）。
+    /// 第十一版探针已证实：相册 3 条带视频 0、open-logs 50 条媒体 0、
+    /// alarm-logs 15 条带媒体 1 但无 media_url、云存储 timeline 片段 0，
+    /// 云 API 拿不到事件视频。这里只复核相册带视频条数给结论。
     private func addEventVideoProbe(c: TuyaClient, items: inout [DiagItem]) async {
-        var lines: [String] = []
-        var anyVideo = false
-        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
-        let variants: [(String, [String: String])] = [
-            ("无参数（官方）", [:]),
-            ("分页 page_no/page_size", ["page_no": "1", "page_size": "20"]),
-            ("日期范围 start/end(ms)", ["start_time": "\(nowMs - 30 * 24 * 3600 * 1000)",
-                                        "end_time": "\(nowMs)"]),
-            ("type=video", ["type": "video"]),
-        ]
-        for (name, query) in variants {
-            let r = await c.doorLockAlbums(query: query)
-            guard r.success, let dict = r.result as? [String: Any] else {
-                lines.append("①相册 \(name)：失败 \(r.summaryLine)")
-                continue
-            }
+        let r = await c.doorLockAlbums()
+        var line: String
+        var ok = false
+        if r.success, let dict = r.result as? [String: Any] {
             let arr = (dict["albumList"] as? [[String: Any]])
                 ?? (dict["album_list"] as? [[String: Any]]) ?? []
             let withMedia = arr.filter {
                 !(($0["mediaPath"] as? String) ?? ($0["media_path"] as? String)
                   ?? ($0["mediaUrl"] as? String) ?? "").isEmpty
             }.count
-            if withMedia > 0 { anyVideo = true }
-            let keys = Set(arr.flatMap { $0.keys }).sorted().joined(separator: ",")
-            let order = (dict["orderCode"] as? String)
-                ?? (dict["order_code"] as? String) ?? "无"
-            let types = (dict["eventTypes"] as? [Any])
-                .map { $0.map { String(describing: $0) }.joined(separator: ",") } ?? "无"
-            lines.append("①相册 \(name)：成功 \(arr.count) 条，带视频 \(withMedia) 条，orderCode=\(order)，eventTypes=\(types)，字段=\(keys.isEmpty ? "无" : keys)")
+            ok = withMedia > 0
+            line = ok
+                ? "相册 \(arr.count) 条，带视频 \(withMedia) 条，详情页可播。"
+                : "相册 \(arr.count) 条只给封面图；日志 media_infos 与云存储 timeline 此前探针也无视频，云 API 拿不到事件视频，智能生活免费 3 天视频是其 App 权益。"
+        } else {
+            line = "相册拉取失败：\(r.summaryLine)"
         }
-        for (name, r) in [("open-logs", await c.openLogs(pageSize: 50)),
-                          ("alarm-logs", await c.alarmLogs(pageSize: 50))] {
-            guard r.success, let dict = r.result as? [String: Any] else {
-                lines.append("②\(name) media_infos：失败 \(r.summaryLine)")
-                continue
-            }
-            let arr = (dict["logs"] as? [[String: Any]])
-                ?? (dict["records"] as? [[String: Any]]) ?? []
-            var withInfo = 0, withVideo = 0
-            var keys = Set<String>()
-            for item in arr {
-                let media = Self.firstMediaInfo(item)
-                if !media.fileURL.isEmpty || media.hasVideo { withInfo += 1 }
-                if media.hasVideo { withVideo += 1 }
-                for k in ["media_infos", "mediaInfos", "media_info_list", "mediaInfoList"] {
-                    if let m = (item[k] as? [[String: Any]])?.first {
-                        keys.formUnion(m.keys)
-                    }
-                }
-            }
-            if withVideo > 0 { anyVideo = true }
-            lines.append("②\(name)：\(arr.count) 条，带媒体 \(withInfo) 条，带视频 media_url \(withVideo) 条，媒体字段=\(keys.isEmpty ? "无" : keys.sorted().joined(separator: ","))")
-        }
-        _ = await c.ensureUID()
-        for hours in [24, 24 * 7] {
-            let r = await c.cloudStorageTimeline(hours: hours)
-            if r.success {
-                let text = String(describing: r.result ?? "")
-                let segs = (r.result as? [String: Any])
-                    .flatMap { ($0["list"] as? [Any])?.count }
-                    ?? (r.result as? [Any])?.count ?? -1
-                lines.append("③云存储 timeline 近\(hours)h：成功，片段数=\(segs < 0 ? "未知形态" : "\(segs)")，返回长度 \(text.count) 字符")
-                if segs > 0 { anyVideo = true }
-            } else {
-                lines.append("③云存储 timeline 近\(hours)h：失败 \(r.summaryLine)")
-            }
-        }
-        lines.append("③云存储 HLS 回放：官方 callback 必填，需公网回调服务取解密 Key，纯手机 App 无公网回调，此路断（未发请求，不假装）。")
-        lines.append(anyVideo
-            ? "结论：至少一路给了视频地址/片段，相册详情可播（来源标注在详情页）。"
-            : "结论：三路都没给事件视频——相册只有封面、日志 media_infos 无视频、timeline 无片段或回放缺 callback。智能生活免费 3 天视频是其 App 权益，云 API 这条路拿不到。")
-        items.append(DiagItem(name: "17. 事件视频探针（相册/日志媒体/云存储）",
-                              state: anyVideo ? .ok : .fail,
-                              detail: lines.joined(separator: "\n"),
-                              json: ""))
+        items.append(DiagItem(name: "17. 事件视频",
+                              state: ok ? .ok : .fail,
+                              detail: line, json: ""))
         diagItems = items
     }
 

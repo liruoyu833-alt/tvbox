@@ -332,7 +332,7 @@ struct AlbumDetailView: View {
                     .tint(.orange)
                     .disabled(loadingVideo)
                 } else {
-                    Text("这条事件三路都没拿到视频：相册 mediaPath 为空，开门/告警记录 media_infos 未匹配，云存储回放缺 callback 回调。智能生活里能看的免费 3 天视频是其 App 权益。诊断第 17 项探针可看每路结果。")
+                    Text("这条事件云 API 只给了封面图，没有事件视频（智能生活免费 3 天视频是其 App 权益）。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if !item.mediaSource.isEmpty {
@@ -343,7 +343,7 @@ struct AlbumDetailView: View {
                     Text(note).font(.footnote)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("画面方向按顺时针 \(item.angle)° 修正（第八版 180° 后人横躺头朝东，第九版改 90°）。视频解密落本地临时文件播放，不上传。")
+                Text("画面方向按顺时针 \(item.angle)° 修正。")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             .padding()
