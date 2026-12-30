@@ -798,6 +798,15 @@ final class TuyaClient {
         addKey("fileKey", Data(fileKey.utf8))
         addKey("mediaKey-MD5", Data(Insecure.MD5.hash(data: Data(mediaKey.utf8))))
         addKey("fileKey-MD5", Data(Insecure.MD5.hash(data: Data(fileKey.utf8))))
+        // 第三十版：密钥变体（AES-256 拼接/逆序/大小写/MD5hex32/SHA256）
+        addKey("mediaKey×2", Data((mediaKey + mediaKey).utf8))
+        addKey("fileKey×2", Data((fileKey + fileKey).utf8))
+        addKey("mediaKey逆序", Data(mediaKey.reversed().utf8))
+        addKey("mediaKey大写", Data(mediaKey.uppercased().utf8))
+        addKey("mediaKey小写", Data(mediaKey.lowercased().utf8))
+        addKey("mediaKey-MD5hex32", Data(Insecure.MD5.hash(data: Data(mediaKey.utf8))
+            .map { String(format: "%02x", $0) }.joined().utf8))
+        addKey("mediaKey-SHA256", Data(SHA256.hash(data: Data(mediaKey.utf8))))
         for seed in seeds where !seed.value.isEmpty {
             for (label, s) in [("mk+种子", mediaKey + seed.value),
                                ("种子+mk", seed.value + mediaKey),
@@ -913,6 +922,23 @@ final class TuyaClient {
             }
         }
         chains.sort { $0.score > $1.score }
+        // 第三十版：实测帧结构 40起/24字节帧头/长度u32le@20，176帧尾余16。
+        // 全解析前 3 帧帧头（hex + u32le 字段），看时间戳/序号/IV 位置。
+        if bytes.count > 64 {
+            var pos = 40
+            for fi in 0..<3 where pos + 24 <= bytes.count {
+                let headBytes = Array(bytes[pos..<(pos + 24)])
+                let hex = headBytes.map { String(format: "%02x", $0) }
+                    .joined(separator: " ")
+                let fields = (0..<6).map { u32le(pos + $0 * 4) }
+                diag += "\n帧头\(fi) @\(pos) \(hex)"
+                diag += "\n帧头\(fi)字段u32le \(fields.map(String.init).joined(separator: ","))"
+                let plen = u32le(pos + 20)
+                guard plen >= 16, plen <= 2_000_000,
+                      pos + 24 + plen <= bytes.count else { break }
+                pos += 24 + plen
+            }
+        }
         diag += "\n自洽帧链 \(chains.count) 条"
         for c in chains.prefix(3) {
             diag += "\n链 起\(c.start) 头\(c.headerLen) \(c.lenName)"
@@ -941,6 +967,16 @@ final class TuyaClient {
             case "帧头尾16":
                 let s = head + max(0, headerLen - 16)
                 for i in 0..<16 where s + i < bytes.count { iv[i] = bytes[s + i] }
+            case "帧头@0", "帧头@4", "帧头@8":
+                let off = kind == "帧头@0" ? 0 : kind == "帧头@4" ? 4 : 8
+                for i in 0..<16 where head + off + i < bytes.count {
+                    iv[i] = bytes[head + off + i]
+                }
+            case "帧头尾8重复":
+                let st = head + max(0, headerLen - 8)
+                for i in 0..<16 where st + (i % 8) < bytes.count {
+                    iv[i] = bytes[st + (i % 8)]
+                }
             case "MD5(key+序号)":
                 var d = key; d.append(Data(String(idx).utf8))
                 return Data(Insecure.MD5.hash(data: d))
@@ -978,6 +1014,31 @@ final class TuyaClient {
                     : mode == "CFB" ? CCMode(kCCModeCFB) : CCMode(kCCModeOFB)
                 return aesStream(data: Data(payload.prefix(limit)), key: key,
                                  iv: iv, mode: modeCode)
+            case "CBC只解首块", "ECB只解首块", "CBC只解首1K", "CTR只解首1K",
+                 "CBC只解首4K", "CTR只解首4K":
+                let headLen = mode.hasSuffix("首块") ? 16
+                    : mode.hasSuffix("首1K") ? 1024 : 4096
+                let encCount = min(payload.count, headLen)
+                let enc = Data(payload.prefix(encCount))
+                let plainHead: Data?
+                if mode.hasPrefix("CBC") {
+                    plainHead = aesCBC(data: Data(enc.prefix(encCount / 16 * 16)),
+                                       key: key, iv: iv, pkcs7: false)
+                } else if mode.hasPrefix("ECB") {
+                    plainHead = aesECB(data: Data(enc.prefix(encCount / 16 * 16)),
+                                       key: key, encrypt: false, pkcs7: false)
+                } else {
+                    plainHead = aesStream(data: enc, key: key, iv: iv,
+                                          mode: CCMode(kCCModeCTR))
+                }
+                guard let plainHead else { return nil }
+                var out = plainHead
+                let restStart = plainHead.count
+                if limit > restStart, payload.count > restStart {
+                    out.append(payload.subdata(
+                        in: restStart..<min(payload.count, limit)))
+                }
+                return out
             case "XOR":
                 let kb = [UInt8](key)
                 var b = [UInt8](payload.prefix(limit))
@@ -988,19 +1049,23 @@ final class TuyaClient {
             }
         }
         let ivKinds = ["零IV", "IV=key", "序号LE首", "序号LE尾", "序号BE尾",
-                       "帧头首16", "帧头尾16", "MD5(key+序号)"]
+                       "帧头首16", "帧头尾16", "MD5(key+序号)",
+                       "帧头@0", "帧头@4", "帧头@8", "帧头尾8重复"]
         let modes = ["CBC", "ECB", "CTR", "CFB", "OFB", "XOR",
-                     "CBC帧内IV", "CBC官方帧布局"]
+                     "CBC帧内IV", "CBC官方帧布局",
+                     "CBC只解首块", "ECB只解首块", "CBC只解首1K",
+                     "CTR只解首1K", "CBC只解首4K", "CTR只解首4K"]
         for chain in chains.prefix(12) {
             for (kname, key) in keys {
                 for mode in modes {
                     for ivKind in ivKinds
                     where mode == "CBC" || mode == "CTR" || mode == "CFB"
-                        || mode == "OFB" || ivKind == "零IV" {
+                        || mode == "OFB" || mode.contains("只解")
+                        || ivKind == "零IV" {
                         guard let first = chain.frames.first,
                               let head = decryptFrame(mode: mode, ivKind: ivKind,
                                                       key: key, idx: 0, chain: chain,
-                                                      frame: first, limit: 65536),
+                                                      frame: first, limit: 8192),
                               headLooksMedia(head) else { continue }
                         var plain = Data()
                         var ok = true
