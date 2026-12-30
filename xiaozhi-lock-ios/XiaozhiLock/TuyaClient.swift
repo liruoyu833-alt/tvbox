@@ -503,7 +503,9 @@ final class TuyaClient {
     /// 说明本锁 mediaKey 处理不同，逐变体试：密钥原文/hex/Base64/MD5/
     /// 首尾16/封面 fileKey × CBC布局/CBC头IV/CBC零IV/ECB，含无填充。
     static func mediaPlainCandidates(data: Data, mediaKey: String,
-                                     fileKey: String) -> [(name: String, plain: Data)] {
+                                     fileKey: String,
+                                     extraKeys: [(name: String, value: String)] = [])
+        -> [(name: String, plain: Data)] {
         var keys: [(String, Data)] = []
         func addKey(_ name: String, _ key: Data?) {
             guard let key, [16, 24, 32].contains(key.count),
@@ -524,6 +526,18 @@ final class TuyaClient {
                    .map { String(format: "%02x", $0) }.joined().prefix(16).utf8))
         addKey("fileKey原文", Data(fileKey.utf8))
         addKey("fileKey-hex", hexData(fileKey))
+        // 第二十八版：未用密钥字段/localKey 候选（原文/hex/base64/MD5）
+        for e in extraKeys {
+            let v = e.value.trimmingCharacters(in: .whitespaces)
+            addKey("\(e.name)原文", Data(v.utf8))
+            if v.count > 16 {
+                addKey("\(e.name)首16", Data(v.prefix(16).utf8))
+                addKey("\(e.name)尾16", Data(v.suffix(16).utf8))
+            }
+            addKey("\(e.name)-hex", hexData(v))
+            addKey("\(e.name)-base64", Data(base64Encoded: v))
+            addKey("\(e.name)-MD5", Data(Insecure.MD5.hash(data: Data(v.utf8))))
+        }
 
         var out: [(String, Data)] = [("未解密直读", data)]
         let trimmed = data.prefix(data.count / 16 * 16)
@@ -649,7 +663,8 @@ final class TuyaClient {
         return nil
     }
 
-    static func mediaContainerParse(data: Data, mediaKey: String, fileKey: String)
+    static func mediaContainerParse(data: Data, mediaKey: String, fileKey: String,
+                                    extraKeys: [(name: String, value: String)] = [])
         -> (plain: Data?, how: String, diag: String) {
         let bytes = [UInt8](data)
         func hex(_ slice: ArraySlice<UInt8>) -> String {
@@ -674,9 +689,19 @@ final class TuyaClient {
             if !strictJPEGFrames(d, limit: 1).isEmpty { return true }
             return h264Info(d) != nil
         }
-        let keyList: [(String, Data)] = [
+        var keyList: [(String, Data)] = [
             ("mediaKey", Data(mediaKey.utf8)), ("fileKey", Data(fileKey.utf8)),
             ("mediaKey-MD5", Data(Insecure.MD5.hash(data: Data(mediaKey.utf8))))]
+        // 第二十八版：额外密钥候选进容器探针（原文+MD5，去重）
+        for e in extraKeys {
+            let v = e.value.trimmingCharacters(in: .whitespaces)
+            for (n, k) in [(e.name, Data(v.utf8)),
+                           ("\(e.name)-MD5", Data(Insecure.MD5.hash(data: Data(v.utf8))))]
+            where [16, 24, 32].contains(k.count)
+                && !keyList.contains(where: { $0.1 == k }) {
+                keyList.append((n, k))
+            }
+        }
         let ivList: [(String, Data)] = [
             ("零IV", Data(count: 16)),
             ("IV=mediaKey", Data(mediaKey.utf8).prefix(16)),

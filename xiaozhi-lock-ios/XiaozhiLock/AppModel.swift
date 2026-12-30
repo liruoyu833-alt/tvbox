@@ -57,6 +57,9 @@ struct AlbumItem: Identifiable {
     var filePath: String = ""
     var angle: Int = 90
     var mediaSource: String = ""  // 视频来源：相册/开门记录/告警记录
+    // 第二十八版：相册条目全部字段诊断（打码）+ 未用密钥类字段候选
+    var fieldDiag: String = ""
+    var extraKeys: [(name: String, value: String)] = []
 }
 
 struct TempPasswordItem: Identifiable {
@@ -887,7 +890,9 @@ final class AppModel: ObservableObject {
                              filePath: (item["filePath"] as? String)
                                  ?? (item["file_path"] as? String) ?? "",
                              angle: (item["angle"] as? Int) ?? 90,
-                             mediaSource: mediaPath.isEmpty ? "" : "相册")
+                             mediaSource: mediaPath.isEmpty ? "" : "相册",
+                             fieldDiag: Self.maskedFieldDiag(item, title: "相册条目"),
+                             extraKeys: Self.keyCandidates(from: item, prefix: "相册"))
         }.sorted { $0.timestamp > $1.timestamp }
 
         // 路②：open-logs/alarm-logs media_infos 按时间就近匹配（±10 分钟）
@@ -914,6 +919,139 @@ final class AppModel: ObservableObject {
         } else {
             albumMessage = ""
         }
+    }
+
+
+    // MARK: - 第二十八版 媒体字段诊断（打码）与密钥候选
+    // 官方小程序文档确认：ipc-player startMessageVideoPlay 的 encryptKey
+    // 就是相册/日志记录的 mediaKey，不是 localKey。本版把各接口返回的
+    // 全部字段名+值长打码列出，找未用字段；密钥类未用字段与设备
+    // localKey 一并加入严格验证探针，命中与否以真机为准。
+
+    static func maskedValueDesc(_ v: Any) -> String {
+        switch v {
+        case let str as String:
+            let hex = !str.isEmpty && str.allSatisfy { $0.isHexDigit }
+            let b64 = str.count % 4 == 0 && str.allSatisfy {
+                $0.isLetter || $0.isNumber || $0 == "+" || $0 == "/" || $0 == "=" }
+            let cls = hex ? "hex" : (b64 ? "b64样" : "文本")
+            return "String长\(str.count)/\(cls)"
+        case let n as NSNumber:
+            // Bool 在 JSON 里也是 NSNumber，objCType c/B 为布尔
+            let t = String(cString: n.objCType)
+            return (t == "c" || t == "B") ? "Bool=\(n.boolValue)" : "Number=\(n)"
+        case let arr as [Any]:
+            var d = "Array[\(arr.count)]"
+            if let first = arr.first as? [String: Any] {
+                d += "首项字段{\(first.keys.sorted().joined(separator: ","))}"
+            }
+            return d
+        case let dict as [String: Any]:
+            return "Dict{\(dict.keys.sorted().joined(separator: ","))}"
+        case is NSNull:
+            return "null"
+        default:
+            return "\(type(of: v))"
+        }
+    }
+
+    static func maskedFieldDiag(_ dict: [String: Any], title: String) -> String {
+        let lines = dict.keys.sorted().map { "\($0):\(maskedValueDesc(dict[$0]!))" }
+        return "\(title)字段[\(dict.count)] " + lines.joined(separator: "；")
+    }
+
+    /// 未用密钥类字段候选：字段名含 key/secret/encrypt，或长 16/24/32
+    /// 的字母数字串；排除已知已用/非密钥字段。值本身不进诊断。
+    static func keyCandidates(from dict: [String: Any], prefix: String)
+        -> [(name: String, value: String)] {
+        let known: Set<String> = ["mediakey", "media_key", "filekey", "file_key",
+            "mediapath", "media_path", "mediaurl", "media_url", "fileurl",
+            "file_url", "filepath", "file_path", "mediabucket", "media_bucket",
+            "filebucket", "file_bucket", "bucket", "deviceid", "device_id",
+            "id", "uid", "name", "code", "type", "eventtype", "event_type"]
+        var out: [(name: String, value: String)] = []
+        for (k, v) in dict.sorted(by: { $0.key < $1.key }) {
+            guard let str = v as? String, !str.isEmpty,
+                  !known.contains(k.lowercased()) else { continue }
+            let lk = k.lowercased()
+            let keyish = lk.contains("key") || lk.contains("secret")
+                || lk.contains("encrypt") || lk.contains("token")
+            let sized = [16, 24, 32].contains(str.count)
+                && str.allSatisfy { $0.isLetter || $0.isNumber }
+            if keyish || sized { out.append(("\(prefix).\(k)", str)) }
+            if out.count >= 8 { break }
+        }
+        return out
+    }
+
+    /// 开门/告警日志媒体字段诊断 + localKey 候选（播放前调用）。
+    func mediaKeyDiagnostics(for item: AlbumItem) async
+        -> (diag: String, extraKeys: [(name: String, value: String)]) {
+        guard let c = makeClient() else { return ("", []) }
+        var lines: [String] = []
+        var extra: [(name: String, value: String)] = []
+        for (source, r) in [("开门记录", await c.openLogs(pageSize: 50)),
+                            ("告警记录", await c.alarmLogs(pageSize: 50))] {
+            guard r.success, let dict = r.result as? [String: Any] else {
+                lines.append("\(source)拉取失败：\(r.summaryLine)"); continue
+            }
+            lines.append(Self.maskedFieldDiag(dict, title: "\(source)result"))
+            let arr = (dict["logs"] as? [[String: Any]])
+                ?? (dict["records"] as? [[String: Any]]) ?? []
+            // 与事件时间最近的一条记录
+            var best: [String: Any]? = nil; var bestDiff = Double.greatestFiniteMagnitude
+            for rec in arr {
+                var ts = (rec["update_time"] as? Double)
+                    ?? (rec["gmt_create"] as? Double) ?? 0
+                if ts > 10_000_000_000 { ts /= 1000 }
+                if ts > 0, abs(ts - item.timestamp) < bestDiff {
+                    bestDiff = abs(ts - item.timestamp); best = rec
+                }
+            }
+            guard let rec = best else { lines.append("\(source)无记录"); continue }
+            lines.append(Self.maskedFieldDiag(rec, title: "\(source)最近条(差\(Int(bestDiff))秒)"))
+            extra += Self.keyCandidates(from: rec, prefix: source)
+            let mediaArr = (rec["media_infos"] as? [[String: Any]])
+                ?? (rec["mediaInfos"] as? [[String: Any]])
+                ?? (rec["media_info_list"] as? [[String: Any]]) ?? []
+            if let m = mediaArr.first {
+                lines.append(Self.maskedFieldDiag(m, title: "\(source)media_infos首项"))
+                extra += Self.keyCandidates(from: m, prefix: "\(source)媒体")
+                // 日志 media_key 与相册 mediaKey 是否一致（只比对不显示）
+                let logKey = (m["media_key"] as? String) ?? (m["mediaKey"] as? String) ?? ""
+                if !logKey.isEmpty {
+                    lines.append("\(source)media_key长\(logKey.count)，与相册mediaKey\(logKey == item.mediaKey ? "相同" : "不同")")
+                    if logKey != item.mediaKey {
+                        extra.append(("\(source)media_key", logKey))
+                    }
+                }
+            } else {
+                lines.append("\(source)最近条无 media_infos")
+            }
+        }
+        // 设备 localKey（官方：GET /v1.0/devices/{id} 可取，用于密码加解密；
+        // 是否也是帧解密密钥未证实，加入探针）
+        let dev = await c.deviceDetailV1()
+        if dev.success, let d = dev.result as? [String: Any] {
+            lines.append(Self.maskedFieldDiag(d, title: "设备信息result"))
+            for k in ["local_key", "localKey"] {
+                if let v = d[k] as? String, !v.isEmpty {
+                    extra.append(("localKey(设备信息)", v)); break
+                }
+            }
+        } else {
+            lines.append("设备信息拉取失败：\(dev.summaryLine)")
+        }
+        // 去重（同值只留首个）
+        var seen = Set<String>(); var uniq: [(name: String, value: String)] = []
+        for e in extra where !seen.contains(e.value) && e.value != item.mediaKey
+            && e.value != item.fileKey {
+            seen.insert(e.value); uniq.append(e)
+        }
+        lines.append("新增密钥候选[\(uniq.count)]：" +
+            (uniq.isEmpty ? "无" : uniq.map { "\($0.name)长\($0.value.count)" }
+                .joined(separator: "、")))
+        return (lines.joined(separator: "\n"), uniq)
     }
 
     /// 第二十版：播放事件视频前重拉 albums-media，按时间+类型匹配
@@ -952,6 +1090,9 @@ final class AppModel: ObservableObject {
                     ?? (entry["bucket"] as? String) ?? item.fileBucket
                 fresh.filePath = (entry["filePath"] as? String)
                     ?? (entry["file_path"] as? String) ?? item.filePath
+                fresh.fieldDiag = Self.maskedFieldDiag(dict, title: "相册result")
+                    + "\n" + Self.maskedFieldDiag(entry, title: "相册条目")
+                fresh.extraKeys = Self.keyCandidates(from: entry, prefix: "相册")
                 best = fresh
             }
         }

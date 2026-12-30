@@ -410,12 +410,20 @@ struct AlbumDetailView: View {
         note = "正在获取签名视频地址…"; diag = ""
         var cur = item
         if let fresh = await model.refreshAlbumVideo(for: item) { cur = fresh }
+        // 第二十八版：全字段打码诊断 + 未用密钥/localKey 候选
+        let keyDiag = await model.mediaKeyDiagnostics(for: cur)
+        let extraKeys = cur.extraKeys + keyDiag.extraKeys
         let signed = await model.signedAlbumVideoURL(for: cur)
         guard let url = signed.url else {
             note = "事件视频暂时播不了：官方签名地址没拿到，封面可正常看和保存。"
-            diag = signed.diag; return
+            diag = signed.diag
+            if !cur.fieldDiag.isEmpty { diag += "\n" + cur.fieldDiag }
+            if !keyDiag.diag.isEmpty { diag += "\n" + keyDiag.diag }
+            return
         }
         diag = signed.diag
+        if !cur.fieldDiag.isEmpty { diag += "\n" + cur.fieldDiag }
+        if !keyDiag.diag.isEmpty { diag += "\n" + keyDiag.diag }
         guard let (data, response) = try? await URLSession.shared.data(from: url) else {
             note = "事件视频下载失败（网络错误）。"; return
         }
@@ -427,14 +435,16 @@ struct AlbumDetailView: View {
         }
         // 第二十五版：先容器解析（流模式/分段逐帧/结构探针），再整文件变体。
         let container = TuyaClient.mediaContainerParse(
-            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey)
+            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey,
+            extraKeys: extraKeys)
         diag += "\n" + container.diag
         var candidates: [(name: String, plain: Data)] = []
         if let plain = container.plain {
             candidates.append((name: "容器·\(container.how)", plain: plain))
         }
         candidates += TuyaClient.mediaPlainCandidates(
-            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey)
+            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey,
+            extraKeys: extraKeys)
         for (how, rawPlain) in candidates {
             // 偏移扫描：ftyp 不在标准位置时从 ftyp 前 4 字节截起
             var plain = rawPlain
