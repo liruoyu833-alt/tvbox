@@ -143,3 +143,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 <!-- build trigger v4.5 #18 1798657131 -->
 <!-- build trigger v4.5 retrigger1 1798668728 -->
 <!-- build trigger v4.5 retrigger2 1798668744 -->
+<!-- build trigger v4.5 retrigger3 1798668750 -->
