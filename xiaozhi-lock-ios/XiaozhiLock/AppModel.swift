@@ -600,9 +600,9 @@ final class AppModel: ObservableObject {
                     log("\(label) 取流：成功")
                     if let dict = res.result as? [String: Any] {
                         log("allocate 返回字段：\(dict.keys.sorted().joined(separator: ","))")
-                        let authKeys = dict.keys.filter {
+                        let authKeys = dict.keys.filter { field in
                             ["user", "pass", "token", "auth", "sign", "key"]
-                                .contains { k in $0.lowercased().contains(k) }
+                                .contains { field.lowercased().contains($0) }
                         }.sorted()
                         log("allocate 账号/令牌类字段：\(authKeys.isEmpty ? "无（只有 url）" : authKeys.joined(separator: ","))")
                         if let urlStr = dict["url"] as? String,
