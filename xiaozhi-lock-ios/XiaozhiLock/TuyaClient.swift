@@ -1,6 +1,8 @@
 import Foundation
 import CryptoKit
 import CommonCrypto
+import UIKit
+import CoreMedia
 
 /// 涂鸦云 API 客户端（中国数据中心）。
 /// 端点与签名均按涂鸦官方文档核实，出处见 README。
@@ -560,198 +562,173 @@ final class TuyaClient {
         return out
     }
 
-    // MARK: 第二十五版 事件视频容器解析
-    // 实测：25 个整文件 AES 变体全不命中，未解密头 01 00 00 00 00 02 00，
-    // 文件长 mod16=8（非整文件 CBC）。官方文档只有整文件 4+16IV+44 布局，
-    // 无帧容器格式说明。逐路试：CTR/CFB/OFB 流模式、重复 64 字节头分段
-    // 逐段 CBC、长度字段链式行走；全不命中返回结构探针（SOI/EOI 分布、
-    // 重复帧头偏移、头尾 hex）供下轮定性。
+    // MARK: 第二十七版 事件视频严格验证
+    // 第二十六版假命中：随机 SOI/EOI 计数把 OFB 解出的噪声当 MJPEG
+    // （首帧长 92 字节）。本版命中标准收紧：JPEG 帧必须 >2KB、UIImage
+    // 真能解码、尺寸近 864×480（或旋转后 480×864）、至少 3 帧连续可解；
+    // 另加 H.264 路线：Annex B 起始码 + SPS/PPS/IDR 且 SPS 能建格式描述、
+    // 尺寸合理。探针阶段（前 64KB）先过单帧/SPS 严格关，整段解完再验
+    // 多帧，验不过继续试下一组合。全不命中诊断只留结论 + 头64。
+
+    /// 严格 JPEG 帧切分：只收 >2KB、真解码、尺寸合理的帧。
+    /// 返回连续合格帧（遇到不合格帧即停，计连续段）。
+    static func strictJPEGFrames(_ d: Data, limit: Int = 600) -> [UIImage] {
+        let bytes = [UInt8](d)
+        var frames: [UIImage] = []
+        var i = 0
+        while i + 3 < bytes.count, frames.count < limit {
+            guard bytes[i] == 0xFF, bytes[i + 1] == 0xD8 else { i += 1; continue }
+            var j = i + 2
+            while j + 1 < bytes.count, !(bytes[j] == 0xFF && bytes[j + 1] == 0xD9) { j += 1 }
+            guard j + 1 < bytes.count else { break }
+            let frameLen = j + 2 - i
+            if frameLen > 2048,
+               let img = UIImage(data: Data(bytes[i...(j + 1)])),
+               let cg = img.cgImage, Self.reasonableSize(cg.width, cg.height) {
+                frames.append(img)
+            } else if !frames.isEmpty {
+                break // 已有连续合格帧后出现不合格帧，连续段结束
+            }
+            i = j + 2
+        }
+        return frames
+    }
+
+    static func reasonableSize(_ w: Int, _ h: Int) -> Bool {
+        guard w >= 320, w <= 1920, h >= 240, h <= 1920 else { return false }
+        let r = Double(w) / Double(h)
+        return (r >= 1.2 && r <= 2.4) || (r >= 0.42 && r <= 0.84)
+    }
+
+    /// H.264 Annex B 严格识别：起始码分 NAL，须有 SPS(7)/PPS(8)/IDR(5)，
+    /// SPS/PPS 能建 CMVideoFormatDescription 且尺寸合理。
+    static func h264Info(_ d: Data) -> (sps: Data, pps: Data, idrCount: Int,
+                                         width: Int, height: Int)? {
+        let nals = TSDemuxer.splitNALs(d)
+        var sps: Data? = nil, pps: Data? = nil, idr = 0, slices = 0
+        for nal in nals {
+            guard let first = nal.first, first & 0x80 == 0 else { continue }
+            switch first & 0x1F {
+            case 7: if nal.count >= 4, nal.count <= 128 { sps = sps ?? nal }
+            case 8: if nal.count >= 2, nal.count <= 64 { pps = pps ?? nal }
+            case 5: idr += 1; slices += 1
+            case 1: slices += 1
+            default: break
+            }
+        }
+        guard let sps, let pps, idr >= 1, slices >= 3 else { return nil }
+        var desc: CMVideoFormatDescription? = nil
+        let status: OSStatus = sps.withUnsafeBytes { spsRaw in
+            pps.withUnsafeBytes { ppsRaw in
+                let pointers: [UnsafePointer<UInt8>] = [
+                    spsRaw.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    ppsRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)]
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault, parameterSetCount: 2,
+                    parameterSetPointers: pointers,
+                    parameterSetSizes: [sps.count, pps.count],
+                    nalUnitHeaderLength: 4, formatDescriptionOut: &desc)
+            }
+        }
+        guard status == noErr, let desc else { return nil }
+        let dim = CMVideoFormatDescriptionGetDimensions(desc)
+        guard reasonableSize(Int(dim.width), Int(dim.height)) else { return nil }
+        return (sps, pps, idr, Int(dim.width), Int(dim.height))
+    }
+
+    /// 整段严格命中判定（JPEG 多帧连续 / H.264 / ftyp）。
+    static func strictMediaVerdict(_ d: Data) -> String? {
+        if d.count > 12, d.subdata(in: 4..<8) == Data("ftyp".utf8) { return "MP4(ftyp)" }
+        let frames = strictJPEGFrames(d, limit: 8)
+        if frames.count >= 3, let cg = frames[0].cgImage {
+            return "MJPEG \(frames.count)+帧 \(cg.width)×\(cg.height)"
+        }
+        if let h = h264Info(d) {
+            return "H.264 \(h.width)×\(h.height) IDR\(h.idrCount)"
+        }
+        return nil
+    }
+
     static func mediaContainerParse(data: Data, mediaKey: String, fileKey: String)
         -> (plain: Data?, how: String, diag: String) {
         let bytes = [UInt8](data)
         func hex(_ slice: ArraySlice<UInt8>) -> String {
             slice.map { String(format: "%02x", $0) }.joined(separator: " ")
         }
-        func soiCount(_ b: [UInt8]) -> Int {
-            var n = 0; var i = 0
-            while i + 1 < b.count { if b[i] == 0xFF && b[i + 1] == 0xD8 { n += 1; i += 2 } else { i += 1 } }
-            return n
-        }
-        func looksMedia(_ d: Data) -> Bool {
-            let b = [UInt8](d.prefix(8192))
-            if b.count > 8, Array(b[4..<8]) == [UInt8]("ftyp".utf8) { return true }
-            return soiCount([UInt8](d)) > 1
-        }
         var diag = "容器探针：长 \(data.count) mod16=\(data.count % 16)"
         diag += "\n头64 \(hex(bytes.prefix(64)))"
-        diag += "\n尾32 \(hex(bytes.suffix(32)))"
-        diag += "\n原始 SOI \(soiCount(bytes)) 个"
-
-        // 第二十六版：头字段解析。头64 实测：首字节 01，其后 u32 LE 字段
-        // [0,2,20,864,480,0,105,16,0,8000]（帧率20/宽864/高480/帧数105/
-        // 采样8000），即 1+10*4=41 字节容器头，41 起为加密帧数据。
-        // 以 41 为首选起点逐组合探针（先解前64KB，SOI在头/多SOI为命中，
-        // 再整段解），模式 CTR/CFB/OFB/CFB8/CBC/ECB/XOR，IV 多来源。
+        // 头字段小端显示：首字节 01，其后 u32 LE
+        // [0,2,20,864,480,0,105,16,0,8000]（帧率20/宽864/高480/帧数105/采样8000）
         if bytes.count > 41, bytes[0] == 1 {
-            func u32le(_ o: Int) -> Int {
-                Int(bytes[o]) | Int(bytes[o+1]) << 8 | Int(bytes[o+2]) << 16 | Int(bytes[o+3]) << 24
+            let fields = (0..<10).map { k -> UInt32 in
+                let o = 1 + k * 4
+                return UInt32(bytes[o]) | UInt32(bytes[o + 1]) << 8
+                    | UInt32(bytes[o + 2]) << 16 | UInt32(bytes[o + 3]) << 24
             }
-            let fields = (0..<10).map { u32le(1 + $0 * 4) }
-            diag += "\n容器头41字段 \(fields.map(String.init).joined(separator: ","))"
-            func eoiCount(_ b: [UInt8]) -> Int {
-                var n = 0; var i = 0
-                while i + 1 < b.count { if b[i] == 0xFF && b[i+1] == 0xD9 { n += 1; i += 2 } else { i += 1 } }
-                return n
-            }
-            func probeHit(_ d: Data) -> Bool {
-                let b = [UInt8](d)
-                if b.count > 8, Array(b[4..<8]) == [UInt8]("ftyp".utf8) { return true }
-                if b.count > 2, b[0] == 0xFF, b[1] == 0xD8 { return true }
-                return soiCount(b) >= 3 && eoiCount(b) >= 3
-            }
-            let keyList: [(String, Data)] = [
-                ("mediaKey", Data(mediaKey.utf8)), ("fileKey", Data(fileKey.utf8)),
-                ("mediaKey-MD5", Data(Insecure.MD5.hash(data: Data(mediaKey.utf8))))]
-            let ivList: [(String, Data)] = [
-                ("零IV", Data(count: 16)),
-                ("IV=mediaKey", Data(mediaKey.utf8).prefix(16)),
-                ("IV=fileKey", Data(fileKey.utf8).prefix(16)),
-                ("IV@1", data.subdata(in: 1..<17)),
-                ("IV@25", data.subdata(in: 25..<41))]
-            let streamModes: [(String, CCMode)] = [("CTR", CCMode(kCCModeCTR)),
-                ("CFB", CCMode(kCCModeCFB)), ("OFB", CCMode(kCCModeOFB)),
-                ("CFB8", CCMode(kCCModeCFB8))]
-            for start in [41, 40, 42, 44, 48, 56, 64] where bytes.count > start + 4096 {
-                let cipherAll = data.subdata(in: start..<bytes.count)
-                let probeLen = min(cipherAll.count, 65536)
-                let probe = cipherAll.prefix(probeLen)
-                for (kname, key) in keyList where [16, 24, 32].contains(key.count) {
-                    // XOR 重复密钥
-                    let kb = [UInt8](key)
-                    var xored = [UInt8](probe)
-                    for i in xored.indices { xored[i] ^= kb[i % kb.count] }
-                    if probeHit(Data(xored)) {
-                        var full = [UInt8](cipherAll)
-                        for i in full.indices { full[i] ^= kb[i % kb.count] }
-                        let plain = Data(full)
-                        diag += "\n命中 帧头\(start)·\(kname)·XOR SOI \(soiCount(full)) EOI \(eoiCount(full))"
-                        return (plain, "帧头\(start)·\(kname)·XOR", diag)
-                    }
-                    for (ivName, iv) in ivList where iv.count == 16 {
-                        for (mname, mode) in streamModes {
-                            guard let pp = aesStream(data: Data(probe), key: key, iv: iv, mode: mode),
-                                  probeHit(pp),
-                                  let plain = aesStream(data: cipherAll, key: key, iv: iv, mode: mode)
-                            else { continue }
-                            let pb = [UInt8](plain)
-                            diag += "\n命中 帧头\(start)·\(kname)·\(mname)·\(ivName) SOI \(soiCount(pb)) EOI \(eoiCount(pb)) 首帧长\(pb.firstIndex(of: 0xD9) ?? -1)"
-                            return (plain, "帧头\(start)·\(kname)·\(mname)·\(ivName)", diag)
-                        }
-                        // CBC/ECB（探针取整块）
-                        let probeTrim = Data(probe.prefix(probeLen / 16 * 16))
-                        let allTrim = Data(cipherAll.prefix(cipherAll.count / 16 * 16))
-                        for (mname, pp, full) in [
-                            ("CBC", aesCBC(data: probeTrim, key: key, iv: iv, pkcs7: false),
-                             aesCBC(data: allTrim, key: key, iv: iv, pkcs7: false)),
-                            ("ECB", aesECB(data: probeTrim, key: key, encrypt: false, pkcs7: false),
-                             aesECB(data: allTrim, key: key, encrypt: false, pkcs7: false))] {
-                            guard let pp, probeHit(pp), let plain = full else { continue }
-                            let pb = [UInt8](plain)
-                            diag += "\n命中 帧头\(start)·\(kname)·\(mname)·\(ivName) SOI \(soiCount(pb)) EOI \(eoiCount(pb))"
-                            return (plain, "帧头\(start)·\(kname)·\(mname)·\(ivName)", diag)
-                        }
+            diag += "\n容器头41字段(小端) \(fields.map(String.init).joined(separator: ","))"
+        }
+        // 探针关（前 64KB）：单帧严格 JPEG 或 H.264 SPS/PPS/IDR 或 ftyp，
+        // 随机 SOI 不算。整段解完再过 strictMediaVerdict 多帧关。
+        func probePass(_ d: Data) -> Bool {
+            if d.count > 12, d.subdata(in: 4..<8) == Data("ftyp".utf8) { return true }
+            if !strictJPEGFrames(d, limit: 1).isEmpty { return true }
+            return h264Info(d) != nil
+        }
+        let keyList: [(String, Data)] = [
+            ("mediaKey", Data(mediaKey.utf8)), ("fileKey", Data(fileKey.utf8)),
+            ("mediaKey-MD5", Data(Insecure.MD5.hash(data: Data(mediaKey.utf8))))]
+        let ivList: [(String, Data)] = [
+            ("零IV", Data(count: 16)),
+            ("IV=mediaKey", Data(mediaKey.utf8).prefix(16)),
+            ("IV=fileKey", Data(fileKey.utf8).prefix(16)),
+            ("IV@1", data.count > 17 ? data.subdata(in: 1..<17) : Data(count: 16)),
+            ("IV@25", data.count > 41 ? data.subdata(in: 25..<41) : Data(count: 16)),
+            ("IV@4", data.count > 20 ? data.subdata(in: 4..<20) : Data(count: 16))]
+        let streamModes: [(String, CCMode)] = [("CTR", CCMode(kCCModeCTR)),
+            ("CFB", CCMode(kCCModeCFB)), ("OFB", CCMode(kCCModeOFB)),
+            ("CFB8", CCMode(kCCModeCFB8))]
+        for start in [41, 40, 42, 44, 48, 56, 64, 20, 0] where bytes.count > start + 4096 {
+            let cipherAll = data.subdata(in: start..<bytes.count)
+            let probe = cipherAll.prefix(min(cipherAll.count, 65536))
+            for (kname, key) in keyList where [16, 24, 32].contains(key.count) {
+                // XOR 重复密钥
+                let kb = [UInt8](key)
+                var xored = [UInt8](probe)
+                for i in xored.indices { xored[i] ^= kb[i % kb.count] }
+                if probePass(Data(xored)) {
+                    var full = [UInt8](cipherAll)
+                    for i in full.indices { full[i] ^= kb[i % kb.count] }
+                    if let verdict = strictMediaVerdict(Data(full)) {
+                        diag += "\n严格命中 帧头\(start)·\(kname)·XOR \(verdict)"
+                        return (Data(full), "帧头\(start)·\(kname)·XOR", diag)
                     }
                 }
-            }
-            diag += "\n帧头41逐组合探针未命中"
-        }
-        // 重复帧头模式：文件头 4 字节再次出现的偏移
-        if bytes.count > 8 {
-            let pat = Array(bytes[0..<4]); var hits: [Int] = []; var i = 4
-            while i + 4 <= bytes.count, hits.count < 400 {
-                if Array(bytes[i..<(i + 4)]) == pat { hits.append(i); i += 4 } else { i += 1 }
-            }
-            diag += "\n头4字节复现 \(hits.count) 次，前10偏移 \(hits.prefix(10).map(String.init).joined(separator: ","))"
-            if hits.count > 2 {
-                let gaps = zip(hits.dropFirst(), hits).map { $0 - $1 }
-                diag += " 间隔前10 \(gaps.prefix(10).map(String.init).joined(separator: ","))"
-            }
-            // 分段逐段官方布局 CBC
-            if hits.count > 2 {
-                var bounds = [0] + hits + [bytes.count]
-                bounds = Array(Set(bounds)).sorted()
-                for (kname, key) in [("mediaKey", Data(mediaKey.utf8)), ("fileKey", Data(fileKey.utf8))]
-                where [16, 24, 32].contains(key.count) {
-                    var plain = Data(); var okSeg = 0
-                    for s in 0..<(bounds.count - 1) {
-                        let seg = data.subdata(in: bounds[s]..<bounds[s + 1])
-                        guard seg.count > 64 else { continue }
-                        let iv = seg.subdata(in: 4..<20)
-                        let cipher = seg.subdata(in: 64..<seg.count)
-                        let trim = cipher.prefix(cipher.count / 16 * 16)
-                        if let p = aesCBC(data: Data(trim), key: key, iv: iv, pkcs7: false) {
-                            plain.append(p); okSeg += 1
-                        }
-                    }
-                    diag += "\n分段CBC(\(kname)) 段\(bounds.count - 1) 解\(okSeg) SOI \(soiCount([UInt8](plain)))"
-                    if looksMedia(plain) {
-                        return (plain, "分段逐帧CBC·\(kname)", diag)
-                    }
-                }
-            }
-        }
-        // 流模式 CTR/CFB/OFB（长度保持，解释 mod16≠0）
-        let keys: [(String, Data)] = [("mediaKey", Data(mediaKey.utf8)),
-                                      ("fileKey", Data(fileKey.utf8))]
-        let modes: [(String, CCMode)] = [("CTR", CCMode(kCCModeCTR)),
-                                         ("CFB", CCMode(kCCModeCFB)),
-                                         ("OFB", CCMode(kCCModeOFB)),
-                                         ("CFB8", CCMode(kCCModeCFB8))]
-        for (kname, key) in keys where [16, 24, 32].contains(key.count) {
-            for (mname, mode) in modes {
-                for (ivName, iv) in [("IV@4", data.count > 20 ? data.subdata(in: 4..<20) : Data(count: 16)),
-                                     ("零IV", Data(count: 16))] {
-                    for start in [64, 20, 0] where data.count > start + 1024 {
-                        let cipher = data.subdata(in: start..<data.count)
-                        guard let plain = aesStream(data: cipher, key: key, iv: iv, mode: mode)
+                for (ivName, iv) in ivList where iv.count == 16 {
+                    for (mname, mode) in streamModes {
+                        guard let pp = aesStream(data: Data(probe), key: key, iv: iv, mode: mode),
+                              probePass(pp),
+                              let plain = aesStream(data: cipherAll, key: key, iv: iv, mode: mode),
+                              let verdict = strictMediaVerdict(plain)
                         else { continue }
-                        if looksMedia(plain) {
-                            diag += "\n命中流模式 \(kname)·\(mname)·\(ivName)·始\(start) SOI \(soiCount([UInt8](plain)))"
-                            return (plain, "\(kname)·\(mname)·\(ivName)·始\(start)", diag)
-                        }
+                        diag += "\n严格命中 帧头\(start)·\(kname)·\(mname)·\(ivName) \(verdict)"
+                        return (plain, "帧头\(start)·\(kname)·\(mname)·\(ivName)", diag)
+                    }
+                    let probeTrim = Data(probe.prefix(probe.count / 16 * 16))
+                    let allTrim = Data(cipherAll.prefix(cipherAll.count / 16 * 16))
+                    for (mname, pp, full) in [
+                        ("CBC", aesCBC(data: probeTrim, key: key, iv: iv, pkcs7: false),
+                         aesCBC(data: allTrim, key: key, iv: iv, pkcs7: false)),
+                        ("ECB", aesECB(data: probeTrim, key: key, encrypt: false, pkcs7: false),
+                         aesECB(data: allTrim, key: key, encrypt: false, pkcs7: false))] {
+                        guard let pp, probePass(pp), let plain = full,
+                              let verdict = strictMediaVerdict(plain) else { continue }
+                        diag += "\n严格命中 帧头\(start)·\(kname)·\(mname)·\(ivName) \(verdict)"
+                        return (plain, "帧头\(start)·\(kname)·\(mname)·\(ivName)", diag)
                     }
                 }
             }
         }
-        diag += "\n流模式 CTR/CFB/OFB/CFB8 全未命中"
-        // 长度字段链式行走：头 64 字节内 u16/u32 LE/BE 逐个试
-        func u16(_ o: Int, _ be: Bool) -> Int {
-            be ? Int(bytes[o]) << 8 | Int(bytes[o + 1]) : Int(bytes[o]) | Int(bytes[o + 1]) << 8
-        }
-        func u32(_ o: Int, _ be: Bool) -> Int {
-            be ? Int(bytes[o]) << 24 | Int(bytes[o + 1]) << 16 | Int(bytes[o + 2]) << 8 | Int(bytes[o + 3])
-               : Int(bytes[o]) | Int(bytes[o + 1]) << 8 | Int(bytes[o + 2]) << 16 | Int(bytes[o + 3]) << 24
-        }
-        var walks: [String] = []
-        for headSize in [8, 12, 16, 20, 24, 32, 40, 48, 64] {
-            for lenOff in stride(from: 0, to: headSize - 1, by: 2) {
-                for be in [false, true] {
-                    for wide in [false, true] where !wide || lenOff + 4 <= headSize {
-                        var pos = 0; var frames = 0
-                        while pos + headSize <= bytes.count, frames < 2000 {
-                            let len = wide ? u32(pos + lenOff, be) : u16(pos + lenOff, be)
-                            guard len > 0, len < 2_000_000,
-                                  pos + headSize + len <= bytes.count else { break }
-                            pos += headSize + len; frames += 1
-                        }
-                        if frames > 3 {
-                            walks.append("头\(headSize)长@\(lenOff)\(wide ? "u32" : "u16")\(be ? "BE" : "LE") 帧\(frames) 终\(pos)/\(bytes.count)")
-                        }
-                    }
-                }
-            }
-        }
-        diag += "\n长度链行走：" + (walks.isEmpty ? "无自洽组合" : walks.prefix(8).joined(separator: "；"))
+        diag += "\n结论：全部组合严格验证未命中（随机SOI不算），暂播不了"
         return (nil, "", diag)
     }
 

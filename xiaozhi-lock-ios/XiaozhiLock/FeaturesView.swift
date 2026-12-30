@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 import AVKit
 import Photos
+import CoreMedia
+import VideoToolbox
 
 // MARK: - 记录页（相册 / 日志 / 通知，对齐智能生活）
 
@@ -284,6 +286,7 @@ struct AlbumDetailView: View {
     @State private var mjpegFrames: [UIImage] = []
     @State private var mjpegIndex = 0
     @State private var mjpegTask: Task<Void, Never>? = nil
+    @State private var frameFPS = 10
 
     var body: some View {
         ScrollView {
@@ -432,7 +435,6 @@ struct AlbumDetailView: View {
         }
         candidates += TuyaClient.mediaPlainCandidates(
             data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey)
-        var tried: [String] = []
         for (how, rawPlain) in candidates {
             // 偏移扫描：ftyp 不在标准位置时从 ftyp 前 4 字节截起
             var plain = rawPlain
@@ -442,7 +444,6 @@ struct AlbumDetailView: View {
                range.lowerBound >= 4 {
                 plain = plain.subdata(in: (range.lowerBound - 4)..<plain.count)
             }
-            tried.append("\(how) 头 \(rawPlain.prefix(6).map { String(format: "%02x", $0) }.joined(separator: " "))")
             if Self.isVideoFile(plain) || Self.isTSFile(plain) {
                 let file = FileManager.default.temporaryDirectory
                     .appendingPathComponent("album-\(Int(cur.timestamp)).mp4")
@@ -455,16 +456,18 @@ struct AlbumDetailView: View {
                 diag += "\n命中变体：\(how)"
                 return
             }
-            let frames = plain.prefix(8192).range(of: Data([0xFF, 0xD8])) != nil
-                ? Self.mjpegFrames(plain) : []
-            if frames.count > 1 {
+            // 第二十七版严格验证：帧 >2KB、真解码、尺寸合理、≥3 帧连续，
+            // 随机 SOI 不算命中（第二十六版假命中教训）。
+            let frames = TuyaClient.strictJPEGFrames(plain)
+            if frames.count >= 3 {
                 player = nil; videoFile = nil
                 mjpegFrames = frames.map { $0.rotatedClockwise(degrees: cur.angle) }
+                frameFPS = 10
                 mjpegIndex = 0
                 mjpegTask?.cancel()
                 mjpegTask = Task { @MainActor in
                     while !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        try? await Task.sleep(nanoseconds: UInt64(1_000_000_000 / max(frameFPS, 1)))
                         if mjpegFrames.isEmpty { break }
                         mjpegIndex = (mjpegIndex + 1) % mjpegFrames.count
                     }
@@ -472,10 +475,30 @@ struct AlbumDetailView: View {
                 note = "视频已就绪（MJPEG \(frames.count) 帧，\(how)）；保存到相册时会转码为 MP4。"
                 return
             }
+            // 第二十七版 H.264 路线：SPS/PPS/IDR 严格识别后 VT 硬解逐帧。
+            if let info = TuyaClient.h264Info(plain) {
+                let decoded = Self.decodeH264Frames(plain, sps: info.sps, pps: info.pps)
+                if decoded.count >= 3 {
+                    player = nil; videoFile = nil
+                    mjpegFrames = decoded.map { $0.rotatedClockwise(degrees: cur.angle) }
+                    frameFPS = 20
+                    mjpegIndex = 0
+                    mjpegTask?.cancel()
+                    mjpegTask = Task { @MainActor in
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: UInt64(1_000_000_000 / max(frameFPS, 1)))
+                            if mjpegFrames.isEmpty { break }
+                            mjpegIndex = (mjpegIndex + 1) % mjpegFrames.count
+                        }
+                    }
+                    note = "视频已就绪（H.264 \(info.width)×\(info.height) \(decoded.count) 帧，\(how)）；保存到相册时会转码为 MP4。"
+                    diag += "\n严格命中 H.264：\(how)"
+                    return
+                }
+            }
         }
         note = "事件视频解密后识别不出格式，暂时播不了。"
-        diag += "\n下载 \(data.count) 字节，mediaKey 长 \(cur.mediaKey.count)，已试 \(candidates.count) 个变体：\n"
-            + tried.joined(separator: "\n")
+        diag += "\n下载 \(data.count) 字节，mediaKey 长 \(cur.mediaKey.count)，\(candidates.count) 个候选严格验证均未命中。"
     }
 
     static func isVideoFile(_ d: Data) -> Bool {
@@ -486,19 +509,115 @@ struct AlbumDetailView: View {
         d.count > 376 && d[0] == 0x47 && d[188] == 0x47 && d[376] == 0x47
     }
 
-    /// MJPEG：按 JPEG SOI(FFD8)/EOI(FFD9) 切帧（容忍帧间填充）。
-    static func mjpegFrames(_ d: Data) -> [UIImage] {
-        var frames: [UIImage] = []; var i = 0; let bytes = [UInt8](d)
-        while i + 3 < bytes.count {
-            guard bytes[i] == 0xFF, bytes[i + 1] == 0xD8 else { i += 1; continue }
-            var j = i + 2
-            while j + 1 < bytes.count, !(bytes[j] == 0xFF && bytes[j + 1] == 0xD9) { j += 1 }
-            guard j + 1 < bytes.count else { break }
-            if let img = UIImage(data: Data(bytes[i...(j + 1)])) { frames.append(img) }
-            i = j + 2
-            if frames.count >= 600 { break }
+    /// 第二十七版：H.264 Annex B → VT 硬解逐帧出图（同步解码）。
+    /// AU 分组：slice NAL 的 first_mb_in_slice=0 且当前 AU 已有 slice 时开新 AU。
+    static func decodeH264Frames(_ d: Data, sps: Data, pps: Data) -> [UIImage] {
+        var desc: CMVideoFormatDescription? = nil
+        let st: OSStatus = sps.withUnsafeBytes { spsRaw in
+            pps.withUnsafeBytes { ppsRaw in
+                let pointers: [UnsafePointer<UInt8>] = [
+                    spsRaw.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    ppsRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)]
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault, parameterSetCount: 2,
+                    parameterSetPointers: pointers,
+                    parameterSetSizes: [sps.count, pps.count],
+                    nalUnitHeaderLength: 4, formatDescriptionOut: &desc)
+            }
         }
-        return frames
+        guard st == noErr, let desc else { return [] }
+        final class Box { var images: [UIImage] = [] }
+        let box = Box()
+        var session: VTDecompressionSession? = nil
+        let callback: VTDecompressionOutputCallback = { refCon, _, status, _, imageBuffer, _, _ in
+            guard status == noErr, let imageBuffer, let refCon else { return }
+            let box = Unmanaged<Box>.fromOpaque(refCon).takeUnretainedValue()
+            let ci = CIImage(cvPixelBuffer: imageBuffer)
+            let ctx = CIContext()
+            if let cg = ctx.createCGImage(ci, from: ci.extent) {
+                box.images.append(UIImage(cgImage: cg))
+            }
+        }
+        var record = VTDecompressionOutputCallbackRecord(
+            decompressionOutputCallback: callback,
+            decompressionOutputRefCon: Unmanaged.passUnretained(box).toOpaque())
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        guard VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault, formatDescription: desc,
+            decoderSpecification: nil, imageBufferAttributes: attrs as CFDictionary,
+            outputCallback: &record, decompressionSessionOut: &session) == noErr,
+            let session else { return [] }
+        defer { VTDecompressionSessionInvalidate(session) }
+
+        func firstMbIsZero(_ nal: Data) -> Bool {
+            // slice header 首个 ue(v) first_mb_in_slice：跳过 NAL 头与防竞争字节后读位
+            var bits: [UInt8] = []
+            let b = [UInt8](nal.dropFirst())
+            var i = 0
+            while i < b.count, bits.count < 4 {
+                if i + 2 < b.count, b[i] == 0, b[i + 1] == 0, b[i + 2] == 3 {
+                    bits.append(0); bits.append(0); i += 3
+                } else { bits.append(b[i]); i += 1 }
+            }
+            guard let first = bits.first else { return true }
+            return first & 0x80 != 0 // ue(v) 以 1 开头即值为 0
+        }
+        var aus: [[Data]] = []
+        var current: [Data] = []
+        var currentHasSlice = false
+        for nal in TSDemuxer.splitNALs(d) {
+            guard let first = nal.first, first & 0x80 == 0 else { continue }
+            let type = first & 0x1F
+            if type == 9 { // AUD：新 AU 起点
+                if currentHasSlice { aus.append(current); current = []; currentHasSlice = false }
+                continue
+            }
+            if (type == 1 || type == 5), currentHasSlice, firstMbIsZero(nal) {
+                aus.append(current); current = []; currentHasSlice = false
+            }
+            if type == 1 || type == 5 { currentHasSlice = true }
+            if type != 7, type != 8 { current.append(nal) }
+            if aus.count >= 600 { break }
+        }
+        if currentHasSlice { aus.append(current) }
+
+        for (idx, au) in aus.enumerated() {
+            var avcc = Data()
+            for nal in au {
+                var len = UInt32(nal.count).bigEndian
+                withUnsafeBytes(of: &len) { avcc.append(contentsOf: $0) }
+                avcc.append(nal)
+            }
+            var block: CMBlockBuffer? = nil
+            guard CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil,
+                blockLength: avcc.count, blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil, offsetToData: 0, dataLength: avcc.count,
+                flags: 0, blockBufferOut: &block) == noErr, let block,
+                avcc.withUnsafeBytes({ raw in
+                    CMBlockBufferReplaceDataBytes(
+                        with: raw.baseAddress!, blockBuffer: block,
+                        offsetIntoDestination: 0, dataLength: avcc.count)
+                }) == noErr else { continue }
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 20),
+                presentationTimeStamp: CMTime(value: CMTimeValue(idx), timescale: 20),
+                decodeTimeStamp: .invalid)
+            var sample: CMSampleBuffer? = nil
+            var size = avcc.count
+            guard CMSampleBufferCreateReady(
+                allocator: kCFAllocatorDefault, dataBuffer: block,
+                formatDescription: desc, sampleCount: 1,
+                sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+                sampleSizeEntryCount: 1, sampleSizeArray: &size,
+                sampleBufferOut: &sample) == noErr, let sample else { continue }
+            VTDecompressionSessionDecodeFrame(
+                session, sampleBuffer: sample, flags: [], infoFlagsOut: nil)
+            if box.images.count >= 600 { break }
+        }
+        VTDecompressionSessionWaitForAsynchronousFrames(session)
+        return box.images
     }
 
     static func maskedSnippet(_ data: Data) -> String {
@@ -537,7 +656,7 @@ struct AlbumDetailView: View {
         if videoFile == nil, !mjpegFrames.isEmpty {
             saving = true; defer { saving = false }
             note = "正在把 MJPEG 转码为 MP4…"
-            guard let mp4 = await Self.transcodeMJPEG(mjpegFrames) else {
+            guard let mp4 = await Self.transcodeMJPEG(mjpegFrames, fps: frameFPS) else {
                 note = "MJPEG 转码失败，视频没存上。"; return
             }
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
@@ -580,7 +699,7 @@ struct AlbumDetailView: View {
     }
 
     /// MJPEG 帧序列转 MP4（10fps，与逐帧播放一致）。
-    static func transcodeMJPEG(_ frames: [UIImage]) async -> URL? {
+    static func transcodeMJPEG(_ frames: [UIImage], fps: Int = 10) async -> URL? {
         guard let first = frames.first, let cg = first.cgImage else { return nil }
         let w = cg.width - cg.width % 2, h = cg.height - cg.height % 2
         let out = FileManager.default.temporaryDirectory
@@ -613,7 +732,7 @@ struct AlbumDetailView: View {
                 ctx.draw(fcg, in: CGRect(x: 0, y: 0, width: w, height: h))
             }
             CVPixelBufferUnlockBaseAddress(pb, [])
-            adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(idx), timescale: 10))
+            adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(idx), timescale: CMTimeScale(max(fps, 1))))
         }
         input.markAsFinished()
         await writer.finishWriting()
