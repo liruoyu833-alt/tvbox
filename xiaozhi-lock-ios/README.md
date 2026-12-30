@@ -132,3 +132,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第三十三版 v5.1 触发 6。
 - 第三十三版 v5.1 触发 7。
 - 第三十四版 v5.2：载荷子头明文组装（偏移组装/帧0解首拼接）。触发 1。
+- 第三十四版 v5.2 触发 2。
