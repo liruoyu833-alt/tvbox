@@ -61,14 +61,21 @@ final class TuyaClient {
     // MARK: - 通用请求
 
     func request(method: String, path: String, query: [String: String] = [:],
-                 body: [String: Any]? = nil, useToken: Bool = true) async -> APIResult {
+                 body: [String: Any]? = nil, useToken: Bool = true,
+                 encodeQuery: Bool = false) async -> APIResult {
         if useToken {
             let tokenResult = await ensureToken()
             if !tokenResult.success { return tokenResult }
         }
         var pathWithQuery = path
         if !query.isEmpty {
-            let qs = query.keys.sorted().map { "\($0)=\(query[$0] ?? "")" }.joined(separator: "&")
+            let qs = query.keys.sorted().map { key in
+                let value = query[key] ?? ""
+                let shown = encodeQuery
+                    ? (value.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? value)
+                    : value
+                return "\(key)=\(shown)"
+            }.joined(separator: "&")
             pathWithQuery += "?" + qs
         }
         guard let url = URL(string: Self.baseURL + pathWithQuery) else {
@@ -225,6 +232,18 @@ final class TuyaClient {
         await request(method: "GET",
                       path: "/v1.0/devices/\(deviceID)/door-lock/latest/media/url",
                       query: ["file_type": "\(fileType)"])
+    }
+
+    /// 官方签名媒体地址：裸 mediaPath 无签名直下 COS 必 403，
+    /// 须先经此接口换 media_url（归档文档 door-lock/media/url）。
+    func doorLockMediaURL(bucket: String, filePath: String,
+                          mediaBucket: String, mediaPath: String) async -> APIResult {
+        await request(method: "GET",
+                      path: "/v1.0/devices/\(deviceID)/door-lock/media/url",
+                      query: ["bucket": bucket, "file_path": filePath,
+                              "media_bucket": mediaBucket,
+                              "media_path": mediaPath],
+                      encodeQuery: true)
     }
 
     /// 确保拿到 uid（token 接口 result.uid）。为空时强制刷新 token 再取。

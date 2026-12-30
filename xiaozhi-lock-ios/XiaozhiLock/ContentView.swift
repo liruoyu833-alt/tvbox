@@ -719,7 +719,7 @@ struct VideoView: View {
                         .frame(maxWidth: 320)
                         .clipShape(RoundedRectangle(cornerRadius: 18))
                         // 第二十一版：画面嵌进毛玻璃卡，与背景融合不突兀
-                        .padding(12)
+                        .padding(6)
                         .frame(maxWidth: .infinity)
                         .glassCard(corner: 28)
                         .overlay(alignment: .bottomTrailing) {
@@ -740,13 +740,15 @@ struct VideoView: View {
                                 if let u = model.hlsURL { box.load(url: u, generation: model.hlsGeneration) }
                             }
                     } else {
-                        // 锁高 220 + 上下各 28 内边距 = 卡高 276，锁完整在卡内居中
-                        // （旧版卡片 16:9 只有约 204 高，锁 260 高顶边框压字）
+                        // 第二十二版：占位与出图后同为 9:16、同宽 320，
+                        // 同样 6pt 玻璃内边距，出图不跳版。
                         LockIllustration()
-                            .frame(height: 220)
+                            .frame(height: 380)
+                            .frame(maxWidth: 320)
+                            .aspectRatio(9.0 / 16.0, contentMode: .fit)
+                            .padding(6)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 28)
-                            .glassCard()
+                            .glassCard(corner: 28)
                     }
 
                     Button {
@@ -1158,7 +1160,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第二十一版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第二十二版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {

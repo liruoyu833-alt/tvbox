@@ -53,6 +53,8 @@ struct AlbumItem: Identifiable {
     var mediaPath: String = ""
     var mediaKey: String = ""
     var mediaBucket: String = ""
+    var fileBucket: String = ""
+    var filePath: String = ""
     var angle: Int = 90
     var mediaSource: String = ""  // 视频来源：相册/开门记录/告警记录
 }
@@ -879,6 +881,11 @@ final class AppModel: ObservableObject {
                              mediaBucket: (item["mediaBucket"] as? String)
                                  ?? (item["media_bucket"] as? String)
                                  ?? (item["bucket"] as? String) ?? "",
+                             fileBucket: (item["fileBucket"] as? String)
+                                 ?? (item["file_bucket"] as? String)
+                                 ?? (item["bucket"] as? String) ?? "",
+                             filePath: (item["filePath"] as? String)
+                                 ?? (item["file_path"] as? String) ?? "",
                              angle: (item["angle"] as? Int) ?? 90,
                              mediaSource: mediaPath.isEmpty ? "" : "相册")
         }.sorted { $0.timestamp > $1.timestamp }
@@ -940,11 +947,55 @@ final class AppModel: ObservableObject {
                     ?? (entry["bucket"] as? String) ?? item.mediaBucket
                 if let fu = (entry["fileUrl"] as? String) ?? (entry["file_url"] as? String),
                    !fu.isEmpty { fresh.fileURL = fu }
+                fresh.fileBucket = (entry["fileBucket"] as? String)
+                    ?? (entry["file_bucket"] as? String)
+                    ?? (entry["bucket"] as? String) ?? item.fileBucket
+                fresh.filePath = (entry["filePath"] as? String)
+                    ?? (entry["file_path"] as? String) ?? item.filePath
                 best = fresh
             }
         }
         // 时间差太远视为不是同一事件，不冒用
         return bestDiff <= 600 ? best : nil
+    }
+
+    /// 第二十二版：官方 door-lock/media/url 换签名 media_url。
+    /// bucket/file_path 相册未必直给，从封面 URL 推导候选逐个试；
+    /// 成功返回签名地址，失败返回逐候选错误码（界面折叠显示）。
+    func signedAlbumVideoURL(for item: AlbumItem) async -> (url: URL?, diag: String) {
+        guard let c = makeClient() else { return (nil, "还没填凭据") }
+        let cover = URL(string: item.fileURL)
+        let host = cover?.host ?? ""
+        let hostBucket = host.components(separatedBy: ".cos.").first ?? host
+        var buckets: [String] = []
+        for b in [item.fileBucket, item.mediaBucket, hostBucket, host]
+        where !b.isEmpty && !buckets.contains(b) { buckets.append(b) }
+        var paths: [String] = []
+        let coverPath = cover?.path ?? ""
+        for p in [item.filePath, coverPath,
+                  String(coverPath.drop(while: { $0 == "/" }))]
+        where !p.isEmpty && !paths.contains(p) { paths.append(p) }
+        if buckets.isEmpty { buckets = [item.mediaBucket] }
+        if paths.isEmpty { paths = [item.mediaPath] }
+        var lines: [String] = []
+        for bucket in buckets {
+            for path in paths {
+                let r = await c.doorLockMediaURL(
+                    bucket: bucket, filePath: path,
+                    mediaBucket: item.mediaBucket, mediaPath: item.mediaPath)
+                if r.success, let d = r.result as? [String: Any] {
+                    let raw = (d["media_url"] as? String)
+                        ?? (d["mediaUrl"] as? String) ?? ""
+                    if let u = URL(string: raw), raw.hasPrefix("http") {
+                        return (u, "官方签名地址已获取（host=\(u.host ?? "?")，query=\(u.query == nil ? "无" : "有")）")
+                    }
+                    lines.append("bucket=\(bucket) path段=\(path.split(separator: "/").count)：成功但无 media_url，字段=\(d.keys.sorted().joined(separator: ","))")
+                } else {
+                    lines.append("bucket=\(bucket) path段=\(path.split(separator: "/").count)：\(r.summaryLine)")
+                }
+            }
+        }
+        return (nil, lines.joined(separator: "\n"))
     }
 
     /// 第 17 项：事件视频结论（第十三版精简，只留一条）。

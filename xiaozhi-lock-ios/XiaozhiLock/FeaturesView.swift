@@ -280,11 +280,23 @@ struct AlbumDetailView: View {
     @State private var loadingVideo = false
     @State private var videoFile: URL? = nil
     @State private var saving = false
+    @State private var diag = ""
+    @State private var mjpegFrames: [UIImage] = []
+    @State private var mjpegIndex = 0
+    @State private var mjpegTask: Task<Void, Never>? = nil
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let player {
+                if !mjpegFrames.isEmpty {
+                    Image(uiImage: mjpegFrames[mjpegIndex % mjpegFrames.count])
+                        .resizable().scaledToFit()
+                        .aspectRatio(9.0 / 16.0, contentMode: .fit)
+                        .frame(maxWidth: 360).frame(maxWidth: .infinity)
+                        .background(Color.black)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .onDisappear { mjpegTask?.cancel() }
+                } else if let player {
                     // 原视频横躺：竖屏容器内旋转 90° 完整显示不裁切
                     GeometryReader { geo in
                         VideoPlayer(player: player)
@@ -332,7 +344,7 @@ struct AlbumDetailView: View {
                     .disabled(loadingVideo)
                 }
                 HStack(spacing: 10) {
-                    if videoFile != nil {
+                    if videoFile != nil || !mjpegFrames.isEmpty {
                         Button {
                             Task { await saveVideoToPhotos() }
                         } label: {
@@ -356,6 +368,12 @@ struct AlbumDetailView: View {
                 if !note.isEmpty {
                     Text(note).font(.footnote)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if !diag.isEmpty {
+                    DisclosureGroup("诊断详情") {
+                        Text(diag).font(.caption.monospaced())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.font(.footnote)
                 }
             }
             .padding()
@@ -381,105 +399,88 @@ struct AlbumDetailView: View {
         }
     }
 
-    /// 第二十版：点播放先重拉 albums-media 拿最新 mediaPath/mediaKey
-    /// （签名地址可能过期），再逐个试候选 URL，哪个 HTTP 200 用哪个；
-    /// 非 200 不把错误页当密文解密，响应体打码显示便于定位。
+    /// 第二十二版：裸 mediaPath 无签名直下 COS 必 403（已实测）。
+    /// 官方方式：door-lock/media/url 换签名 media_url 再下载解密；
+    /// .mjpeg 解密后逐帧播放，保存时转码 mp4。
     private func loadVideo() async {
-        loadingVideo = true
-        defer { loadingVideo = false }
-        note = "正在获取最新视频地址…"
+        loadingVideo = true; defer { loadingVideo = false }
+        note = "正在获取签名视频地址…"; diag = ""
         var cur = item
-        if let fresh = await model.refreshAlbumVideo(for: item) {
-            cur = fresh
+        if let fresh = await model.refreshAlbumVideo(for: item) { cur = fresh }
+        let signed = await model.signedAlbumVideoURL(for: cur)
+        guard let url = signed.url else {
+            note = "事件视频暂时播不了：官方签名地址没拿到，封面可正常看和保存。"
+            diag = signed.diag; return
         }
-        let candidates = Self.videoURLCandidates(cur)
-        guard !candidates.isEmpty else {
-            note = "视频地址拼不出完整 URL（mediaPath=\(String(cur.mediaPath.prefix(40)))…，bucket=\(cur.mediaBucket)），截图发我定位。"
+        diag = signed.diag
+        guard let (data, response) = try? await URLSession.shared.data(from: url) else {
+            note = "事件视频下载失败（网络错误）。"; return
+        }
+        let http = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard http == 200, data.count > 1024 else {
+            note = "事件视频下载失败（HTTP \(http)）。"
+            diag += "\n下载 \(data.count) 字节：\(Self.maskedSnippet(data))"
             return
         }
-        var attempts: [String] = []
-        for (idx, url) in candidates.enumerated() {
-            let structure = "host=\(url.host ?? "?") 路径段=\(url.pathComponents.count - 1) query=\(url.query?.split(separator: "&").map { String($0.split(separator: "=").first ?? "") }.joined(separator: ",") ?? "无")"
-            guard let (data, response) = try? await URLSession.shared.data(from: url) else {
-                attempts.append("候选\(idx + 1) 网络错误（\(structure)）")
-                continue
-            }
-            let http = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard http == 200, data.count > 1024 else {
-                let body = Self.maskedSnippet(data)
-                attempts.append("候选\(idx + 1) HTTP \(http) \(data.count)字节（\(structure)）\(body.isEmpty ? "" : "：\(body)")")
-                continue
-            }
-            // 解密后校验文件头：mp4/mov 的 ftyp 在偏移 4
-            var plain = TuyaClient.decryptAlbumCover(data: data, fileKey: cur.mediaKey)
-            var how = "AES/CBC 解密"
-            if plain == nil || !Self.isVideoFile(plain!) {
-                if Self.isVideoFile(data) { plain = data; how = "未解密直读" }
-            }
-            guard let plain, Self.isVideoFile(plain) else {
-                let head = (plain ?? data).prefix(8).map { String(format: "%02x", $0) }.joined(separator: " ")
-                attempts.append("候选\(idx + 1) HTTP 200 \(data.count)字节但解密后不是视频文件（头 \(head)）")
-                continue
-            }
-            let ext = "mp4"
-            let file = FileManager.default.temporaryDirectory
-                .appendingPathComponent("album-\(Int(cur.timestamp)).\(ext)")
-            do {
-                try plain.write(to: file, options: .atomic)
-            } catch {
-                note = "视频落本地失败：\(error.localizedDescription)"
+        let decrypted = TuyaClient.decryptAlbumCover(data: data, fileKey: cur.mediaKey)
+        for (plain, how) in [(decrypted, "AES/CBC 解密"), (data, "未解密直读")] {
+            guard let plain else { continue }
+            if Self.isVideoFile(plain) {
+                let file = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("album-\(Int(cur.timestamp)).mp4")
+                do { try plain.write(to: file, options: .atomic) } catch {
+                    note = "视频落本地失败：\(error.localizedDescription)"; return
+                }
+                mjpegTask?.cancel(); mjpegFrames = []
+                videoFile = file; player = AVPlayer(url: file)
+                note = "视频已就绪（\(how)，\(plain.count / 1024) KB）。"
                 return
             }
-            videoFile = file
-            player = AVPlayer(url: file)
-            note = "视频已就绪（候选\(idx + 1)，\(how)，\(plain.count / 1024) KB）。"
-            return
+            let frames = Self.mjpegFrames(plain)
+            if frames.count > 1 {
+                player = nil; videoFile = nil
+                mjpegFrames = frames.map { $0.rotatedClockwise(degrees: cur.angle) }
+                mjpegIndex = 0
+                mjpegTask?.cancel()
+                mjpegTask = Task { @MainActor in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        if mjpegFrames.isEmpty { break }
+                        mjpegIndex = (mjpegIndex + 1) % mjpegFrames.count
+                    }
+                }
+                note = "视频已就绪（MJPEG \(frames.count) 帧，\(how)）；保存到相册时会转码为 MP4。"
+                return
+            }
         }
-        note = "事件视频下载失败：\n" + attempts.joined(separator: "\n")
+        note = "事件视频解密后识别不出格式，暂时播不了。"
+        diag += "\n下载 \(data.count) 字节，解密 \(decrypted?.count ?? 0) 字节，头 \((decrypted ?? data).prefix(8).map { String(format: "%02x", $0) }.joined(separator: " "))"
     }
 
     static func isVideoFile(_ d: Data) -> Bool {
         d.count > 12 && d.subdata(in: 4..<8) == Data("ftyp".utf8)
     }
 
-    /// 响应体前 200 字，长串（签名/路径段）打码。
+    /// MJPEG：按 JPEG SOI(FFD8)/EOI(FFD9) 切帧（容忍帧间填充）。
+    static func mjpegFrames(_ d: Data) -> [UIImage] {
+        var frames: [UIImage] = []; var i = 0; let bytes = [UInt8](d)
+        while i + 3 < bytes.count {
+            guard bytes[i] == 0xFF, bytes[i + 1] == 0xD8 else { i += 1; continue }
+            var j = i + 2
+            while j + 1 < bytes.count, !(bytes[j] == 0xFF && bytes[j + 1] == 0xD9) { j += 1 }
+            guard j + 1 < bytes.count else { break }
+            if let img = UIImage(data: Data(bytes[i...(j + 1)])) { frames.append(img) }
+            i = j + 2
+            if frames.count >= 600 { break }
+        }
+        return frames
+    }
+
     static func maskedSnippet(_ data: Data) -> String {
         guard let text = String(data: data.prefix(600), encoding: .utf8) else { return "" }
         let masked = text.replacingOccurrences(
             of: "[A-Za-z0-9+/=_-]{24,}", with: "•••", options: .regularExpression)
-        return String(masked.prefix(200))
-            .replacingOccurrences(of: "\n", with: " ")
-    }
-
-    /// 候选 URL：原样完整地址优先；相对路径依次拼封面图域名（同仓库
-    /// 大概率同域）、bucket.cos.tuyacn.com、bucket 本身（带点时）、
-    /// bucket.cos.ap-shanghai.myqcloud.com。去重保序。
-    static func videoURLCandidates(_ item: AlbumItem) -> [URL] {
-        var out: [URL] = []
-        func add(_ str: String) {
-            if let u = URL(string: str), !out.contains(u) { out.append(u) }
-        }
-        let raw = item.mediaPath.trimmingCharacters(in: .whitespaces)
-        if raw.hasPrefix("http") { add(raw); return out }
-        let path = raw.hasPrefix("/") ? raw : "/\(raw)"
-        let bucket = item.mediaBucket
-            .replacingOccurrences(of: "https://", with: "")
-            .replacingOccurrences(of: "http://", with: "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        var hosts: [String] = []
-        if let coverHost = URL(string: item.fileURL)?.host { hosts.append(coverHost) }
-        if bucket.contains(".") { hosts.append(bucket) }
-        if !bucket.isEmpty {
-            hosts.append("\(bucket).cos.tuyacn.com")
-            hosts.append("\(bucket).cos.ap-shanghai.myqcloud.com")
-        }
-        for h in hosts { add("https://\(h)\(path)") }
-        // 路径首段若已含 bucket 名，再试去掉首段的变体
-        if !bucket.isEmpty, path.hasPrefix("/\(bucket)/") {
-            let stripped = String(path.dropFirst(bucket.count + 1))
-            for h in hosts { add("https://\(h)\(stripped)") }
-        }
-        return out
+        return String(masked.prefix(200)).replacingOccurrences(of: "\n", with: " ")
     }
 
     // MARK: 保存到系统相册（第二十版追加）
@@ -508,6 +509,24 @@ struct AlbumDetailView: View {
     }
 
     private func saveVideoToPhotos() async {
+        if videoFile == nil, !mjpegFrames.isEmpty {
+            saving = true; defer { saving = false }
+            note = "正在把 MJPEG 转码为 MP4…"
+            guard let mp4 = await Self.transcodeMJPEG(mjpegFrames) else {
+                note = "MJPEG 转码失败，视频没存上。"; return
+            }
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                note = "相册权限没开，去系统设置里允许"; return
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: mp4)
+                }
+                note = "视频已保存到相册（MJPEG 已转码 MP4，方向已修正）"
+            } catch { note = "保存失败：\(error.localizedDescription)" }
+            return
+        }
         guard let videoFile else { return }
         saving = true
         defer { saving = false }
@@ -533,6 +552,47 @@ struct AlbumDetailView: View {
         } catch {
             note = "保存失败：\(error.localizedDescription)"
         }
+    }
+
+    /// MJPEG 帧序列转 MP4（10fps，与逐帧播放一致）。
+    static func transcodeMJPEG(_ frames: [UIImage]) async -> URL? {
+        guard let first = frames.first, let cg = first.cgImage else { return nil }
+        let w = cg.width - cg.width % 2, h = cg.height - cg.height % 2
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("album-mjpeg-\(Int(Date().timeIntervalSince1970)).mp4")
+        guard let writer = try? AVAssetWriter(outputURL: out, fileType: .mp4) else { return nil }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: w, AVVideoHeightKey: h])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input, sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
+                kCVPixelBufferWidthKey as String: w,
+                kCVPixelBufferHeightKey as String: h])
+        guard writer.canAdd(input) else { return nil }
+        writer.add(input); writer.startWriting(); writer.startSession(atSourceTime: .zero)
+        for (idx, frame) in frames.enumerated() {
+            while !input.isReadyForMoreMediaData {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32ARGB, nil, &pb)
+            guard let pb else { return nil }
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let ctx = CGContext(data: CVPixelBufferGetBaseAddress(pb),
+                                   width: w, height: h, bitsPerComponent: 8,
+                                   bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                                   space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue),
+               let fcg = frame.cgImage {
+                ctx.draw(fcg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+            adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(idx), timescale: 10))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        return writer.status == .completed ? out : nil
     }
 
     /// 把横躺视频导出为顺时针旋转后的竖屏文件（angle=90 时）。
