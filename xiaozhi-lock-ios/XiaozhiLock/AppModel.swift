@@ -48,7 +48,7 @@ struct AlbumItem: Identifiable {
     var mediaPath: String = ""
     var mediaKey: String = ""
     var mediaBucket: String = ""
-    var angle: Int = 180
+    var angle: Int = 90
 }
 
 struct TempPasswordItem: Identifiable {
@@ -474,19 +474,20 @@ final class AppModel: ObservableObject {
         diagItems = items
     }
 
-    // MARK: - 视频（第八版：唤醒 + 取流变体自动逐个试，黑帧自动下一招）
+    // MARK: - 视频（第九版：RTSP Digest 鉴权优先 + DP 探针 + type 变体）
     //
-    // 第七版实测：VT 解 312 帧错误 0、已上屏 311，但首帧亮度 0.4/255 纯黑，
-    // 即服务器发的就是黑帧。官方文档：videolock 标准 DP 含 wireless_awake
-    // （唤醒状态 Boolean，只下发 true 唤醒，低功耗设备建连前至少发 3 次间隔
-    // 200ms）、basic_private（隐私模式）、basic_nightvision（夜视枚举）。
-    // 锁摄像头睡着时 allocate 给的流可能是黑屏占位。第八版每次取流前先唤醒，
-    // 亮度探针持续监测，解满 90 帧仍纯黑就自动换下一招（上限 4 招）：
-    //   1 唤醒×3 → HLS 带 uid（115001 重试）→ 无 uid
-    //   2 唤醒×3+等3秒 → RTSP 带 uid → 无 uid（RTSP 客户端同管线解码）
-    //   3 唤醒×3+关隐私(若开) → HLS 无 uid（大写 HLS 类型）
-    //   4 唤醒×3+等5秒 → RTSP 无 uid
-    // 绝不下发任何开锁类 code；唤醒/隐私均为官方标准 DP。
+    // 第八版实测 4 招全黑：wireless_awake 本锁不支持（2008，指令集/状态均无
+    // 此 DP，basic_private/nightvision 未上报）；带 uid 恒 115001；无 uid HLS
+    // 90 帧纯黑亮度 0.4；RTSP 无 uid DESCRIBE 401。
+    // 官方核实：门锁标准状态集里视频锁可下发 DP 只有 basic_osd/private/
+    // nightvision/wireless_awake/stay_*（+photo_mode/dormant_switch），
+    // video_request_realtime 是设备→云上报（DP63，SDK 回调）不可下发，
+    // doorbell 仅上报；allocate 官方 type 只有 RTSP/HLS 两值（大小写两版文档
+    // 不一）。官方 RTSP 示例地址带 userinfo（rtsps://echo:密码@主机:443/...），
+    // 第八版客户端只发 Basic 且剥 userinfo 有 bug——第九版 Digest 鉴权重试。
+    // 招式：1 RTSP 无 uid(Digest) 2 可写视频 DP 逐个试→HLS 无 uid
+    //       3 RTSP 大写 type 无 uid 4 RTSP/HLS 带 uid 重试
+    // 绝不下发开锁类 code；DP 只下发指令集里列出且官方标注可写的。
 
     func loadVideo() async {
         videoAttempt = 0
@@ -499,7 +500,8 @@ final class AppModel: ObservableObject {
         guard !loadingVideo else { return }
         if videoAttempt >= Self.videoMaxAttempts {
             videoDiag.append("自动尝试已达上限 \(Self.videoMaxAttempts) 招仍无画面（\(reason)）。把诊断整块截图。")
-            videoMessage = "试了 \(Self.videoMaxAttempts) 种取流方式仍是黑帧，诊断整块截图发我。"
+            videoDiag.append("结论：云 HLS 给黑帧、RTSP 鉴权结果与 DP 清单见上逐招记录；本锁指令集无 wireless_awake/basic_private 等视频 DP，video_request_realtime 官方为设备上报（DP63）不可下发，allocate 官方只有 type=RTSP/HLS 两值。云 API 这条路到顶，下一步评估 Smart App SDK + 门锁/IPC SDK（官方音视频能力走 SDK 的 P2P 通道），需确认开发版授权与是否重新配网，不假装云端能修。")
+            videoMessage = "试了 \(Self.videoMaxAttempts) 种方式仍无画面，诊断整块截图发我；下一步评估官方 SDK 路线。"
             return
         }
         videoDiag.append("上一招无画面（\(reason)），自动换下一招…")
@@ -553,41 +555,36 @@ final class AppModel: ObservableObject {
             }.joined(separator: "，"))
         }
 
-        // 2) 唤醒：wireless_awake=true ×3 间隔 200ms（官方低功耗唤醒写法）
-        let awakeKnown = functionCodes.contains("wireless_awake")
-            || dpValues["wireless_awake"] != nil
-        if awakeKnown || attempt >= 2 {
-            var results: [String] = []
-            for i in 0..<3 {
-                let r = await c.sendCommand(code: "wireless_awake", value: true)
-                results.append(r.success ? "成功" : r.summaryLine)
-                if i < 2 { try? await Task.sleep(nanoseconds: 200_000_000) }
-            }
-            log("唤醒 wireless_awake=true ×3：\(results.joined(separator: " / "))\(awakeKnown ? "" : "（指令集未列出，仍试）")")
-            // 轮询唤醒状态
-            for _ in 0..<3 {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                let s = await c.deviceStatusDP()
-                if s.success, let arr = s.result as? [[String: Any]] {
-                    parseDPs(arr)
-                    for dp in dps { dpValues[dp.code] = dp.value }
+        // 2) DP 探针（第九版）：只下发指令集列出且官方可写的视频相关 DP。
+        // wireless_awake 第八版实测 2008 不支持，不再重复下发；
+        // video_request_realtime/doorbell 官方仅上报，不下发。
+        log("DP 说明：wireless_awake 本锁不支持（第八版 2008）；video_request_realtime/doorbell 官方仅上报不可下发")
+        if attempt == 2 {
+            let candidates: [(String, Any, String)] = [
+                ("basic_private", false, "关隐私模式"),
+                ("basic_nightvision", "2", "夜视开"),
+                ("photo_mode", "standard", "拍照模式标准"),
+                ("dormant_switch", false, "关休眠开关"),
+                ("basic_osd", true, "时间水印开"),
+            ]
+            let writable = candidates.filter { functionCodes.contains($0.0) }
+            if writable.isEmpty {
+                log("DP 探针：指令集里没有可写的视频 DP（basic_private/nightvision/photo_mode/dormant_switch/basic_osd 均未列出），无可下发唤醒 code")
+            } else {
+                for (code, value, label) in writable {
+                    let before = dpValues[code] ?? "未上报"
+                    let r = await c.sendCommand(code: code, value: value)
+                    log("DP 探针 \(label) \(code)=\(value)：\(r.success ? "成功" : r.summaryLine)（下发前 \(before)）")
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    let st = await c.deviceStatusDP()
+                    if st.success, let arr = st.result as? [[String: Any]] {
+                        parseDPs(arr)
+                        for dp in dps { dpValues[dp.code] = dp.value }
+                    }
+                    log("DP 探针后 \(code)=\(dpValues[code] ?? "未上报")")
                 }
-                if dpValues["wireless_awake"]?.lowercased() == "true" { break }
             }
-            log("唤醒后 wireless_awake=\(dpValues["wireless_awake"] ?? "未上报")，basic_private=\(dpValues["basic_private"] ?? "未上报")，basic_nightvision=\(dpValues["basic_nightvision"] ?? "未上报")")
-        } else {
-            log("唤醒：指令集/状态里没有 wireless_awake，本招先不下发未知 code")
         }
-
-        // 3) 隐私模式开着会黑屏：第 3 招起若 basic_private=true 且可下发，关掉
-        if attempt >= 3, dpValues["basic_private"]?.lowercased() == "true",
-           functionCodes.contains("basic_private") {
-            let r = await c.sendCommand(code: "basic_private", value: false)
-            log("关隐私模式 basic_private=false：\(r.success ? "成功" : r.summaryLine)")
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-        }
-        if attempt == 2 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
-        if attempt >= 4 { try? await Task.sleep(nanoseconds: 5_000_000_000) }
 
         // 4) 取流变体
         let uid = await c.ensureUID()
@@ -601,6 +598,20 @@ final class AppModel: ObservableObject {
                 if res.success {
                     r = res; variant = label
                     log("\(label) 取流：成功")
+                    if let dict = res.result as? [String: Any] {
+                        log("allocate 返回字段：\(dict.keys.sorted().joined(separator: ","))")
+                        let authKeys = dict.keys.filter {
+                            ["user", "pass", "token", "auth", "sign", "key"]
+                                .contains { k in $0.lowercased().contains(k) }
+                        }.sorted()
+                        log("allocate 账号/令牌类字段：\(authKeys.isEmpty ? "无（只有 url）" : authKeys.joined(separator: ","))")
+                        if let urlStr = dict["url"] as? String,
+                           let u = URL(string: urlStr) {
+                            let qKeys = URLComponents(url: u, resolvingAgainstBaseURL: false)?
+                                .queryItems?.map(\.name).joined(separator: ",") ?? ""
+                            log("流地址结构：\(u.scheme ?? "?")://\(u.host ?? "?"):\(u.port ?? -1) userinfo=\(u.user != nil ? "有(用户 \(u.user ?? ""))" : "无") query=\(qKeys.isEmpty ? "无" : qKeys)")
+                        }
+                    }
                     return true
                 }
                 log("\(label) 取流：失败（\(res.summaryLine)）\(i < retries115001 ? "，2 秒后重试" : "")")
@@ -613,24 +624,22 @@ final class AppModel: ObservableObject {
         }
         switch attempt {
         case 1:
-            if !(await allocate("hls", withUID: true, label: "HLS 带 uid", retries115001: 2)) {
+            if !(await allocate("rtsp", withUID: false, label: "RTSP 无 uid(Digest)")) {
                 _ = await allocate("hls", withUID: false, label: "HLS 无 uid")
             }
         case 2:
-            if !(await allocate("rtsp", withUID: true, label: "RTSP 带 uid", retries115001: 1)) {
-                _ = await allocate("rtsp", withUID: false, label: "RTSP 无 uid")
-            }
+            _ = await allocate("hls", withUID: false, label: "HLS 无 uid(DP探针后)")
         case 3:
-            if !(await allocate("HLS", withUID: false, label: "HLS(大写) 无 uid")) {
-                _ = await allocate("hls", withUID: false, label: "HLS 无 uid")
+            if !(await allocate("RTSP", withUID: false, label: "RTSP大写 无 uid")) {
+                _ = await allocate("HLS", withUID: false, label: "HLS大写 无 uid")
             }
         default:
-            if !(await allocate("rtsp", withUID: false, label: "RTSP 无 uid")) {
+            if !(await allocate("rtsp", withUID: true, label: "RTSP 带 uid", retries115001: 2)) {
                 _ = await allocate("hls", withUID: true, label: "HLS 带 uid", retries115001: 2)
             }
         }
         log("实际使用：\(variant.isEmpty ? "无（本招取流全失败）" : variant)")
-        log("播放方式：分片/RTP 拉取+TS 解复用+VT 硬解显示（第八版，AAC 未播）")
+        log("播放方式：分片/RTP 拉取+TS 解复用+VT 硬解显示（第九版，AAC 未播）")
 
         if let r, r.success, let result = r.result as? [String: Any],
            let urlStr = result["url"] as? String, let url = URL(string: urlStr) {
@@ -892,7 +901,7 @@ final class AppModel: ObservableObject {
                              mediaBucket: (item["mediaBucket"] as? String)
                                  ?? (item["media_bucket"] as? String)
                                  ?? (item["bucket"] as? String) ?? "",
-                             angle: (item["angle"] as? Int) ?? 180)
+                             angle: (item["angle"] as? Int) ?? 90)
         }.sorted { $0.timestamp > $1.timestamp }
         let order = dict["orderCode"] as? String ?? ""
         albumMessage = albumItems.isEmpty

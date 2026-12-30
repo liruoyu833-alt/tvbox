@@ -328,8 +328,12 @@ final class DisplayBox: ObservableObject {
             client.onDiag = { [weak self] line in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.fetchDiag.removeAll { $0.hasPrefix("RTSP") }
                     self.fetchDiag.append(line)
+                    let rtspLines = self.fetchDiag.filter { $0.hasPrefix("RTSP") }
+                    if rtspLines.count > 8 {
+                        self.fetchDiag.removeAll { $0.hasPrefix("RTSP") }
+                        self.fetchDiag += rtspLines.suffix(8)
+                    }
                     self.refreshDiag()
                 }
             }
@@ -1039,7 +1043,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第八版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第九版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {

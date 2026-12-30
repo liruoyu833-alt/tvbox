@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import CoreMedia
 import Network
+import CryptoKit
 
 /// 第五版猫眼自研解码显示。
 ///
@@ -371,6 +372,16 @@ final class RTSPClient: @unchecked Sendable {
     private var auTimestamp: UInt32? = nil
     private var fuBuffer = Data()
     private var keepaliveTimer: DispatchSourceTimer? = nil
+    // 第九版 Digest 鉴权：官方 RTSP 地址形如 rtsps://echo:密码@主机:443/...
+    // 第八版只发 Basic 且剥 userinfo 的 target 写法有 bug，DESCRIBE 401。
+    private var digestRealm: String? = nil
+    private var digestNonce: String? = nil
+    private var digestQop: String? = nil
+    private var digestOpaque: String? = nil
+    private var digestAlgorithm = "MD5"
+    private var digestNC = 0
+    private var authRetriedSteps: Set<Int> = []
+    private var lastRequest: (method: String, target: String, headers: [String])? = nil
 
     init(url: URL) { self.url = url }
 
@@ -409,26 +420,96 @@ final class RTSPClient: @unchecked Sendable {
     }
 
     private var baseTarget: String {
-        var s = url.absoluteString
-        if let user = url.user {
-            s = s.replacingOccurrences(of: "\(user)@", with: "")
-            if let password = url.password {
-                s = s.replacingOccurrences(of: ":\(password)@", with: "@")
-                    .replacingOccurrences(of: "@", with: "")
-            }
+        // 用 URLComponents 正确剥 userinfo，保留 path+query(signInfo)
+        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        comps?.user = nil
+        comps?.password = nil
+        return comps?.string ?? url.absoluteString
+    }
+
+    private var credentials: (user: String, password: String)? {
+        guard let user = url.user, let password = url.password else { return nil }
+        return (user.removingPercentEncoding ?? user,
+                password.removingPercentEncoding ?? password)
+    }
+
+    private static func md5Hex(_ text: String) -> String {
+        Insecure.MD5.hash(data: Data(text.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 按 RFC7616 组 Digest 头；无 challenge/无凭据返回 nil。
+    private func digestHeader(method: String, uri: String) -> String? {
+        guard let realm = digestRealm, let nonce = digestNonce,
+              let cred = credentials else { return nil }
+        digestNC += 1
+        let nc = String(format: "%08x", digestNC)
+        let cnonce = Self.md5Hex("\(Date().timeIntervalSince1970)-\(nonce)").prefix(16)
+        let ha1 = Self.md5Hex("\(cred.user):\(realm):\(cred.password)")
+        let ha2 = Self.md5Hex("\(method):\(uri)")
+        let response: String
+        var parts = ["Digest username=\"\(cred.user)\"",
+                     "realm=\"\(realm)\"",
+                     "nonce=\"\(nonce)\"",
+                     "uri=\"\(uri)\""]
+        if let qop = digestQop, qop.contains("auth") {
+            response = Self.md5Hex("\(ha1):\(nonce):\(nc):\(cnonce):auth:\(ha2)")
+            parts += ["qop=auth", "nc=\(nc)", "cnonce=\"\(cnonce)\""]
+        } else {
+            response = Self.md5Hex("\(ha1):\(nonce):\(ha2)")
         }
-        return s
+        parts.append("response=\"\(response)\"")
+        if digestAlgorithm.uppercased() != "MD5" {
+            parts.append("algorithm=\(digestAlgorithm)")
+        }
+        if let opaque = digestOpaque { parts.append("opaque=\"\(opaque)\"") }
+        return parts.joined(separator: ", ")
+    }
+
+    /// 解析 401 的 WWW-Authenticate（Digest realm/nonce/qop/opaque/algorithm）。
+    private func parseChallenge(_ header: String) -> String? {
+        for line in header.components(separatedBy: "\r\n") {
+            let lower = line.lowercased()
+            guard lower.hasPrefix("www-authenticate:") else { continue }
+            let value = String(line.dropFirst("www-authenticate:".count))
+                .trimmingCharacters(in: .whitespaces)
+            func field(_ name: String) -> String? {
+                guard let r = value.range(of: "\(name)=",
+                                          options: .caseInsensitive) else { return nil }
+                var rest = String(value[r.upperBound...])
+                if rest.hasPrefix("\"") {
+                    rest = String(rest.dropFirst())
+                    return rest.components(separatedBy: "\"").first
+                }
+                return rest.components(separatedBy: ",").first?
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            if value.lowercased().hasPrefix("digest") {
+                digestRealm = field("realm")
+                digestNonce = field("nonce")
+                digestQop = field("qop")
+                digestOpaque = field("opaque")
+                digestAlgorithm = field("algorithm") ?? "MD5"
+                digestNC = 0
+                return "Digest realm=\(digestRealm ?? "?") qop=\(digestQop ?? "无") algorithm=\(digestAlgorithm)"
+            }
+            return value.components(separatedBy: " ").first
+        }
+        return nil
     }
 
     private func sendRequest(method: String, target: String,
                              extraHeaders: [String] = []) {
+        lastRequest = (method, target, extraHeaders)
         cseq += 1
         var lines = ["\(method) \(target) RTSP/1.0",
                      "CSeq: \(cseq)",
                      "User-Agent: XiaozhiLock"]
-        if let user = url.user, let password = url.password {
-            let cred = Data("\(user):\(password)".utf8).base64EncodedString()
-            lines.append("Authorization: Basic \(cred)")
+        if let digest = digestHeader(method: method, uri: target) {
+            lines.append("Authorization: \(digest)")
+        } else if let cred = credentials {
+            let basic = Data("\(cred.user):\(cred.password)".utf8).base64EncodedString()
+            lines.append("Authorization: Basic \(basic)")
         }
         if !sessionID.isEmpty { lines.append("Session: \(sessionID)") }
         lines += extraHeaders
@@ -505,6 +586,21 @@ final class RTSPClient: @unchecked Sendable {
     private func handleResponse(header: String, body: Data) {
         let statusLine = header.components(separatedBy: "\r\n").first ?? ""
         let ok = statusLine.contains(" 200")
+        if statusLine.contains(" 401") {
+            let challenge = parseChallenge(header)
+            let credNote = credentials.map { "URL 带 userinfo（用户 \($0.user)，密码打码）" }
+                ?? "URL 无 userinfo"
+            if challenge != nil, credentials != nil,
+               !authRetriedSteps.contains(step), let last = lastRequest {
+                authRetriedSteps.insert(step)
+                onDiag?("RTSP：401 challenge=\(challenge ?? "?")，\(credNote)，Digest 重试 \(last.method)")
+                sendRequest(method: last.method, target: last.target,
+                            extraHeaders: last.headers)
+            } else {
+                onDiag?("RTSP：401 鉴权失败 challenge=\(challenge ?? "无")，\(credNote)\(authRetriedSteps.contains(step) ? "，Digest 已重试仍 401" : "")")
+            }
+            return
+        }
         switch step {
         case 0:
             step = 1

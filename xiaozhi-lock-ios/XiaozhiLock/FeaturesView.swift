@@ -201,6 +201,27 @@ struct RecordsView: View {
     }
 }
 
+/// 方向修正（第九版）：第八版转 180° 后详情图人横躺、头朝东，
+/// 再逆时针 90° 才站正，即相对原图顺时针 90°（angle 默认 90，接口
+/// angle 字段优先）。旋转烘焙进像素，宽高互换后布局自然，不靠
+/// rotationEffect 硬转（会溢出/裁切）。
+extension UIImage {
+    func rotatedClockwise(degrees: Int) -> UIImage {
+        let deg = ((degrees % 360) + 360) % 360
+        guard deg != 0 else { return self }
+        let rad = CGFloat(deg) * .pi / 180
+        let swap = deg == 90 || deg == 270
+        let newSize = swap ? CGSize(width: size.height, height: size.width) : size
+        let renderer = UIGraphicsImageRenderer(size: newSize)
+        return renderer.image { ctx in
+            ctx.cgContext.translateBy(x: newSize.width / 2, y: newSize.height / 2)
+            ctx.cgContext.rotate(by: rad)
+            draw(in: CGRect(x: -size.width / 2, y: -size.height / 2,
+                            width: size.width, height: size.height))
+        }
+    }
+}
+
 /// 相册封面：先直读，失败再用 fileKey 做 AES-128-ECB 解密（涂鸦封面图加密惯例）。
 struct AlbumCoverView: View {
     let item: AlbumItem
@@ -212,7 +233,6 @@ struct AlbumCoverView: View {
             Color.black.opacity(0.25)
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
-                    .rotationEffect(.degrees(Double(item.angle)))
             } else if failed {
                 VStack(spacing: 3) {
                     Image(systemName: "photo").foregroundStyle(.secondary)
@@ -231,17 +251,19 @@ struct AlbumCoverView: View {
         guard let (data, _) = try? await URLSession.shared.data(from: url) else {
             failed = true; return
         }
-        if let img = UIImage(data: data) { image = img; return }
+        if let img = UIImage(data: data) {
+            image = img.rotatedClockwise(degrees: item.angle); return
+        }
         // 官方格式 AES/CBC：4 占位+16 IV+44 占位+密文（第七版修正）
         if let plain = TuyaClient.decryptAlbumCover(data: data, fileKey: item.fileKey),
            let img = UIImage(data: plain) {
-            image = img; return
+            image = img.rotatedClockwise(degrees: item.angle); return
         }
         failed = true
     }
 }
 
-/// 相册事件详情（第八版）：大图 + 事件视频解密播放。
+/// 相册事件详情（第九版）：大图 + 事件视频解密播放。
 /// albums-media 字段（官方文档）：fileUrl/fileKey 封面图，mediaPath/mediaKey
 /// 事件视频，mediaBucket 仓库；影像 AES/CBC 文件头格式同封面解密。
 struct AlbumDetailView: View {
@@ -265,7 +287,6 @@ struct AlbumDetailView: View {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
-                        .rotationEffect(.degrees(Double(item.angle)))
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                 } else {
                     ZStack {
@@ -301,7 +322,7 @@ struct AlbumDetailView: View {
                     Text(note).font(.footnote)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("画面方向按 \(item.angle)° 修正（封面实测上下颠倒）。视频解密落本地临时文件播放，不上传。")
+                Text("画面方向按顺时针 \(item.angle)° 修正（第八版 180° 后人横躺头朝东，第九版改 90°）。视频解密落本地临时文件播放，不上传。")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             .padding()
@@ -316,10 +337,12 @@ struct AlbumDetailView: View {
               let url = URL(string: item.fileURL),
               let (data, _) = try? await URLSession.shared.data(from: url)
         else { return }
-        if let img = UIImage(data: data) { image = img; return }
+        if let img = UIImage(data: data) {
+            image = img.rotatedClockwise(degrees: item.angle); return
+        }
         if let plain = TuyaClient.decryptAlbumCover(data: data, fileKey: item.fileKey),
            let img = UIImage(data: plain) {
-            image = img
+            image = img.rotatedClockwise(degrees: item.angle)
         }
     }
 
