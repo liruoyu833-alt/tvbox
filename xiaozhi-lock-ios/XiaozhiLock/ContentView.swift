@@ -87,6 +87,8 @@ struct HomeView: View {
             Text([model.productName, model.category]
                 .filter { !$0.isEmpty }.joined(separator: " · "))
                 .font(.footnote).foregroundStyle(.secondary)
+                // 第十七版：数据回来前副标题为空，预留一行高度防布局跳动
+                .frame(height: 18)
             // 状态胶囊两行两列等高网格（第七版修四胶囊挤一行折字撑椭圆）
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
                                 GridItem(.flexible(), spacing: 10)],
@@ -198,7 +200,8 @@ struct HomeView: View {
             }
         }
         .padding()
-        .frame(maxWidth: .infinity, alignment: .leading)
+        // 第十七版：记录回来前预留最小高度，防卡片从一小条撑开跳动
+        .frame(maxWidth: .infinity, minHeight: 180, alignment: .topLeading)
         .glassCard()
     }
 
@@ -1132,7 +1135,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第十六版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第十七版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {
