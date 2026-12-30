@@ -83,34 +83,27 @@ struct HomeView: View {
             Text([model.productName, model.category]
                 .filter { !$0.isEmpty }.joined(separator: " · "))
                 .font(.footnote).foregroundStyle(.secondary)
-            HStack(spacing: 10) {
+            // 状态胶囊两行两列等高网格（第七版修四胶囊挤一行折字撑椭圆）
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                                GridItem(.flexible(), spacing: 10)],
+                      spacing: 10) {
                 if let online = model.isOnline {
-                    Label(online ? "在线" : "离线",
-                          systemImage: online ? "wifi" : "wifi.slash")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(online ? .green : .red)
-                        .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(Color.white.opacity(0.10), in: Capsule())
+                    statusCapsule(online ? "在线" : "离线",
+                                  icon: online ? "wifi" : "wifi.slash",
+                                  color: online ? .green : .red)
                 }
                 if let door = model.doorStateText {
-                    Label(door, systemImage: door == "门已关"
-                          ? "door.right.hand.closed" : "door.right.hand.open")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(door == "门已关" ? .teal : .orange)
-                        .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(Color.white.opacity(0.10), in: Capsule())
+                    statusCapsule(door,
+                                  icon: door == "门已关"
+                                      ? "door.right.hand.closed"
+                                      : "door.right.hand.open",
+                                  color: door == "门已关" ? .teal : .orange)
                 }
                 if let battery = model.batteryText {
-                    Label("电量 \(battery)", systemImage: "battery.75percent")
-                        .font(.subheadline)
-                        .padding(.horizontal, 14).padding(.vertical, 7)
-                        .background(Color.white.opacity(0.10), in: Capsule())
+                    statusCapsule("电量 \(battery)", icon: "battery.75percent",
+                                  color: .primary)
                 }
-                Label("Qeelink", systemImage: "lock.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 14).padding(.vertical, 7)
-                    .background(Color.white.opacity(0.10), in: Capsule())
+                statusCapsule("Qeelink", icon: "lock.fill", color: .orange)
             }
             if !model.hasCredentials {
                 Text("还没填凭据，去设置页填 Access ID / Secret / Device ID 后点右上角刷新。")
@@ -122,6 +115,18 @@ struct HomeView: View {
         .padding(.horizontal)
         .frame(maxWidth: .infinity)
         .glassCard(corner: 32)
+    }
+
+    private func statusCapsule(_ text: String, icon: String,
+                               color: Color) -> some View {
+        Label(text, systemImage: icon)
+            .font(.subheadline.bold())
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .frame(maxWidth: .infinity)
+            .frame(height: 36)
+            .background(Color.white.opacity(0.10), in: Capsule())
     }
 
     private var unlockCard: some View {
