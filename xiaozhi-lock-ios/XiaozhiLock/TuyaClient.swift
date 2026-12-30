@@ -419,7 +419,7 @@ final class TuyaClient {
 
     static func aesECB(data: Data, key: Data, encrypt: Bool, pkcs7: Bool) -> Data? {
         let keyLen = key.count
-        guard [16, 24, 32].contains(keyLen) else { return nil }
+        guard [16, 24, 32].contains(keyLen), !data.isEmpty else { return nil }
         var out = Data(count: data.count + kCCBlockSizeAES128)
         var outLen = 0
         let status = data.withUnsafeBytes { inPtr in
@@ -568,7 +568,7 @@ final class TuyaClient {
             variants.append(("ECB无填充", aesECB(data: Data(trimmed), key: key,
                                                encrypt: false, pkcs7: false)))
             for (vname, plain) in variants {
-                if let plain, plain.count > 1024 {
+                if let plain, plain.count > 1024, out.count < 28 {
                     out.append(("\(kname)·\(vname)", plain))
                 }
             }
@@ -1331,11 +1331,16 @@ final class TuyaClient {
         func decryptPayload(frame: (head: Int, type: Int, payload: Int, len: Int),
                             keyName: String, mode: String, ivName: String,
                             offset: Int, limit: Int) -> Data? {
-            guard offset < frame.len else { return nil }
+            // 第三十三版修闪退：limit=Int.max 时 offset+limit 整数溢出必崩，
+            // 先把 limit 钳到帧长再相加；帧边界全部复核。
+            guard offset >= 0, offset < frame.len, frame.len >= 16,
+                  frame.head >= 0, frame.head + 16 <= data.count,
+                  frame.payload >= 0,
+                  frame.payload + frame.len <= data.count else { return nil }
             let frameIV = data.subdata(in: frame.head..<(frame.head + 16))
+            let take = min(frame.len - offset, max(0, limit))
             let cipher = data.subdata(
-                in: (frame.payload + offset)..<(frame.payload
-                    + min(frame.len, offset + limit)))
+                in: (frame.payload + offset)..<(frame.payload + offset + take))
             let key: Data
             switch keyName {
             case "帧头前16当钥匙": key = frameIV
@@ -1371,6 +1376,7 @@ final class TuyaClient {
                 return aesStream(data: cipher, key: key, iv: iv, mode: code)
             case "XOR":
                 let kb = [UInt8](key)
+                guard !kb.isEmpty else { return nil }
                 var b = [UInt8](cipher)
                 for i in b.indices { b[i] ^= kb[i % kb.count] }
                 return Data(b)
@@ -1393,6 +1399,7 @@ final class TuyaClient {
         let ivNames = ["帧头前16", "零IV", "载荷首16", "mediaKey"]
         let offsets = [0, 4, 8, 12, 16, 17, 20, 24, 32]
         var tried = 0
+        var assemblies = 0 // 假阳性组装限量，防组合爆炸/内存暴涨闪退
         for keyName in keyNames {
             for mode in modes {
                 for ivName in ivNames
@@ -1404,14 +1411,17 @@ final class TuyaClient {
                             frame: first, keyName: keyName, mode: mode,
                             ivName: ivName, offset: offset, limit: 4096),
                               mediaAtHead(head) else { continue }
-                        // 多帧组装严格验证
+                        assemblies += 1
+                        if assemblies > 24 { continue }
+                        // 多帧组装严格验证（限 8 帧/1.5MB，防内存暴涨）
                         var plain = Data()
                         for f in frames.prefix(8) {
                             guard let p = decryptPayload(
                                 frame: f, keyName: keyName, mode: mode,
                                 ivName: ivName, offset: offset,
-                                limit: Int.max) else { break }
+                                limit: f.len) else { break }
                             plain.append(p)
+                            if plain.count > 1_500_000 { break }
                         }
                         guard strictMediaVerdict(plain) != nil else { continue }
                         var full = Data()
@@ -1419,8 +1429,9 @@ final class TuyaClient {
                             guard let p = decryptPayload(
                                 frame: f, keyName: keyName, mode: mode,
                                 ivName: ivName, offset: offset,
-                                limit: Int.max) else { break }
+                                limit: f.len) else { break }
                             full.append(p)
+                            if full.count > 8_000_000 { break }
                         }
                         guard let verdict = strictMediaVerdict(full) else { continue }
                         let how = "载荷深挖·\(keyName)·\(mode)·IV=\(ivName)·偏移\(offset)"
@@ -1438,7 +1449,7 @@ final class TuyaClient {
                 }
             }
         }
-        diag += "\n载荷深挖结论：\(tried) 组合未命中"
+        diag += "\n载荷深挖结论：\(tried) 组合未命中（组装验证 \(assemblies) 次）"
         return (nil, "", diag)
     }
 
@@ -1463,7 +1474,8 @@ final class TuyaClient {
     }
 
     static func des3CBC(data: Data, key: Data, iv: Data) -> Data? {
-        guard key.count == 24, iv.count == 8, data.count % 8 == 0 else { return nil }
+        guard key.count == 24, iv.count == 8, !data.isEmpty,
+              data.count % 8 == 0 else { return nil }
         var out = Data(count: data.count + 8)
         var outLen = 0
         let status = data.withUnsafeBytes { inPtr in
@@ -1484,6 +1496,8 @@ final class TuyaClient {
     }
 
     static func aesStream(data: Data, key: Data, iv: Data, mode: CCMode) -> Data? {
+        guard !data.isEmpty, [16, 24, 32].contains(key.count),
+              iv.count == 16 else { return nil }
         var cryptor: CCCryptorRef? = nil
         let status = key.withUnsafeBytes { keyPtr in
             iv.withUnsafeBytes { ivPtr in
@@ -1513,6 +1527,7 @@ final class TuyaClient {
 
     static func aesCBC(data: Data, key: Data, iv: Data, pkcs7: Bool = true) -> Data? {
         guard [16, 24, 32].contains(key.count), iv.count == 16,
+              !data.isEmpty,
               data.count % kCCBlockSizeAES128 == 0 else { return nil }
         var out = Data(count: data.count + kCCBlockSizeAES128)
         var outLen = 0

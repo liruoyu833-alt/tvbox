@@ -433,38 +433,47 @@ struct AlbumDetailView: View {
             diag += "\n下载 \(data.count) 字节：\(Self.maskedSnippet(data))"
             return
         }
-        // 第二十五版：先容器解析（流模式/分段逐帧/结构探针），再整文件变体。
-        let container = TuyaClient.mediaContainerParse(
-            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey,
-            extraKeys: extraKeys)
-        diag += "\n" + container.diag
-        // 第二十九版：帧链深挖（逐帧头/逐帧IV/密钥派生）
-        let chain = TuyaClient.mediaFrameChainParse(
-            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey,
-            seeds: [("file_id", cur.fileID),
-                    ("upload_s", String(Int(cur.timestamp))),
-                    ("upload_ms", String(Int(cur.timestamp * 1000))),
-                    ("device_id", model.deviceID)],
-            extraKeys: extraKeys)
-        diag += "\n" + chain.diag
-        // 第三十二版：载荷子结构深挖（偏移/部分加密/换位/派生/RC4/3DES）
-        let deep = TuyaClient.mediaPayloadDeepParse(
-            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey,
-            extraKeys: extraKeys)
-        diag += "\n" + deep.diag
-        var candidates: [(name: String, plain: Data)] = []
-        if let plain = deep.plain {
-            candidates.append((name: deep.how, plain: plain))
-        }
-        if let plain = chain.plain {
-            candidates.append((name: "帧链·\(chain.how)", plain: plain))
-        }
-        if let plain = container.plain {
-            candidates.append((name: "容器·\(container.how)", plain: plain))
-        }
-        candidates += TuyaClient.mediaPlainCandidates(
-            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey,
-            extraKeys: extraKeys)
+        // 第三十三版修闪退：全部探针移后台线程（此前主线程同步跑数千组合，
+        // 加上深挖 limit 溢出，点播放即闪退/被系统杀）。诊断照常保留。
+        note = "正在解密事件视频…"
+        let mediaKey = cur.mediaKey, fileKey = cur.fileKey
+        let seeds: [(name: String, value: String)] = [
+            ("file_id", cur.fileID),
+            ("upload_s", String(Int(cur.timestamp))),
+            ("upload_ms", String(Int(cur.timestamp * 1000))),
+            ("device_id", model.deviceID)]
+        let probe = await Task.detached(priority: .userInitiated) {
+            () -> (diag: String, candidates: [(name: String, plain: Data)]) in
+            var d = ""
+            let container = TuyaClient.mediaContainerParse(
+                data: data, mediaKey: mediaKey, fileKey: fileKey,
+                extraKeys: extraKeys)
+            d += "\n" + container.diag
+            let chain = TuyaClient.mediaFrameChainParse(
+                data: data, mediaKey: mediaKey, fileKey: fileKey,
+                seeds: seeds, extraKeys: extraKeys)
+            d += "\n" + chain.diag
+            let deep = TuyaClient.mediaPayloadDeepParse(
+                data: data, mediaKey: mediaKey, fileKey: fileKey,
+                extraKeys: extraKeys)
+            d += "\n" + deep.diag
+            var cands: [(name: String, plain: Data)] = []
+            if let plain = deep.plain {
+                cands.append((name: deep.how, plain: plain))
+            }
+            if let plain = chain.plain {
+                cands.append((name: "帧链·\(chain.how)", plain: plain))
+            }
+            if let plain = container.plain {
+                cands.append((name: "容器·\(container.how)", plain: plain))
+            }
+            cands += TuyaClient.mediaPlainCandidates(
+                data: data, mediaKey: mediaKey, fileKey: fileKey,
+                extraKeys: extraKeys)
+            return (d, cands)
+        }.value
+        diag += probe.diag
+        let candidates = probe.candidates
         for (how, rawPlain) in candidates {
             // 偏移扫描：ftyp 不在标准位置时从 ftyp 前 4 字节截起
             var plain = rawPlain
