@@ -127,3 +127,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第三十三版 v5.1：修点播放闪退（深挖 limit 溢出/探针移后台/限量）。触发 1。
 - 第三十三版 v5.1 触发 2。
 - 第三十三版 v5.1 触发 3。
+- 第三十三版 v5.1 触发 4。
