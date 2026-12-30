@@ -526,7 +526,7 @@ struct AlbumDetailView: View {
             }
         }
         guard st == noErr, let desc else { return [] }
-        final class Box { var images: [UIImage] = [] }
+        final class Box: @unchecked Sendable { var images: [UIImage] = [] }
         let box = Box()
         var session: VTDecompressionSession? = nil
         // 新 SDK 的 DecodeFrame 必须带 completionHandler，帧在 handler 里收；
@@ -608,7 +608,7 @@ struct AlbumDetailView: View {
                 sampleBufferOut: &sample) == noErr, let sample else { continue }
             VTDecompressionSessionDecodeFrame(
                 session, sampleBuffer: sample, flags: [], infoFlagsOut: nil,
-                completionHandler: { status, _, imageBuffer, _, _ in
+                completionHandler: { status, _, imageBuffer, _, _, _ in
                     guard status == noErr, let imageBuffer else { return }
                     let ci = CIImage(cvPixelBuffer: imageBuffer)
                     if let cg = CIContext().createCGImage(ci, from: ci.extent) {
