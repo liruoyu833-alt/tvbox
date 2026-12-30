@@ -447,7 +447,15 @@ struct AlbumDetailView: View {
                     ("device_id", model.deviceID)],
             extraKeys: extraKeys)
         diag += "\n" + chain.diag
+        // 第三十二版：载荷子结构深挖（偏移/部分加密/换位/派生/RC4/3DES）
+        let deep = TuyaClient.mediaPayloadDeepParse(
+            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey,
+            extraKeys: extraKeys)
+        diag += "\n" + deep.diag
         var candidates: [(name: String, plain: Data)] = []
+        if let plain = deep.plain {
+            candidates.append((name: deep.how, plain: plain))
+        }
         if let plain = chain.plain {
             candidates.append((name: "帧链·\(chain.how)", plain: plain))
         }
