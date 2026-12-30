@@ -650,7 +650,65 @@ final class TuyaClient {
         return (sps, pps, idr, Int(dim.width), Int(dim.height))
     }
 
-    /// 整段严格命中判定（JPEG 多帧连续 / H.264 / ftyp）。
+    /// 第三十一版：AVCC 长度前缀 NAL 解析（u32be/u32le 长度 + NAL）。
+    /// 严格：每段长度落在剩余内、NAL forbidden_zero_bit=0、类型 1...12，
+    /// 至少 2 段且覆盖过半才转 Annex B；随机数据几乎不可能连过两段。
+    static func avccToAnnexB(_ d: Data, bigEndian: Bool) -> Data? {
+        let b = [UInt8](d)
+        guard b.count > 16 else { return nil }
+        var out = Data()
+        var pos = 0, count = 0
+        while pos + 5 <= b.count {
+            let len = bigEndian
+                ? Int(UInt32(b[pos]) << 24 | UInt32(b[pos + 1]) << 16
+                      | UInt32(b[pos + 2]) << 8 | UInt32(b[pos + 3]))
+                : Int(UInt32(b[pos]) | UInt32(b[pos + 1]) << 8
+                      | UInt32(b[pos + 2]) << 16 | UInt32(b[pos + 3]) << 24)
+            guard len >= 1, pos + 4 + len <= b.count else { break }
+            let head = b[pos + 4]
+            guard head & 0x80 == 0, (1...12).contains(Int(head & 0x1F))
+            else { break }
+            out.append(contentsOf: [0, 0, 0, 1])
+            out.append(contentsOf: b[(pos + 4)..<(pos + 4 + len)])
+            pos += 4 + len
+            count += 1
+            if count >= 4000 { break }
+        }
+        guard count >= 2, pos > b.count / 2 else { return nil }
+        return out
+    }
+
+    /// AVCC 头部探针：首段长度合理、NAL 类型为 SPS/PPS/IDR/SEI/AUD/slice，
+    /// 且第二段紧随其后同样合法（探针只解了前 8KB，首段可能超长，
+    /// 此时只验首段头 + 长度不超过整帧量级）。
+    static func avccHeadLooksMedia(_ d: Data) -> Bool {
+        let b = [UInt8](d.prefix(8192))
+        guard b.count > 9 else { return false }
+        for bigEndian in [true, false] {
+            func lenAt(_ p: Int) -> Int {
+                bigEndian
+                    ? Int(UInt32(b[p]) << 24 | UInt32(b[p + 1]) << 16
+                          | UInt32(b[p + 2]) << 8 | UInt32(b[p + 3]))
+                    : Int(UInt32(b[p]) | UInt32(b[p + 1]) << 8
+                          | UInt32(b[p + 2]) << 16 | UInt32(b[p + 3]) << 24)
+            }
+            let len = lenAt(0)
+            let head = b[4]
+            guard len >= 2, len <= 2_000_000, head & 0x80 == 0,
+                  [1, 5, 6, 7, 8, 9].contains(Int(head & 0x1F)) else { continue }
+            if 4 + len + 5 <= b.count {
+                let len2 = lenAt(4 + len)
+                let head2 = b[4 + len + 4]
+                if len2 >= 1, len2 <= 2_000_000, head2 & 0x80 == 0,
+                   (1...12).contains(Int(head2 & 0x1F)) { return true }
+            } else if head & 0x1F == 7 || head & 0x1F == 5 {
+                return true // 首段超探针长且为 SPS/IDR
+            }
+        }
+        return false
+    }
+
+    /// 整段严格命中判定（JPEG 多帧连续 / H.264 Annex B / AVCC / ftyp）。
     static func strictMediaVerdict(_ d: Data) -> String? {
         if d.count > 12, d.subdata(in: 4..<8) == Data("ftyp".utf8) { return "MP4(ftyp)" }
         let frames = strictJPEGFrames(d, limit: 8)
@@ -659,6 +717,12 @@ final class TuyaClient {
         }
         if let h = h264Info(d) {
             return "H.264 \(h.width)×\(h.height) IDR\(h.idrCount)"
+        }
+        for bigEndian in [true, false] {
+            if let annexB = avccToAnnexB(d, bigEndian: bigEndian),
+               let h = h264Info(annexB) {
+                return "H.264-AVCC\(bigEndian ? "be" : "le") \(h.width)×\(h.height) IDR\(h.idrCount)"
+            }
         }
         return nil
     }
@@ -767,7 +831,8 @@ final class TuyaClient {
     // 命中仍走严格验证（真解码多帧/H.264），随机标记不算。
 
     static func mediaFrameChainParse(data: Data, mediaKey: String, fileKey: String,
-                                     seeds: [(name: String, value: String)] = [])
+                                     seeds: [(name: String, value: String)] = [],
+                                     extraKeys: [(name: String, value: String)] = [])
         -> (plain: Data?, how: String, diag: String) {
         let bytes = [UInt8](data)
         func u32le(_ o: Int) -> Int {
@@ -807,6 +872,14 @@ final class TuyaClient {
         addKey("mediaKey-MD5hex32", Data(Insecure.MD5.hash(data: Data(mediaKey.utf8))
             .map { String(format: "%02x", $0) }.joined().utf8))
         addKey("mediaKey-SHA256", Data(SHA256.hash(data: Data(mediaKey.utf8))))
+        // 第三十一版：localKey 等额外密钥此前只进了整文件探针，帧链没试过
+        for e in extraKeys {
+            let v = e.value.trimmingCharacters(in: .whitespaces)
+            addKey(e.name, Data(v.utf8))
+            addKey("\(e.name)-MD5", Data(Insecure.MD5.hash(data: Data(v.utf8))))
+            addKey("\(e.name)-hex", hexData(v))
+            addKey("\(e.name)-base64", Data(base64Encoded: v))
+        }
         for seed in seeds where !seed.value.isEmpty {
             for (label, s) in [("mk+种子", mediaKey + seed.value),
                                ("种子+mk", seed.value + mediaKey),
@@ -819,6 +892,8 @@ final class TuyaClient {
         }
         var diag = "帧链探针：密钥候选 \(keys.count)（含派生）"
         func headLooksMedia(_ d: Data) -> Bool {
+            // 第三十一版：明文可能是 AVCC 长度前缀，此前头部检查会漏掉
+            if avccHeadLooksMedia(d) { return true }
             let b = [UInt8](d.prefix(160))
             if b.count > 8, Array(b[4..<8]) == [UInt8]("ftyp".utf8) { return true }
             for i in b.indices.dropLast() {
@@ -937,6 +1012,33 @@ final class TuyaClient {
                 guard plen >= 16, plen <= 2_000_000,
                       pos + 24 + plen <= bytes.count else { break }
                 pos += 24 + plen
+            }
+        }
+        // 第三十一版：帧头结构定版为 16 字节 IV + 类型 + 长度 + 载荷。
+        // 首帧以 IV=帧头前16 解密，输出各模式首选组合明文头32 hex 判读。
+        if bytes.count > 64 + 32 {
+            let iv = data.subdata(in: 40..<56)
+            let payload = data.subdata(in: 64..<min(bytes.count, 64 + 8192))
+            let payloadTrim = Data(payload.prefix(payload.count / 16 * 16))
+            func hex32(_ d: Data?) -> String {
+                guard let d else { return "解不出" }
+                return [UInt8](d.prefix(32))
+                    .map { String(format: "%02x", $0) }.joined(separator: " ")
+            }
+            diag += "\n首帧载荷头32(未解密) \(hex32(payload))"
+            let headKeys = keys.filter {
+                $0.0 == "mediaKey" || $0.0 == "fileKey"
+                    || $0.0.contains("localKey") && !$0.0.contains("-")
+            }
+            for (kname, key) in headKeys {
+                diag += "\n首帧头32 \(kname)·CBC·IV=帧头前16 "
+                    + hex32(aesCBC(data: payloadTrim, key: key, iv: iv, pkcs7: false))
+                for (mname, mode) in [("CTR", CCMode(kCCModeCTR)),
+                                       ("CFB", CCMode(kCCModeCFB)),
+                                       ("OFB", CCMode(kCCModeOFB))] {
+                    diag += "\n首帧头32 \(kname)·\(mname)·IV=帧头前16 "
+                        + hex32(aesStream(data: payload, key: key, iv: iv, mode: mode))
+                }
             }
         }
         diag += "\n自洽帧链 \(chains.count) 条"
@@ -1091,6 +1193,15 @@ final class TuyaClient {
                         guard let verdict = strictMediaVerdict(full) else { continue }
                         let how = "帧链起\(chain.start)头\(chain.headerLen)·\(kname)·\(mode)·\(ivKind)"
                         diag += "\n严格命中 \(how) \(verdict) 共\(chain.frames.count)帧"
+                        // AVCC 明文转 Annex B 再交播放层 VT 解码
+                        if verdict.contains("AVCC") {
+                            for bigEndian in [true, false] {
+                                if let annexB = avccToAnnexB(full, bigEndian: bigEndian),
+                                   h264Info(annexB) != nil {
+                                    return (annexB, how, diag)
+                                }
+                            }
+                        }
                         return (full, how, diag)
                     }
                 }

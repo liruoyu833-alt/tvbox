@@ -444,7 +444,8 @@ struct AlbumDetailView: View {
             seeds: [("file_id", cur.fileID),
                     ("upload_s", String(Int(cur.timestamp))),
                     ("upload_ms", String(Int(cur.timestamp * 1000))),
-                    ("device_id", model.deviceID)])
+                    ("device_id", model.deviceID)],
+            extraKeys: extraKeys)
         diag += "\n" + chain.diag
         var candidates: [(name: String, plain: Data)] = []
         if let plain = chain.plain {
@@ -497,8 +498,18 @@ struct AlbumDetailView: View {
                 return
             }
             // 第二十七版 H.264 路线：SPS/PPS/IDR 严格识别后 VT 硬解逐帧。
-            if let info = TuyaClient.h264Info(plain) {
-                let decoded = Self.decodeH264Frames(plain, sps: info.sps, pps: info.pps)
+            // 第三十一版：AVCC 长度前缀明文先转 Annex B 再识别/解码。
+            var h264Plain = plain
+            if TuyaClient.h264Info(h264Plain) == nil {
+                for bigEndian in [true, false] {
+                    if let annexB = TuyaClient.avccToAnnexB(plain, bigEndian: bigEndian),
+                       TuyaClient.h264Info(annexB) != nil {
+                        h264Plain = annexB; break
+                    }
+                }
+            }
+            if let info = TuyaClient.h264Info(h264Plain) {
+                let decoded = Self.decodeH264Frames(h264Plain, sps: info.sps, pps: info.pps)
                 if decoded.count >= 3 {
                     player = nil; videoFile = nil
                     mjpegFrames = decoded.map { $0.rotatedClockwise(degrees: cur.angle) }
