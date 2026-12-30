@@ -99,3 +99,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第三十一版 v4.9：帧头16字节IV逐帧解密+AVCC长度前缀验证/转AnnexB，localKey进帧链，首帧明文头32诊断。触发 1。
 - 第三十一版 v4.9 触发 2。
 - 第三十一版 v4.9 触发 3。
+- 第三十一版 v4.9 触发 4。
