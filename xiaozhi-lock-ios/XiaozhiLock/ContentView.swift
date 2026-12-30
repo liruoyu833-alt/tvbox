@@ -100,17 +100,12 @@ struct HomeView: View {
     }
 
     private var statusCard: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 16) {
+            // 第二十一版：删锁下「智能门锁」大字与 videolock 小字，
+            // 顶部已有小智门锁标题；锁图放大居中
             LockIllustration()
-                .frame(height: 330)
+                .frame(height: 370)
                 .frame(maxWidth: .infinity)
-            Text(model.deviceName.isEmpty ? "九邻 S18FV" : model.deviceName)
-                .font(.title2.bold())
-            Text([model.productName, model.category]
-                .filter { !$0.isEmpty }.joined(separator: " · "))
-                .font(.footnote).foregroundStyle(.secondary)
-                // 第十七版：数据回来前副标题为空，预留一行高度防布局跳动
-                .frame(height: 18)
             // 状态胶囊两行两列等高网格（第七版修四胶囊挤一行折字撑椭圆）
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
                                 GridItem(.flexible(), spacing: 10)],
@@ -721,9 +716,12 @@ struct VideoView: View {
                             }
                         }
                         .aspectRatio(9.0 / 16.0, contentMode: .fit)
-                        .frame(maxWidth: 360)
+                        .frame(maxWidth: 320)
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                        // 第二十一版：画面嵌进毛玻璃卡，与背景融合不突兀
+                        .padding(12)
                         .frame(maxWidth: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 20))
+                        .glassCard(corner: 28)
                         .overlay(alignment: .bottomTrailing) {
                             Label("点画面全屏", systemImage: "arrow.up.left.and.arrow.down.right")
                                 .font(.caption2.bold()).foregroundStyle(.white)
@@ -840,6 +838,7 @@ struct VideoView: View {
 
                 }
                 .padding()
+                .padding(.bottom, 110)
             }
             .themedBackground()
             .navigationTitle("视频猫眼")
@@ -1159,7 +1158,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第二十版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第二十一版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {
