@@ -114,3 +114,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第三十二版 v5.0 触发 9。
 - 第三十二版 v5.0 触发 10。
 - 第三十二版 v5.0 触发 11。
+- 第三十二版 v5.0 触发 12。
