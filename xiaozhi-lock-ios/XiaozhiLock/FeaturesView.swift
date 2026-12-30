@@ -422,8 +422,15 @@ struct AlbumDetailView: View {
             diag += "\n下载 \(data.count) 字节：\(Self.maskedSnippet(data))"
             return
         }
-        // 第二十四版：多变体探针逐个试，命中即播；诊断标注命中变体。
-        let candidates = TuyaClient.mediaPlainCandidates(
+        // 第二十五版：先容器解析（流模式/分段逐帧/结构探针），再整文件变体。
+        let container = TuyaClient.mediaContainerParse(
+            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey)
+        diag += "\n" + container.diag
+        var candidates: [(name: String, plain: Data)] = []
+        if let plain = container.plain {
+            candidates.append((name: "容器·\(container.how)", plain: plain))
+        }
+        candidates += TuyaClient.mediaPlainCandidates(
             data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey)
         var tried: [String] = []
         for (how, rawPlain) in candidates {

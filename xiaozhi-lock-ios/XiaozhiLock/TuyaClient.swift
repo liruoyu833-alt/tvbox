@@ -560,6 +560,150 @@ final class TuyaClient {
         return out
     }
 
+    // MARK: 第二十五版 事件视频容器解析
+    // 实测：25 个整文件 AES 变体全不命中，未解密头 01 00 00 00 00 02 00，
+    // 文件长 mod16=8（非整文件 CBC）。官方文档只有整文件 4+16IV+44 布局，
+    // 无帧容器格式说明。逐路试：CTR/CFB/OFB 流模式、重复 64 字节头分段
+    // 逐段 CBC、长度字段链式行走；全不命中返回结构探针（SOI/EOI 分布、
+    // 重复帧头偏移、头尾 hex）供下轮定性。
+    static func mediaContainerParse(data: Data, mediaKey: String, fileKey: String)
+        -> (plain: Data?, how: String, diag: String) {
+        let bytes = [UInt8](data)
+        func hex(_ slice: ArraySlice<UInt8>) -> String {
+            slice.map { String(format: "%02x", $0) }.joined(separator: " ")
+        }
+        func soiCount(_ b: [UInt8]) -> Int {
+            var n = 0; var i = 0
+            while i + 1 < b.count { if b[i] == 0xFF && b[i + 1] == 0xD8 { n += 1; i += 2 } else { i += 1 } }
+            return n
+        }
+        func looksMedia(_ d: Data) -> Bool {
+            let b = [UInt8](d.prefix(8192))
+            if b.count > 8, Array(b[4..<8]) == [UInt8]("ftyp".utf8) { return true }
+            return soiCount([UInt8](d)) > 1
+        }
+        var diag = "容器探针：长 \(data.count) mod16=\(data.count % 16)"
+        diag += "\n头64 \(hex(bytes.prefix(64)))"
+        diag += "\n尾32 \(hex(bytes.suffix(32)))"
+        diag += "\n原始 SOI \(soiCount(bytes)) 个"
+        // 重复帧头模式：文件头 4 字节再次出现的偏移
+        if bytes.count > 8 {
+            let pat = Array(bytes[0..<4]); var hits: [Int] = []; var i = 4
+            while i + 4 <= bytes.count, hits.count < 400 {
+                if Array(bytes[i..<(i + 4)]) == pat { hits.append(i); i += 4 } else { i += 1 }
+            }
+            diag += "\n头4字节复现 \(hits.count) 次，前10偏移 \(hits.prefix(10).map(String.init).joined(separator: ","))"
+            if hits.count > 2 {
+                let gaps = zip(hits.dropFirst(), hits).map { $0 - $1 }
+                diag += " 间隔前10 \(gaps.prefix(10).map(String.init).joined(separator: ","))"
+            }
+            // 分段逐段官方布局 CBC
+            if hits.count > 2 {
+                var bounds = [0] + hits + [bytes.count]
+                bounds = Array(Set(bounds)).sorted()
+                for (kname, key) in [("mediaKey", Data(mediaKey.utf8)), ("fileKey", Data(fileKey.utf8))]
+                where [16, 24, 32].contains(key.count) {
+                    var plain = Data(); var okSeg = 0
+                    for s in 0..<(bounds.count - 1) {
+                        let seg = data.subdata(in: bounds[s]..<bounds[s + 1])
+                        guard seg.count > 64 else { continue }
+                        let iv = seg.subdata(in: 4..<20)
+                        let cipher = seg.subdata(in: 64..<seg.count)
+                        let trim = cipher.prefix(cipher.count / 16 * 16)
+                        if let p = aesCBC(data: Data(trim), key: key, iv: iv, pkcs7: false) {
+                            plain.append(p); okSeg += 1
+                        }
+                    }
+                    diag += "\n分段CBC(\(kname)) 段\(bounds.count - 1) 解\(okSeg) SOI \(soiCount([UInt8](plain)))"
+                    if looksMedia(plain) {
+                        return (plain, "分段逐帧CBC·\(kname)", diag)
+                    }
+                }
+            }
+        }
+        // 流模式 CTR/CFB/OFB（长度保持，解释 mod16≠0）
+        let keys: [(String, Data)] = [("mediaKey", Data(mediaKey.utf8)),
+                                      ("fileKey", Data(fileKey.utf8))]
+        let modes: [(String, CCMode)] = [("CTR", CCMode(kCCModeCTR)),
+                                         ("CFB", CCMode(kCCModeCFB)),
+                                         ("OFB", CCMode(kCCModeOFB)),
+                                         ("CFB8", CCMode(kCCModeCFB8))]
+        for (kname, key) in keys where [16, 24, 32].contains(key.count) {
+            for (mname, mode) in modes {
+                for (ivName, iv) in [("IV@4", data.count > 20 ? data.subdata(in: 4..<20) : Data(count: 16)),
+                                     ("零IV", Data(count: 16))] {
+                    for start in [64, 20, 0] where data.count > start + 1024 {
+                        let cipher = data.subdata(in: start..<data.count)
+                        guard let plain = aesStream(data: cipher, key: key, iv: iv, mode: mode)
+                        else { continue }
+                        if looksMedia(plain) {
+                            diag += "\n命中流模式 \(kname)·\(mname)·\(ivName)·始\(start) SOI \(soiCount([UInt8](plain)))"
+                            return (plain, "\(kname)·\(mname)·\(ivName)·始\(start)", diag)
+                        }
+                    }
+                }
+            }
+        }
+        diag += "\n流模式 CTR/CFB/OFB/CFB8 全未命中"
+        // 长度字段链式行走：头 64 字节内 u16/u32 LE/BE 逐个试
+        func u16(_ o: Int, _ be: Bool) -> Int {
+            be ? Int(bytes[o]) << 8 | Int(bytes[o + 1]) : Int(bytes[o]) | Int(bytes[o + 1]) << 8
+        }
+        func u32(_ o: Int, _ be: Bool) -> Int {
+            be ? Int(bytes[o]) << 24 | Int(bytes[o + 1]) << 16 | Int(bytes[o + 2]) << 8 | Int(bytes[o + 3])
+               : Int(bytes[o]) | Int(bytes[o + 1]) << 8 | Int(bytes[o + 2]) << 16 | Int(bytes[o + 3]) << 24
+        }
+        var walks: [String] = []
+        for headSize in [8, 12, 16, 20, 24, 32, 40, 48, 64] {
+            for lenOff in stride(from: 0, to: headSize - 1, by: 2) {
+                for be in [false, true] {
+                    for wide in [false, true] where !wide || lenOff + 4 <= headSize {
+                        var pos = 0; var frames = 0
+                        while pos + headSize <= bytes.count, frames < 2000 {
+                            let len = wide ? u32(pos + lenOff, be) : u16(pos + lenOff, be)
+                            guard len > 0, len < 2_000_000,
+                                  pos + headSize + len <= bytes.count else { break }
+                            pos += headSize + len; frames += 1
+                        }
+                        if frames > 3 {
+                            walks.append("头\(headSize)长@\(lenOff)\(wide ? "u32" : "u16")\(be ? "BE" : "LE") 帧\(frames) 终\(pos)/\(bytes.count)")
+                        }
+                    }
+                }
+            }
+        }
+        diag += "\n长度链行走：" + (walks.isEmpty ? "无自洽组合" : walks.prefix(8).joined(separator: "；"))
+        return (nil, "", diag)
+    }
+
+    static func aesStream(data: Data, key: Data, iv: Data, mode: CCMode) -> Data? {
+        var cryptor: CCCryptorRef? = nil
+        let status = key.withUnsafeBytes { keyPtr in
+            iv.withUnsafeBytes { ivPtr in
+                CCCryptorCreateWithMode(CCOperation(kCCDecrypt), mode,
+                                        CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding),
+                                        ivPtr.baseAddress, keyPtr.baseAddress, key.count,
+                                        nil, 0, 0, CCModeOptions(0), &cryptor)
+            }
+        }
+        guard status == kCCSuccess, let cryptor else { return nil }
+        defer { CCCryptorRelease(cryptor) }
+        var out = Data(count: data.count + 16); var outLen = 0
+        let upd = data.withUnsafeBytes { inPtr in
+            out.withUnsafeMutableBytes { outPtr in
+                CCCryptorUpdate(cryptor, inPtr.baseAddress, data.count,
+                                outPtr.baseAddress, data.count + 16, &outLen)
+            }
+        }
+        guard upd == kCCSuccess else { return nil }
+        var finLen = 0
+        let fin = out.withUnsafeMutableBytes { outPtr in
+            CCCryptorFinal(cryptor, outPtr.baseAddress?.advanced(by: outLen), 16, &finLen)
+        }
+        guard fin == kCCSuccess else { return nil }
+        return out.prefix(outLen + finLen)
+    }
+
     static func aesCBC(data: Data, key: Data, iv: Data, pkcs7: Bool = true) -> Data? {
         guard [16, 24, 32].contains(key.count), iv.count == 16,
               data.count % kCCBlockSizeAES128 == 0 else { return nil }
