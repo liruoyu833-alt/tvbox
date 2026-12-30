@@ -37,8 +37,8 @@ struct TSProbe {
 /// TS 解复用器：PAT/PMT 找视频 PID，PES 重组，H.264 Annex B 转 AVCC，
 /// SPS/PPS 建格式描述，产出可直接 enqueue 的 CMSampleBuffer。
 final class TSDemuxer: @unchecked Sendable {
-    /// (sampleBuffer, 单调化后的 PTS 秒, 是否关键帧)
-    var onFrame: ((CMSampleBuffer, Double, Bool) -> Void)?
+    /// (sampleBuffer, 单调化后的 PTS 秒, 单调化后的 DTS 秒(无则同 PTS), 是否关键帧, 格式描述)
+    var onFrame: ((CMSampleBuffer, Double, Double, Bool, CMVideoFormatDescription) -> Void)?
 
     private(set) var probe = TSProbe()
     private(set) var segmentsFed = 0
@@ -51,6 +51,7 @@ final class TSDemuxer: @unchecked Sendable {
     private var audioPID: Int? = nil
     private var pesBuffers: [Int: Data] = [:]
     private var pesPTS: [Int: Double] = [:]
+    private var pesDTS: [Int: Double] = [:]
     private var sps: Data? = nil
     private var pps: Data? = nil
     private var formatDesc: CMVideoFormatDescription? = nil
@@ -97,7 +98,9 @@ final class TSDemuxer: @unchecked Sendable {
         if pusi {
             flushPES(pid: pid)
             pesBuffers[pid] = payload
-            pesPTS[pid] = Self.parsePESPTS(payload) ?? pesPTS[pid]
+            let timing = Self.parsePESTiming(payload)
+            pesPTS[pid] = timing.pts ?? pesPTS[pid]
+            pesDTS[pid] = timing.dts ?? pesDTS[pid]
         } else if pesBuffers[pid] != nil {
             pesBuffers[pid]?.append(payload)
         }
@@ -139,16 +142,23 @@ final class TSDemuxer: @unchecked Sendable {
         }
     }
 
-    static func parsePESPTS(_ pes: Data) -> Double? {
-        guard pes.count >= 14, pes[0] == 0, pes[1] == 0, pes[2] == 1 else { return nil }
+    static func parsePESTiming(_ pes: Data) -> (pts: Double?, dts: Double?) {
+        guard pes.count >= 14, pes[0] == 0, pes[1] == 0, pes[2] == 1 else { return (nil, nil) }
         let streamID = pes[3]
-        if [0xbc, 0xbe, 0xbf, 0xf0, 0xf1, 0xff, 0xf2, 0xf8].contains(streamID) { return nil }
+        if [0xbc, 0xbe, 0xbf, 0xf0, 0xf1, 0xff, 0xf2, 0xf8].contains(streamID) { return (nil, nil) }
         let ptsDtsFlags = pes[7] >> 6
-        guard ptsDtsFlags == 2 || ptsDtsFlags == 3 else { return nil }
-        let b = [UInt8](pes[9..<14])
-        let pts = (Int64(b[0] & 0x0e) << 29) | (Int64(b[1]) << 22)
-            | (Int64(b[2] & 0xfe) << 14) | (Int64(b[3]) << 7) | Int64(b[4] >> 1)
-        return Double(pts) / 90000.0
+        guard ptsDtsFlags == 2 || ptsDtsFlags == 3 else { return (nil, nil) }
+        func decode(_ range: Range<Int>) -> Double {
+            let b = [UInt8](pes[range])
+            let v = (Int64(b[0] & 0x0e) << 29) | (Int64(b[1]) << 22)
+                | (Int64(b[2] & 0xfe) << 14) | (Int64(b[3]) << 7) | Int64(b[4] >> 1)
+            return Double(v) / 90000.0
+        }
+        let pts = decode(9..<14)
+        // B 帧流 PTS 与 DTS 不同：解码必须按 DTS(到达)顺序，第六版按 PTS 排序喂
+        // 显示层会打乱参考帧顺序，是黑屏嫌疑之一，第七版把 DTS 一并传出。
+        let dts = (ptsDtsFlags == 3 && pes.count >= 19) ? decode(14..<19) : nil
+        return (pts, dts)
     }
 
     private static func pesPayload(_ pes: Data) -> Data? {
@@ -167,6 +177,7 @@ final class TSDemuxer: @unchecked Sendable {
         guard let pes = pesBuffers[pid], !pes.isEmpty else { return }
         pesBuffers[pid] = nil
         let pts = pesPTS[pid]
+        let dts = pesDTS[pid]
         if pid == audioPID {
             probe.audioPES += 1
             return
@@ -177,7 +188,7 @@ final class TSDemuxer: @unchecked Sendable {
             if probe.ptsFirst == nil { probe.ptsFirst = pts }
             probe.ptsLast = pts
         }
-        emitFrame(annexB: payload, rawPTS: pts)
+        emitFrame(annexB: payload, rawPTS: pts, rawDTS: dts)
     }
 
     /// 分片喂完后把残留 PES 冲出来（下一分片首包 PUSI 也会触发，这里保证尾帧不丢）。
@@ -186,7 +197,7 @@ final class TSDemuxer: @unchecked Sendable {
         if let a = audioPID { flushPES(pid: a) }
     }
 
-    private func emitFrame(annexB: Data, rawPTS: Double?) {
+    private func emitFrame(annexB: Data, rawPTS: Double?, rawDTS: Double?) {
         let nals = Self.splitNALs(annexB)
         var avcc = Data()
         var isKey = false
@@ -219,10 +230,11 @@ final class TSDemuxer: @unchecked Sendable {
         let outPTS = raw + ptsOffset
         lastOutPTS = outPTS
 
+        let outDTS = (rawDTS ?? raw) + ptsOffset
         guard let sample = Self.makeSampleBuffer(avcc: avcc, format: formatDesc,
-                                                 pts: outPTS) else { return }
+                                                 pts: outPTS, dts: outDTS) else { return }
         framesProduced += 1
-        onFrame?(sample, outPTS, isKey)
+        onFrame?(sample, outPTS, outDTS, isKey, formatDesc)
     }
 
     private func buildFormatDesc() {
@@ -284,7 +296,7 @@ final class TSDemuxer: @unchecked Sendable {
     }
 
     private static func makeSampleBuffer(avcc: Data, format: CMVideoFormatDescription,
-                                         pts: Double) -> CMSampleBuffer? {
+                                         pts: Double, dts: Double) -> CMSampleBuffer? {
         var block: CMBlockBuffer? = nil
         var status = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault, memoryBlock: nil,
@@ -300,7 +312,7 @@ final class TSDemuxer: @unchecked Sendable {
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 25),
             presentationTimeStamp: CMTime(seconds: pts, preferredTimescale: 90000),
-            decodeTimeStamp: .invalid)
+            decodeTimeStamp: CMTime(seconds: dts, preferredTimescale: 90000))
         var sample: CMSampleBuffer? = nil
         var size = avcc.count
         status = CMSampleBufferCreateReady(

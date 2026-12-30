@@ -44,3 +44,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第六版 v2.4 编译失败定位中（build.sh 输出 error 注释）
 - 第六版 v2.4 编译修复：TuyaClient aesECB 独占访问冲突（out.count 改 data.count+块长），用户要求重新提交两版抢机器。
 - 第六版 v2.4 重新提交触发 2（同一份修复后代码抢机器）。
+- 第七版 v2.5：视频改 VideoToolbox 硬解（按 DTS 顺序送帧、首帧亮度探针、16:9 画面区、截图用像素帧）；关锁记录改解析 door-lock/records 并去重合并（operate-records 1108 不存在、report-logs 28841101 未开通已注明）；相册封面按官方 AES/CBC 文件头格式解密、事件类型补全；成员 501/联动 1106 改明确说明并试 codes 子集；lock_motor_state 等状态量改只读、永不下发；临时密码补 type=0。

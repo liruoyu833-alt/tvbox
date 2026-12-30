@@ -3,6 +3,7 @@ import AVKit
 import Combine
 import CoreMedia
 import Photos
+import VideoToolbox
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
@@ -233,8 +234,11 @@ struct HomeView: View {
 
 // MARK: - 视频
 
-/// 显示盒子（第五版）：分片拉取解密 → TS 解复用 → AVSampleBufferDisplayLayer。
-/// 第四版 AVPlayer 时间在走却黑屏（-12971），本版自己解码显示，帧按 PTS 墙钟 pacing。
+/// 显示盒子（第七版）：分片拉取解密 → TS 解复用 → VideoToolbox 硬解 → 显示层。
+/// 第六版诊断全绿（产帧 424/送帧 422/rendering）但黑屏：压缩帧直喂显示层且
+/// 队列按 PTS 排序，B 帧参考顺序被打乱、也无法验证帧本身是否有像素。
+/// 第七版按 DTS(到达)顺序送 VTDecompressionSession 硬解，解出像素帧再上屏，
+/// 并对首帧做平均亮度探针，区分「帧本身黑」与「显示层没上屏」。
 @MainActor
 final class DisplayBox: ObservableObject {
     let displayLayer = AVSampleBufferDisplayLayer()
@@ -249,16 +253,34 @@ final class DisplayBox: ObservableObject {
     private var loadStartedAt = Date()
     private var firstFrameAt: Date? = nil
     private var stallNotified = false
-    private var frameQueue: [(due: Date, sample: CMSampleBuffer, key: Bool)] = []
+    private var frameQueue: [(due: Date, sample: CMSampleBuffer,
+                              format: CMVideoFormatDescription, key: Bool)] = []
     private var anchorWall: Date? = nil
-    private var anchorPTS: Double = 0
+    private var anchorDTS: Double = 0
     private var enqueuedFrames = 0
-    private(set) var lastSample: CMSampleBuffer? = nil
+    private var decodedFrames = 0
+    private var decodeErrors = 0
+    private var lastDecodeStatus: OSStatus = noErr
+    private var brightnessText = "首帧亮度探针：还没解出像素帧"
+    private var brightnessDone = false
+    private(set) var lastPixelBuffer: CVPixelBuffer? = nil
     private var droppedFrames = 0
+    private var decodeSession: VTDecompressionSession? = nil
+    private var decodeFormat: CMVideoFormatDescription? = nil
+    private var callbackBox: DecodeCallbackBox? = nil
+    private var timebase: CMTimebase? = nil
 
     init() {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
+        var tb: CMTimebase? = nil
+        if CMTimebaseCreateWithMasterClock(allocator: kCFAllocatorDefault,
+                                           masterClock: CMClockGetHostTimeClock(),
+                                           timebaseOut: &tb) == noErr, let tb {
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+            timebase = tb
+        }
     }
 
     func load(url: URL, generation: Int) {
@@ -270,13 +292,21 @@ final class DisplayBox: ObservableObject {
         frameQueue = []
         anchorWall = nil
         enqueuedFrames = 0
+        decodedFrames = 0
+        decodeErrors = 0
         droppedFrames = 0
+        brightnessDone = false
+        brightnessText = "首帧亮度探针：还没解出像素帧"
+        lastPixelBuffer = nil
         fetchDiag = []
+        teardownDecoder()
         displayLayer.flushAndRemoveImage()
 
         let demuxer = TSDemuxer()
-        demuxer.onFrame = { [weak self] sample, pts, key in
-            Task { @MainActor in self?.queueFrame(sample, pts: pts, key: key) }
+        demuxer.onFrame = { [weak self] sample, _, dts, key, format in
+            Task { @MainActor in
+                self?.queueFrame(sample, dts: dts, key: key, format: format)
+            }
         }
         self.demuxer = demuxer
 
@@ -297,17 +327,16 @@ final class DisplayBox: ObservableObject {
         }
         self.fetcher = fetcher
         fetcher.startPollingOnly()
-        diag = ["显示层：已换新地址（第 \(generation) 次取流），自研解码，先静音"]
+        diag = ["显示层：已换新地址（第 \(generation) 次取流），VT 硬解，先静音"]
         startTimer()
     }
 
     func toggleMute() { isMuted.toggle() }
 
-    /// 当前帧截图存相册。
+    /// 当前帧截图存相册（第七版用硬解出的像素帧，第六版对压缩帧取图恒失败）。
     func snapshotToPhotos(completion: @escaping (String) -> Void) {
-        guard let sample = lastSample,
-              let pixel = CMSampleBufferGetImageBuffer(sample) else {
-            completion("还没出画面，截不了图"); return
+        guard let pixel = lastPixelBuffer else {
+            completion("还没解出画面，截不了图"); return
         }
         let ci = CIImage(cvPixelBuffer: pixel)
         let context = CIContext()
@@ -331,27 +360,26 @@ final class DisplayBox: ObservableObject {
         }
     }
 
-
-    private func queueFrame(_ sample: CMSampleBuffer, pts: Double, key: Bool) {
+    private func queueFrame(_ sample: CMSampleBuffer, dts: Double, key: Bool,
+                            format: CMVideoFormatDescription) {
         if anchorWall == nil {
             guard key else { droppedFrames += 1; return }
             anchorWall = Date().addingTimeInterval(0.3)
-            anchorPTS = pts
+            anchorDTS = dts
         }
-        let due = anchorWall!.addingTimeInterval(pts - anchorPTS)
-        // 队列积压超过约 6 秒：丢到最近关键帧，避免延迟越攒越大
+        let due = anchorWall!.addingTimeInterval(dts - anchorDTS)
+        // 积压超约 6 秒：丢到最近关键帧并重建解码器，避免参考帧错乱
         if frameQueue.count > 150 {
             if let idx = frameQueue.lastIndex(where: { $0.key }) {
                 droppedFrames += idx
                 frameQueue.removeFirst(idx)
                 anchorWall = Date().addingTimeInterval(0.2)
-                anchorPTS = pts
+                anchorDTS = dts
+                teardownDecoder()
             }
         }
-        frameQueue.append((due: due, sample: sample, key: key))
-        if frameQueue.count > 1, frameQueue[frameQueue.count - 1].due < frameQueue[frameQueue.count - 2].due {
-            frameQueue.sort { $0.due < $1.due }
-        }
+        // 不排序：保持 DTS 到达顺序喂解码器（第六版按 PTS 排序是黑屏嫌疑）
+        frameQueue.append((due: due, sample: sample, format: format, key: key))
     }
 
     private func startTimer() {
@@ -370,21 +398,164 @@ final class DisplayBox: ObservableObject {
         let now = Date()
         while let first = frameQueue.first, first.due <= now {
             frameQueue.removeFirst()
-            if displayLayer.isReadyForMoreMediaData || enqueuedFrames == 0 {
-                displayLayer.enqueue(first.sample)
-                lastSample = first.sample
-                enqueuedFrames += 1
-                if firstFrameAt == nil { firstFrameAt = now }
-            } else {
-                droppedFrames += 1
-            }
+            decode(first.sample, format: first.format)
         }
         if !stallNotified, Date().timeIntervalSince(loadStartedAt) > 15,
-           enqueuedFrames == 0 {
+           decodedFrames == 0 {
             stallNotified = true
             onStall?()
         }
         if tickCount % 33 == 0 { refreshDiag() }
+    }
+
+    // MARK: - VideoToolbox 硬解
+
+    private func teardownDecoder() {
+        if let session = decodeSession {
+            VTDecompressionSessionWaitForAsynchronousFrames(session)
+            VTDecompressionSessionInvalidate(session)
+        }
+        decodeSession = nil
+        decodeFormat = nil
+        callbackBox = nil
+    }
+
+    private func ensureDecoder(format: CMVideoFormatDescription) -> Bool {
+        if decodeSession != nil, let existing = decodeFormat,
+           CMFormatDescriptionEqual(existing, otherFormatDescription: format) {
+            return true
+        }
+        teardownDecoder()
+        let box = DecodeCallbackBox(owner: self)
+        callbackBox = box
+        var record = VTDecompressionOutputCallbackRecord(
+            decompressionOutputCallback: { refCon, _, status, _, imageBuffer, _, _ in
+                guard let refCon else { return }
+                let box = Unmanaged<DecodeCallbackBox>.fromOpaque(refCon)
+                    .takeUnretainedValue()
+                box.deliver(status: status, imageBuffer: imageBuffer)
+            },
+            decompressionOutputRefCon: Unmanaged.passUnretained(box).toOpaque())
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+        ]
+        var session: VTDecompressionSession? = nil
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault, formatDescription: format,
+            decoderSpecification: nil,
+            imageBufferAttributes: attrs as CFDictionary,
+            outputCallback: &record, decompressionSessionOut: &session)
+        guard status == noErr, let session else {
+            lastDecodeStatus = status
+            decodeErrors += 1
+            return false
+        }
+        VTSessionSetProperty(session,
+                             key: kVTDecompressionPropertyKey_RealTime,
+                             value: kCFBooleanTrue)
+        decodeSession = session
+        decodeFormat = format
+        return true
+    }
+
+    private func decode(_ sample: CMSampleBuffer,
+                        format: CMVideoFormatDescription) {
+        guard ensureDecoder(format: format), let session = decodeSession else {
+            // 硬解建不起来时兜底直喂显示层，不静默黑屏
+            if displayLayer.isReadyForMoreMediaData || enqueuedFrames == 0 {
+                displayLayer.enqueue(sample)
+                enqueuedFrames += 1
+            }
+            return
+        }
+        var infoFlags = VTDecodeInfoFlags()
+        let status = VTDecompressionSessionDecodeFrame(
+            session, sampleBuffer: sample,
+            flags: [._EnableAsynchronousDecompression],
+            frameRefcon: nil, infoFlagsOut: &infoFlags)
+        if status != noErr {
+            lastDecodeStatus = status
+            decodeErrors += 1
+        }
+    }
+
+    fileprivate func handleDecoded(status: OSStatus, imageBuffer: CVImageBuffer?) {
+        guard status == noErr, let pixel = imageBuffer else {
+            if status != noErr {
+                lastDecodeStatus = status
+                decodeErrors += 1
+            }
+            return
+        }
+        decodedFrames += 1
+        lastPixelBuffer = pixel
+        if firstFrameAt == nil { firstFrameAt = Date() }
+        if !brightnessDone {
+            brightnessDone = true
+            brightnessText = Self.brightnessProbe(pixel)
+        }
+        // 像素帧包成 sample 上屏，PTS 对齐显示层 timebase 并立即显示
+        var format: CMVideoFormatDescription? = nil
+        guard CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: pixel,
+            formatDescriptionOut: &format) == noErr, let format else { return }
+        let pts = timebase.map { CMTimebaseGetTime($0) } ?? CMClockGetTime(CMClockGetHostTimeClock())
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 25),
+                                        presentationTimeStamp: pts,
+                                        decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer? = nil
+        guard CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: pixel,
+            formatDescription: format, sampleTiming: &timing,
+            sampleBufferOut: &sample) == noErr, let sample else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0),
+                                     to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict,
+                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        if displayLayer.isReadyForMoreMediaData || enqueuedFrames == 0 {
+            displayLayer.enqueue(sample)
+            enqueuedFrames += 1
+        } else {
+            droppedFrames += 1
+        }
+    }
+
+    /// 首帧平均亮度探针：BGRA 抽样统计，区分帧本身黑/显示层没上屏。
+    static func brightnessProbe(_ pixel: CVPixelBuffer) -> String {
+        CVPixelBufferLockBaseAddress(pixel, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+        let w = CVPixelBufferGetWidth(pixel)
+        let h = CVPixelBufferGetHeight(pixel)
+        guard let base = CVPixelBufferGetBaseAddress(pixel), w > 0, h > 0 else {
+            return "首帧亮度探针：像素缓冲读不到（\(w)x\(h)）"
+        }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixel)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        var sum = 0.0, count = 0, nonBlack = 0
+        var y = 0
+        while y < h {
+            var x = 0
+            while x < w {
+                let i = y * bytesPerRow + x * 4
+                let lum = (Int(ptr[i + 2]) * 299 + Int(ptr[i + 1]) * 587
+                           + Int(ptr[i]) * 114) / 1000
+                sum += Double(lum); count += 1
+                if lum > 16 { nonBlack += 1 }
+                x += 16
+            }
+            y += 16
+        }
+        guard count > 0 else { return "首帧亮度探针：抽样为空" }
+        let avg = sum / Double(count)
+        let pct = Int(Double(nonBlack) / Double(count) * 100)
+        let verdict = avg < 2 ? "帧本身接近纯黑（流/解密/夜视问题）"
+            : "帧有内容（若仍黑是显示层上屏问题）"
+        return "首帧亮度探针：\(w)x\(h) 平均亮度 \(String(format: "%.1f", avg))/255，非黑像素 \(pct)% → \(verdict)"
     }
 
     func refreshDiag() {
@@ -398,11 +569,14 @@ final class DisplayBox: ObservableObject {
         case .failed: layerStatus = "failed"
         @unknown default: layerStatus = "other"
         }
-        lines.append("显示层：状态 \(layerStatus)，已送帧 \(enqueuedFrames)，队列 \(frameQueue.count)，丢帧 \(droppedFrames)，静音=\(isMuted)（AAC 本版未播）")
+        let b = displayLayer.bounds
+        lines.append("显示层：状态 \(layerStatus)，已上屏 \(enqueuedFrames)，队列 \(frameQueue.count)，丢帧 \(droppedFrames)，bounds \(Int(b.width))x\(Int(b.height))，静音=\(isMuted)（AAC 未播）")
+        lines.append("VT 硬解：已解像素帧 \(decodedFrames)，解码错误 \(decodeErrors)（最近状态码 \(lastDecodeStatus)）")
+        lines.append(brightnessText)
         if let firstFrameAt {
             lines.append("首帧耗时：\(String(format: "%.1f", firstFrameAt.timeIntervalSince(loadStartedAt))) 秒")
         } else {
-            lines.append("首帧：还没出（已等 \(Int(Date().timeIntervalSince(loadStartedAt))) 秒）")
+            lines.append("首帧：还没解出（已等 \(Int(Date().timeIntervalSince(loadStartedAt))) 秒）")
         }
         if let err = displayLayer.error as NSError? {
             lines.append("显示层错误：code \(err.code) \(err.localizedDescription)")
@@ -414,9 +588,20 @@ final class DisplayBox: ObservableObject {
             lines.append("视频 PTS：首 \(String(format: "%.2f", f)) 尾 \(String(format: "%.2f", l))（跨度 \(String(format: "%.2f", l - f)) 秒）")
         }
         if stallNotified {
-            lines.append("卡住检测：15 秒没送出帧，已自动重取流一次")
+            lines.append("卡住检测：15 秒没解出帧，已自动重取流一次")
         }
         diag = fetchDiag + lines
+    }
+}
+
+/// VT 解码回调桥：回调在任意队列，跳回主线程交给 DisplayBox。
+final class DecodeCallbackBox: @unchecked Sendable {
+    weak var owner: DisplayBox?
+    init(owner: DisplayBox) { self.owner = owner }
+    func deliver(status: OSStatus, imageBuffer: CVImageBuffer?) {
+        Task { @MainActor [weak owner] in
+            owner?.handleDecoded(status: status, imageBuffer: imageBuffer)
+        }
     }
 }
 
@@ -463,7 +648,8 @@ struct VideoView: View {
                                     .padding(12)
                             }
                         }
-                        .frame(height: 440)
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .frame(maxWidth: .infinity)
                         .clipShape(RoundedRectangle(cornerRadius: 20))
                             .onAppear {
                                 box.onStall = { model.retryVideoOnce() }
@@ -479,7 +665,7 @@ struct VideoView: View {
                             Text("还没取到画面，点下面按钮取流").foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity)
-                        .frame(height: 440)
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
                         .glassCard()
                     }
 
@@ -811,7 +997,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第六版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第七版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {

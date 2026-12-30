@@ -261,7 +261,7 @@ final class TuyaClient {
         await request(method: "GET",
                       path: "/v1.0/devices/\(deviceID)/door-lock/records",
                       query: ["target_standard_dp_codes":
-                              "unlock_fingerprint,unlock_password,unlock_temporary,unlock_card,unlock_face,unlock_app,lock_record,closed_opened,alarm_lock,doorbell",
+                              "unlock_fingerprint,unlock_password,unlock_temporary,unlock_card,unlock_face,unlock_app,lock_record,lock_local_record,closed_opened,alarm_lock,doorbell",
                               "start_time": "0", "end_time": "0",
                               "page_no": "1", "page_size": "50"])
     }
@@ -293,7 +293,8 @@ final class TuyaClient {
         }
         var body: [String: Any] = ["name": name, "password": cipherHex,
                                    "password_type": "ticket", "ticket_id": ticketID,
-                                   "effective_time": effective, "invalid_time": invalid]
+                                   "effective_time": effective, "invalid_time": invalid,
+                                   "type": 0]
         if let schedule, !schedule.isEmpty {
             body["schedule_list"] = schedule
             body["time_zone"] = "Asia/Shanghai"
@@ -309,10 +310,10 @@ final class TuyaClient {
     }
 
     /// 门锁成员（家庭用户+解锁方式）GET /v1.0/smart-lock/devices/{id}/users
-    func lockUsers() async -> APIResult {
+    func lockUsers(codes: String = "unlock_fingerprint,unlock_password,unlock_card,unlock_face,unlock_hand,unlock_finger_vein") async -> APIResult {
         await request(method: "GET",
                       path: "/v1.0/smart-lock/devices/\(deviceID)/users",
-                      query: ["codes": "unlock_fingerprint,unlock_password,unlock_card,unlock_face,unlock_hand,unlock_finger_vein"])
+                      query: ["codes": codes])
     }
 
     /// 设备指令集（可下发 DP）GET /v1.0/iot-03/devices/{id}/functions
@@ -420,4 +421,48 @@ final class TuyaClient {
         return cipher.map { String(format: "%02X", $0) }.joined()
     }
 
+
+    /// 相册封面解密（官方门锁图像文档）：AES/CBC/PKCS5Padding，
+    /// 文件布局 4 字节占位 + 16 字节 IV + 44 字节占位 + 密文，密钥为 fileKey 原文。
+    /// 第六版误用 ECB 全文件解密必失败；这里官方格式优先，再兼容 ECB/明文。
+    static func decryptAlbumCover(data: Data, fileKey: String) -> Data? {
+        let key = Data(fileKey.utf8)
+        guard [16, 24, 32].contains(key.count) else { return nil }
+        if data.count > 64 {
+            let iv = data.subdata(in: 4..<20)
+            let cipher = data.subdata(in: 64..<data.count)
+            if let plain = aesCBC(data: cipher, key: key, iv: iv) { return plain }
+        }
+        if let plain = aesCBC(data: data, key: key, iv: Data(count: 16)) { return plain }
+        if let plain = aesECB(data: data, key: key, encrypt: false, pkcs7: true) { return plain }
+        if let plain = aesECB(data: data, key: key, encrypt: false, pkcs7: false) { return plain }
+        if let hexKey = hexData(fileKey), hexKey.count == 16,
+           let plain = aesECB(data: data, key: hexKey, encrypt: false, pkcs7: false) {
+            return plain
+        }
+        return nil
+    }
+
+    static func aesCBC(data: Data, key: Data, iv: Data) -> Data? {
+        guard [16, 24, 32].contains(key.count), iv.count == 16,
+              data.count % kCCBlockSizeAES128 == 0 else { return nil }
+        var out = Data(count: data.count + kCCBlockSizeAES128)
+        var outLen = 0
+        let status = data.withUnsafeBytes { inPtr in
+            key.withUnsafeBytes { keyPtr in
+                iv.withUnsafeBytes { ivPtr in
+                    out.withUnsafeMutableBytes { outPtr in
+                        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(kCCOptionPKCS7Padding),
+                                keyPtr.baseAddress, key.count, ivPtr.baseAddress,
+                                inPtr.baseAddress, data.count,
+                                outPtr.baseAddress, data.count + kCCBlockSizeAES128,
+                                &outLen)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return out.prefix(outLen)
+    }
 }

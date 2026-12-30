@@ -72,7 +72,7 @@ struct RecordsView: View {
                 .padding(10)
                 .glassCard(corner: 16)
             }
-            Text("封面图为加密文件，能解的直接显示，解不开显示占位。免费 3 天视频/14 天图片是智能生活权益，云 API 未必全给。")
+            Text("封面图按官方 AES/CBC 格式解密显示。免费 3 天视频/14 天图片是智能生活权益，云 API 未必全给。")
                 .font(.caption2).foregroundStyle(.secondary)
         }
     }
@@ -186,10 +186,8 @@ struct AlbumCoverView: View {
             failed = true; return
         }
         if let img = UIImage(data: data) { image = img; return }
-        let key = Data(item.fileKey.utf8)
-        if key.count == 16,
-           let plain = TuyaClient.aesECB(data: data, key: key,
-                                         encrypt: false, pkcs7: false),
+        // 官方格式 AES/CBC：4 占位+16 IV+44 占位+密文（第七版修正）
+        if let plain = TuyaClient.decryptAlbumCover(data: data, fileKey: item.fileKey),
            let img = UIImage(data: plain) {
             image = img; return
         }
@@ -593,6 +591,29 @@ struct LockSettingsView: View {
                             }
                         }
                         Text("权限设置（仅管理员可用）、语音密码、手势密码、门铃短信电话通知：云 API 未开放时不在此显示假开关，见下方说明。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .glassCard(corner: 18)
+                }
+
+                if !model.readOnlyStates.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("锁状态（只读）").font(.headline)
+                        ForEach(Array(model.readOnlyStates.enumerated()),
+                                id: \.offset) { _, item in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.label)
+                                    Text(item.code).font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(item.value).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text("锁电机/门开合是状态量，只读显示，绝不下发指令。")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                     .padding()

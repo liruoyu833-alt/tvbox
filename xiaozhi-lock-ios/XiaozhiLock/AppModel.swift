@@ -119,6 +119,7 @@ final class AppModel: ObservableObject {
     @Published var scenesMessage: String = ""
     @Published var lockSettings: [LockSettingItem] = []
     @Published var lockSettingsMessage: String = ""
+    @Published var readOnlyStates: [(code: String, label: String, value: String)] = []
     @Published var remoteUnlockTypes: [(type: String, label: String, open: Bool)] = []
     @Published var featureBusy = false
 
@@ -225,26 +226,20 @@ final class AppModel: ObservableObject {
         } else {
             messages.append("开门记录失败：\(logs.summaryLine)")
         }
-        // 关锁记录：智能生活日志里有「关锁」，来源是 operateRecords 的 close_record。
-        // 先试候选 REST 路径；拿不到再退回上报日志全量识别（第五版逻辑）。
-        var gotClose = false
-        for path in Self.operateRecordPaths(deviceID: c.deviceID) {
-            let r = await c.operateRecords(path: path)
-            if r.success {
-                let parsed = Self.parseOperateRecords(r)
-                if !parsed.isEmpty {
-                    entries = parsed.filter { $0.kind != .unlock } + entries
-                    gotClose = parsed.contains { $0.kind == .lock || $0.kind == .doorClosed }
-                    break
-                }
-            }
+        // 关锁记录来源（第七版，诊断实测）：door-lock/records 成功，是关锁来源；
+        // operate-records 候选路径 1108 不存在，report-logs 28841101 未开通服务包。
+        let records = await c.doorLockRecords()
+        if records.success {
+            entries += Self.parseDoorLockRecords(records)
         }
-        if !gotClose {
+        if !entries.contains(where: { $0.kind == .lock || $0.kind == .doorClosed }) {
+            // 兜底：上报日志（需云项目开通对应服务包，未开通时静默跳过）
             let report = await c.reportLogs()
             if report.success {
                 entries += Self.reportLogArray(report).compactMap { Self.parseReportLog($0) }
             }
         }
+        entries = Self.dedupeEntries(entries)
         openLogs = Array(entries.sorted { $0.timestamp > $1.timestamp }.prefix(30))
         hasLockRecords = openLogs.contains { $0.kind == .lock || $0.kind == .doorClosed }
         homeMessage = messages.joined(separator: "\n")
@@ -259,8 +254,13 @@ final class AppModel: ObservableObject {
     }
 
     static func parseLog(_ item: [String: Any]) -> OpenLogEntry {
-        let status = item["status"] as? [String: Any] ?? [:]
-        let code = status["code"] as? String ?? ""
+        var code = ""
+        if let status = item["status"] as? [String: Any] {
+            code = status["code"] as? String ?? ""
+        } else if let arr = item["status"] as? [[String: Any]] {
+            code = arr.first?["code"] as? String ?? ""
+        }
+        if code.isEmpty { code = (item["code"] as? String) ?? "" }
         let name = (item["unlock_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             ?? (item["nick_name"] as? String)
             ?? Self.unlockCodeName(code)
@@ -270,7 +270,9 @@ final class AppModel: ObservableObject {
             ts = t > 10_000_000_000 ? t / 1000 : t
             timeText = Self.timeText(ts)
         }
-        let kind: OpenLogEntry.Kind = code == "lock_record" ? .lock : .unlock
+        let kind: OpenLogEntry.Kind =
+            (code == "lock_record" || code == "lock_local_record"
+             || code == "close_record") ? .lock : .unlock
         return OpenLogEntry(title: name, timeText: timeText, code: code,
                             kind: kind, timestamp: ts)
     }
@@ -442,6 +444,8 @@ final class AppModel: ObservableObject {
             if arr.isEmpty {
                 lines.append("上报日志为空：平台近7天没给这把锁的上报事件")
             }
+        } else if report.code == 28841101 {
+            lines.append("上报日志未开通：28841101 此 API 未开通，无权限。需在涂鸦开发者平台给「小智门锁」云项目开通对应服务包；关锁记录已改走 door-lock/records，不开通也不影响。")
         } else {
             lines.append("上报日志拉取失败：\(report.summaryLine)")
         }
@@ -504,7 +508,7 @@ final class AppModel: ObservableObject {
             }
         }
         lines.append("实际使用：\(variant.isEmpty ? "无（两种变体都失败）" : variant)")
-        lines.append("播放方式：分片拉取解密+TS 解复用+H.264 自研显示层（第六版，AAC 未播）")
+        lines.append("播放方式：分片拉取解密+TS 解复用+VT 硬解显示（第七版，AAC 未播）")
         videoDiag = lines
 
         if let r, r.success, let result = r.result as? [String: Any],
@@ -548,7 +552,7 @@ final class AppModel: ObservableObject {
             unlockMessage = "免密开门失败：\(open.summaryLine)。可能锁未开启远程开锁，或此型号不支持该方式，先看诊断页第 7 项。"
         }
     }
-    // MARK: - 第六版功能（记录/相册/临时密码/成员/联动/锁设置）
+    // MARK: - 功能（记录/相册/临时密码/成员/联动/锁设置）（记录/相册/临时密码/成员/联动/锁设置）
 
     static func operateRecordPaths(deviceID: String) -> [String] {
         ["/v1.0/devices/\(deviceID)/door-lock/operate-records",
@@ -588,6 +592,91 @@ final class AppModel: ObservableObject {
                 return nil
             }
         }
+    }
+
+    /// door-lock/records 解析（第七版关锁主来源，诊断实测成功）。
+    /// result.records[]：gmt_create 时间、unlock_name/user_name、dps 列表
+    /// （元素 {code,value} 或 {dpCode: value} 两种形态都兼容）、record_type。
+    static func parseDoorLockRecords(_ r: APIResult) -> [OpenLogEntry] {
+        var arr: [[String: Any]] = []
+        if let dict = r.result as? [String: Any] {
+            arr = (dict["records"] as? [[String: Any]])
+                ?? (dict["list"] as? [[String: Any]])
+                ?? (dict["logs"] as? [[String: Any]]) ?? []
+        } else if let a = r.result as? [[String: Any]] { arr = a }
+        return arr.flatMap { item -> [OpenLogEntry] in
+            var ts: Double = 0
+            for key in ["gmt_create", "update_time", "create_time", "time", "gmtCreate"] {
+                if let t = item[key] as? Double { ts = t; break }
+                if let t = item[key] as? String, let v = Double(t) { ts = v; break }
+            }
+            if ts > 10_000_000_000 { ts /= 1000 }
+            let unlockName = (item["unlock_name"] as? String)
+                ?? (item["unlockName"] as? String) ?? ""
+            let userName = (item["user_name"] as? String)
+                ?? (item["userName"] as? String)
+                ?? (item["nick_name"] as? String) ?? ""
+            var dps: [(code: String, value: String)] = []
+            if let list = item["dps"] as? [[String: Any]] {
+                for d in list {
+                    if let code = (d["code"] as? String) ?? (d["dp_code"] as? String)
+                        ?? (d["dpCode"] as? String) {
+                        dps.append((code, d["value"].map { String(describing: $0) } ?? ""))
+                    } else {
+                        for (k, v) in d { dps.append((k, String(describing: v))) }
+                    }
+                }
+            } else if let dict = item["dps"] as? [String: Any] {
+                for (k, v) in dict { dps.append((k, String(describing: v))) }
+            }
+            if dps.isEmpty, let status = item["status"] as? [[String: Any]] {
+                for d in status {
+                    if let code = d["code"] as? String {
+                        dps.append((code, d["value"].map { String(describing: $0) } ?? ""))
+                    }
+                }
+            }
+            return dps.compactMap { dp in
+                switch dp.code {
+                case "lock_record", "lock_local_record", "close_record":
+                    return OpenLogEntry(title: "关锁", timeText: timeText(ts),
+                                        code: dp.code, kind: .lock, timestamp: ts)
+                case "closed_opened", "door_state", "open_closed":
+                    let v = dp.value.lowercased()
+                    if v == "closed" || v == "close" {
+                        return OpenLogEntry(title: "门已关", timeText: timeText(ts),
+                                            code: dp.code, kind: .doorClosed, timestamp: ts)
+                    }
+                    if v == "open" || v == "opened" {
+                        return OpenLogEntry(title: "门已开", timeText: timeText(ts),
+                                            code: dp.code, kind: .doorOpened, timestamp: ts)
+                    }
+                    return nil
+                default:
+                    guard dp.code.hasPrefix("unlock_") || dp.code == "open_inside" else {
+                        return nil
+                    }
+                    let title = !unlockName.isEmpty ? unlockName
+                        : (!userName.isEmpty ? userName : unlockCodeName(dp.code))
+                    return OpenLogEntry(title: title, timeText: timeText(ts),
+                                        code: dp.code, kind: .unlock, timestamp: ts)
+                }
+            }
+        }
+    }
+
+    /// 记录去重：同类事件 2 分钟内只留一条（records 与 open-logs 会重复报开门）。
+    static func dedupeEntries(_ entries: [OpenLogEntry]) -> [OpenLogEntry] {
+        var seen = Set<String>()
+        var out: [OpenLogEntry] = []
+        for e in entries.sorted(by: { $0.timestamp > $1.timestamp }) {
+            let family = e.kind == .unlock ? "unlock" : "lock"
+            let key = "\(family)-\(Int(e.timestamp / 120))"
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            out.append(e)
+        }
+        return out
     }
 
     static func alarmName(code: String, value: String) -> (String, String) {
@@ -650,8 +739,12 @@ final class AppModel: ObservableObject {
                    8: "指纹开门", 9: "密码开门", 10: "刷卡开门", 11: "人脸开门",
                    12: "掌纹开门", 13: "指静脉开门", 14: "临时密码开门",
                    15: "动态密码开门", 16: "远程开门", 17: "临时密码上报",
-                   18: "门铃", 19: "劫持告警", 20: "低电报警", 28: "遥控开门"]
-        return map[type] ?? "事件类型 \(type)"
+                   18: "门铃", 19: "劫持告警", 20: "低电报警", 21: "钥匙插入报警",
+                   22: "高温报警", 23: "门铃+远程开门", 24: "有人停留",
+                   25: "门锁被破坏", 26: "特殊指纹开锁", 27: "布防模式下开锁",
+                   28: "遥控开门"]
+        // 4106/4109 等大数值不在官方事件表内，如实标注不猜含义
+        return map[type] ?? "门锁事件（类型 \(type)）"
     }
 
     func loadAlbums() async {
@@ -743,7 +836,13 @@ final class AppModel: ObservableObject {
     func loadMembers() async {
         guard let c = makeClient() else { membersMessage = "还没填凭据"; return }
         featureBusy = true; defer { featureBusy = false }
-        let r = await c.lockUsers()
+        var r = await c.lockUsers()
+        if !r.success {
+            // 全量 codes 501 时试子集（部分锁不支持掌纹/指静脉 code）
+            let subset = await c.lockUsers(
+                codes: "unlock_fingerprint,unlock_password,unlock_card,unlock_face")
+            if subset.success { r = subset }
+        }
         if r.success {
             var arr: [[String: Any]] = []
             if let a = r.result as? [[String: Any]] { arr = a }
@@ -792,7 +891,7 @@ final class AppModel: ObservableObject {
                 return
             }
         }
-        membersMessage = "成员列表失败：\(r.summaryLine)。增删成员接口未对云项目开放，添加/关联请在智能生活里操作。"
+        membersMessage = "云项目暂拿不到成员列表（接口返回 \(r.summaryLine)）。这不是锁的问题：成员与指纹关联请在智能生活里查看/操作，这里保留入口等接口开通后自动显示。"
     }
 
     func loadScenes() async {
@@ -800,7 +899,7 @@ final class AppModel: ObservableObject {
         featureBusy = true; defer { featureBusy = false }
         let homes = await c.userHomes()
         guard homes.success, let arr = homes.result as? [[String: Any]], !arr.isEmpty else {
-            scenesMessage = "查家庭失败：\(homes.summaryLine)。场景接口可能未在云项目授权（需全屋/场景服务包）。"
+            scenesMessage = "云项目暂无家庭/场景权限（接口返回 \(homes.summaryLine)）。智能联动请先在智能生活里操作；若想在这里用，需在涂鸦开发者平台给「小智门锁」云项目授权全屋智能/场景联动服务包，授权后这里自动显示。"
             return
         }
         var all: [SceneItem] = []
@@ -871,10 +970,37 @@ final class AppModel: ObservableObject {
         var items: [LockSettingItem] = []
         if funcs.success, let dict = funcs.result as? [String: Any],
            let arr = dict["functions"] as? [[String: Any]] {
+            // 状态量绝不做开关：lock_motor_state 等拨动可能触发开锁，只读显示。
+            // 指令集里还有 unlock_method_create/delete、temporary_password_creat、
+            // remote_no_dp_key、lock_record 等上报/动作型 code，一律不下发。
+            let stateCodes: Set<String> = ["lock_motor_state", "closed_opened",
+                "door_state", "open_closed", "lock_record", "lock_local_record",
+                "device_info", "alarm_lock", "doorbell", "hijack",
+                "battery_percentage", "residual_electricity"]
+            let settingHints = ["switch", "volume", "night", "record_switch",
+                                "snapshot", "motion", "pir", "privacy", "camera",
+                                "auto_lock", "beep", "voice", "gesture", "notify",
+                                "alarm_reminder", "link_mode"]
+            var readonly: [(code: String, label: String, value: String)] = []
+            for code in ["lock_motor_state", "closed_opened", "lock_record"] {
+                if let dp = dps.first(where: { $0.code == code }) {
+                    let label = ["lock_motor_state": "锁电机状态",
+                                 "closed_opened": "门开合状态",
+                                 "lock_record": "最近关锁上报"][code] ?? code
+                    readonly.append((code: code, label: label, value: dp.value))
+                }
+            }
+            readOnlyStates = readonly
             for f in arr {
                 guard let code = f["code"] as? String,
                       (f["type"] as? String) == "Boolean" else { continue }
-                if code.hasPrefix("unlock_") || code.contains("remote_no_dp") { continue }
+                if stateCodes.contains(code) || code.hasPrefix("unlock_")
+                    || code.contains("remote_no") || code.hasSuffix("_w")
+                    || code.contains("method") || code.contains("password")
+                    || code.contains("synch") || code.contains("key") { continue }
+                guard Self.settingLabels[code] != nil
+                        || settingHints.contains(where: { code.contains($0) })
+                else { continue }
                 let current = dps.first { $0.code == code }?.value.lowercased()
                 items.append(LockSettingItem(
                     code: code,
@@ -893,6 +1019,12 @@ final class AppModel: ObservableObject {
     }
 
     func setLockSetting(_ item: LockSettingItem, on: Bool) async -> String {
+        // 安全闸：状态/动作型 code 永不下发（lock_motor_state 拨动可能开锁）
+        let blocked = ["lock_motor_state", "lock_record", "lock_local_record",
+                       "closed_opened", "door_state"]
+        guard !blocked.contains(item.code), !item.code.hasPrefix("unlock_") else {
+            return "「\(item.label)」是状态量，只读显示，不下发指令"
+        }
         guard let c = makeClient() else { return "还没填凭据" }
         featureBusy = true; defer { featureBusy = false }
         let r = await c.sendCommand(code: item.code, value: on)
@@ -918,7 +1050,7 @@ final class AppModel: ObservableObject {
         return "设置失败：\(r.summaryLine)"
     }
 
-    /// 第 16 项：第六版功能接口探针（关锁来源/成员/家庭/场景/指令集可用性）。
+    /// 第 16 项：功能接口探针（关锁来源/成员/家庭/场景/指令集可用性）。
     private func addFeatureProbe(c: TuyaClient, items: inout [DiagItem]) async {
         var lines: [String] = []
         for path in Self.operateRecordPaths(deviceID: c.deviceID) {
@@ -932,7 +1064,17 @@ final class AppModel: ObservableObject {
             }
         }
         let records = await c.doorLockRecords()
-        lines.append("door-lock/records：\(records.summaryLine)")
+        if records.success {
+            let parsed = Self.parseDoorLockRecords(records)
+            let locks = parsed.filter { $0.kind == .lock || $0.kind == .doorClosed }.count
+            var dist: [String: Int] = [:]
+            for e in parsed { dist[e.code, default: 0] += 1 }
+            let distText = dist.sorted { $0.value > $1.value }
+                .map { "\($0.key)×\($0.value)" }.joined(separator: "，")
+            lines.append("door-lock/records：成功，解析 \(parsed.count) 条，关锁 \(locks) 条；code 分布：\(distText.isEmpty ? "无" : distText)")
+        } else {
+            lines.append("door-lock/records：\(records.summaryLine)")
+        }
         let users = await c.lockUsers()
         lines.append("门锁成员 users：\(users.summaryLine)")
         let homes = await c.userHomes()
