@@ -1130,11 +1130,11 @@ struct SettingsView: View {
                         }
                         divider
                         Button {
-                            model.saveCredentials(accessID: inputID,
+                            savedNote = model.saveCredentials(accessID: inputID,
                                                   secret: inputSecret,
                                                   deviceID: inputDevice)
                             inputID = ""; inputSecret = ""; inputDevice = ""
-                            savedNote = "已保存。去诊断页跑一键诊断验证。"
+
                         } label: {
                             Label("保存到本机", systemImage: "square.and.arrow.down.fill")
                                 .font(.headline)
@@ -1144,7 +1144,7 @@ struct SettingsView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(.orange)
                         if !savedNote.isEmpty {
-                            Text(savedNote).font(.footnote).foregroundStyle(.green)
+                            Text(savedNote).font(.footnote).foregroundStyle(savedNote.contains("失败") ? .red : .green)
                         }
                     }
 
@@ -1155,9 +1155,11 @@ struct SettingsView: View {
                         divider
                         infoRow("Device ID", Mask.middle(model.deviceID))
                         divider
+                        infoRow("Keychain 状态", model.credentialStatus)
+                        divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第十八版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第十九版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {

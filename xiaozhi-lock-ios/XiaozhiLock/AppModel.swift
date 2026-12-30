@@ -88,9 +88,28 @@ struct LockSettingItem: Identifiable {
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var accessID: String = CredentialStore.load(key: "accessID")
-    @Published var deviceID: String = CredentialStore.load(key: "deviceID")
-    @Published var hasSecret: Bool = !CredentialStore.load(key: "accessSecret").isEmpty
+    @Published var accessID: String = ""
+    @Published var deviceID: String = ""
+    @Published var hasSecret: Bool = false
+    /// Keychain 读取状态（设置页如实显示，可截图；不含凭据本身）
+    @Published var credentialStatus: String = ""
+
+    init() { reloadCredentials() }
+
+    func reloadCredentials() {
+        let id = CredentialStore.loadDetailed(key: "accessID")
+        let sec = CredentialStore.loadDetailed(key: "accessSecret")
+        let dev = CredentialStore.loadDetailed(key: "deviceID")
+        accessID = id.value
+        deviceID = dev.value
+        hasSecret = !sec.value.isEmpty
+        var parts = ["Access ID \(CredentialStore.describe(id.status))",
+                     "Secret \(CredentialStore.describe(sec.status))",
+                     "Device ID \(CredentialStore.describe(dev.status))"]
+        let migrated = [id, sec, dev].compactMap(\.migratedFrom)
+        if !migrated.isEmpty { parts.append("已从旧条目迁移：\(migrated.joined(separator: "、"))") }
+        credentialStatus = parts.joined(separator: "；")
+    }
 
     @Published var deviceName: String = ""
     @Published var category: String = ""
@@ -139,20 +158,35 @@ final class AppModel: ObservableObject {
         !accessID.isEmpty && hasSecret && !deviceID.isEmpty
     }
 
-    func saveCredentials(accessID newID: String, secret newSecret: String, deviceID newDevice: String) {
+    /// 保存凭据：空字段绝不覆盖已有值；返回结果说明（含状态码）供界面显示。
+    @discardableResult
+    func saveCredentials(accessID newID: String, secret newSecret: String, deviceID newDevice: String) -> String {
         let id = newID.trimmingCharacters(in: .whitespacesAndNewlines)
         let dev = newDevice.trimmingCharacters(in: .whitespacesAndNewlines)
         let sec = newSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !id.isEmpty { CredentialStore.save(id, key: "accessID"); accessID = id }
-        if !dev.isEmpty { CredentialStore.save(dev, key: "deviceID"); deviceID = dev }
-        if !sec.isEmpty { CredentialStore.save(sec, key: "accessSecret"); hasSecret = true }
+        var notes: [String] = []
+        if !id.isEmpty {
+            let st = CredentialStore.save(id, key: "accessID")
+            if st == errSecSuccess { accessID = id } else { notes.append("Access ID 保存失败：\(CredentialStore.describe(st))") }
+        }
+        if !dev.isEmpty {
+            let st = CredentialStore.save(dev, key: "deviceID")
+            if st == errSecSuccess { deviceID = dev } else { notes.append("Device ID 保存失败：\(CredentialStore.describe(st))") }
+        }
+        if !sec.isEmpty {
+            let st = CredentialStore.save(sec, key: "accessSecret")
+            if st == errSecSuccess { hasSecret = true } else { notes.append("Secret 保存失败：\(CredentialStore.describe(st))") }
+        }
         client = nil
+        reloadCredentials()
+        return notes.isEmpty ? "已保存。去诊断页跑一键诊断验证。" : notes.joined(separator: "；")
     }
 
     func clearCredentials() {
         CredentialStore.clearAll()
         accessID = ""; deviceID = ""; hasSecret = false
         client = nil
+        reloadCredentials()
     }
 
     private func makeClient() -> TuyaClient? {
