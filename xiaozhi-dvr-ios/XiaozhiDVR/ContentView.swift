@@ -204,11 +204,6 @@ struct ContentView: View {
                 }
                 actionRow("立即抓拍", 769)
                 actionRow("立即录紧急视频", 517)
-                if !config.isEmpty {
-                    Text(String(config.prefix(200)))
-                        .font(.caption2).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
                 Button {
                     client.action(100) { r in
                         DispatchQueue.main.async {
