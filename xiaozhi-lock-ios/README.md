@@ -53,3 +53,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 - 第九版 v2.7 编译修复后打包触发 2（同一份最终代码抢机器）。
 - 第十版 v2.8：第九版实测封面方向已正、RTSP Digest 已过 DESCRIBE（rtsps:443 TLS echo），卡 SETUP 400——病根 target 把轨道段拼在 ?signInfo 后。改轨道段插 query 前，SETUP 多候选 target 逐个试（带/不带 query、Content-Base、SDP 绝对地址），诊断打印 SDP 摘要与 SETUP 请求行（打码）；Digest 每请求按实际 URI 重算。
 - 第十版 v2.8 打包触发 2（同一份最终代码抢机器）。
+- 第十版 v2.8 打包触发 3（同一份最终代码抢机器，用户要求再提交两版）。
