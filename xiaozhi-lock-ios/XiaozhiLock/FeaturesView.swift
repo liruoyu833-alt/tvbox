@@ -31,8 +31,8 @@ struct RecordsView: View {
                     .padding(.bottom)
                 }
             }
-            .background(WarmBackground())
             .navigationTitle("相册 / 日志")
+            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 Button {
                     Task { await reload() }
@@ -177,8 +177,9 @@ struct RecordsView: View {
                         }
                         .padding()
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(WarmBackground())
                         .navigationTitle("通知详情")
+                        .toolbarBackground(.hidden, for: .navigationBar)
+                        .navigationBarTitleDisplayMode(.inline)
                     }
                 } label: {
                     HStack(spacing: 12) {
@@ -331,8 +332,9 @@ struct AlbumDetailView: View {
             }
             .padding()
         }
-        .background(WarmBackground())
         .navigationTitle("事件详情")
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .navigationBarTitleDisplayMode(.inline)
         .task { await loadImage() }
     }
 
@@ -419,8 +421,8 @@ struct FeaturesView: View {
                 }
                 .padding()
             }
-            .background(WarmBackground())
             .navigationTitle("功能")
+            .toolbarBackground(.hidden, for: .navigationBar)
         }
     }
 
@@ -431,10 +433,7 @@ struct FeaturesView: View {
             destination()
         } label: {
             HStack(spacing: 14) {
-                Image(systemName: icon)
-                    .font(.title3).foregroundStyle(.white)
-                    .frame(width: 46, height: 46)
-                    .background(Color(red: 0.07, green: 0.38, blue: 0.42), in: Circle())
+                GlassIcon(icon: icon, size: 46)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.headline).foregroundStyle(.primary)
                     Text(subtitle).font(.caption).foregroundStyle(.secondary)
@@ -492,8 +491,9 @@ struct TempPasswordView: View {
             }
             .padding()
         }
-        .background(WarmBackground())
         .navigationTitle("临时密码")
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Button { showAdd = true } label: { Image(systemName: "plus") }
             Button {
@@ -592,6 +592,8 @@ struct AddTempPasswordView: View {
                 }
             }
             .navigationTitle("添加临时密码")
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -645,14 +647,13 @@ struct MembersView: View {
                 }
                 ForEach(model.members) { member in
                     HStack(spacing: 12) {
-                        Image(systemName: "person.crop.circle.fill")
-                            .font(.largeTitle).foregroundStyle(Color(red: 0.10, green: 0.45, blue: 0.50))
+                        GlassIcon(icon: "person.crop.circle.fill", size: 44)
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text(member.name).font(.subheadline.bold())
                                 Text(member.roleText).font(.caption)
                                     .padding(.horizontal, 8).padding(.vertical, 2)
-                                    .background(Color.teal.opacity(0.15), in: Capsule())
+                                    .background(Color.white.opacity(0.14), in: Capsule())
                             }
                             if member.unlockNames.isEmpty {
                                 Text("未关联解锁方式").font(.caption)
@@ -670,8 +671,9 @@ struct MembersView: View {
             }
             .padding()
         }
-        .background(WarmBackground())
         .navigationTitle("成员管理")
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Button {
                 Task { await model.loadMembers() }
@@ -701,8 +703,7 @@ struct ScenesView: View {
                 }
                 ForEach(model.scenes) { scene in
                     HStack(spacing: 12) {
-                        Image(systemName: "link.circle.fill")
-                            .font(.title2).foregroundStyle(Color(red: 0.10, green: 0.45, blue: 0.50))
+                        GlassIcon(icon: "link.circle.fill", size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(scene.name).font(.subheadline.bold())
                             Text(scene.homeName).font(.caption)
@@ -711,7 +712,7 @@ struct ScenesView: View {
                         Spacer()
                         Button("触发") { triggerTarget = scene }
                             .buttonStyle(.borderedProminent)
-                            .tint(Color(red: 0.07, green: 0.38, blue: 0.42))
+                            .tint(.orange)
                     }
                     .padding(12)
                     .glassCard(corner: 16)
@@ -723,8 +724,9 @@ struct ScenesView: View {
             }
             .padding()
         }
-        .background(WarmBackground())
         .navigationTitle("智能联动")
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Button {
                 Task { await model.loadScenes() }
@@ -850,8 +852,9 @@ struct LockSettingsView: View {
             }
             .padding()
         }
-        .background(WarmBackground())
         .navigationTitle("锁设置")
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Button {
                 Task { await model.loadLockSettings() }

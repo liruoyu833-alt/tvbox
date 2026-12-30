@@ -18,7 +18,11 @@ struct ContentView: View {
     }
 
     var body: some View {
-        TabView {
+        // 第十五版：背景只在根层铺一份，各页不再各自铺 WarmBackground。
+        // 二级页 push 时背景层不重建/不错位，消除进出闪烁一帧。
+        ZStack {
+            WarmBackground()
+            TabView {
             HomeView()
                 .tabItem { Label("门锁", systemImage: "lock.fill") }
             VideoView()
@@ -29,6 +33,7 @@ struct ContentView: View {
                 .tabItem { Label("功能", systemImage: "square.grid.2x2.fill") }
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
+            }
         }
         .tint(.orange)
         .preferredColorScheme(colorScheme)
@@ -60,8 +65,8 @@ struct HomeView: View {
                 }
                 .padding()
             }
-            .background(WarmBackground())
             .navigationTitle("小智门锁")
+            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 Button {
                     Task { await model.refreshHome() }
@@ -758,9 +763,10 @@ struct VideoView: View {
                             Spacer()
                             Label(model.unlocking ? "开锁中…" : "长按开锁",
                                   systemImage: "lock.open.fill")
-                                .font(.subheadline.bold()).foregroundStyle(.white)
+                                .font(.subheadline.bold()).foregroundStyle(.primary)
                                 .padding(.horizontal, 16).padding(.vertical, 10)
-                                .background(Color(red: 0.07, green: 0.38, blue: 0.42), in: Capsule())
+                                .background(Color.white.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().stroke(.white.opacity(0.55), lineWidth: 0.8))
                                 .onLongPressGesture(minimumDuration: 1.0) {
                                     if !model.unlocking { showUnlockConfirm = true }
                                 }
@@ -812,8 +818,8 @@ struct VideoView: View {
                 }
                 .padding()
             }
-            .background(WarmBackground())
             .navigationTitle("视频猫眼")
+            .toolbarBackground(.hidden, for: .navigationBar)
             .fullScreenCover(isPresented: $showFullscreen) {
                 FullscreenVideoView(box: box, snapshotNote: $snapshotNote)
                     .environmentObject(model)
@@ -896,7 +902,8 @@ struct FullscreenVideoView: View {
                           systemImage: "lock.open.fill")
                         .font(.subheadline.bold()).foregroundStyle(.white)
                         .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(Color(red: 0.07, green: 0.38, blue: 0.42), in: Capsule())
+                        .background(Color.white.opacity(0.22), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.55), lineWidth: 0.8))
                         .onLongPressGesture(minimumDuration: 1.0) {
                             if !model.unlocking { showUnlockConfirm = true }
                         }
@@ -932,7 +939,7 @@ struct DiagView: View {
                     Button {
                         Task { await model.runDiagnostics() }
                     } label: {
-                        Label(model.diagRunning ? "诊断中…" : "一键诊断（16 项）",
+                        Label(model.diagRunning ? "诊断中…" : "一键诊断（17 项）",
                               systemImage: "stethoscope")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -948,8 +955,9 @@ struct DiagView: View {
                 }
                 .padding()
             }
-            .background(WarmBackground())
             .navigationTitle("诊断")
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -1017,7 +1025,7 @@ struct SettingsView: View {
                         HStack(spacing: 12) {
                             Image(systemName: "stethoscope").foregroundStyle(.orange)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("一键诊断（16 项）").font(.headline)
+                                Text("一键诊断（17 项）").font(.headline)
                                     .foregroundStyle(.primary)
                                 Text("接口通断与关锁来源探针").font(.caption)
                                     .foregroundStyle(.secondary)
@@ -1124,7 +1132,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第十四版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第十五版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {
@@ -1141,8 +1149,8 @@ struct SettingsView: View {
                 }
                 .padding()
             }
-            .background(WarmBackground())
             .navigationTitle("设置")
+            .toolbarBackground(.hidden, for: .navigationBar)
             .alert("清除全部凭据？", isPresented: $showClearConfirm) {
                 Button("取消", role: .cancel) {}
                 Button("清除", role: .destructive) { model.clearCredentials() }
@@ -1480,5 +1488,57 @@ struct ClearGlassModifier: ViewModifier {
 extension View {
     func glassCard(corner: CGFloat = 24) -> some View {
         modifier(GlassCardModifier(corner: corner))
+    }
+}
+
+/// 玻璃图标圆底（第十五版）：不再固定色块，圆底通透玻璃+描边，
+/// 图标色取当前背景主题光晕色，随预设/自定义/深浅模式变色。
+struct GlassIcon: View {
+    let icon: String
+    var size: CGFloat = 46
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage("bgPreset") private var bgPreset = "amber"
+    @AppStorage("bgCustomHex") private var bgCustomHex = "FF8C2E"
+
+    private var accent: Color {
+        let base = bgPreset == "custom" ? Color(hex: bgCustomHex)
+            : BGPreset.by(id: bgPreset).glows[0]
+        // 浅色模式压暗保证对比，深色模式原色发光
+        return scheme == .dark ? base : base.darkened(0.62)
+    }
+
+    var body: some View {
+        Image(systemName: icon)
+            .font(.system(size: size * 0.44, weight: .semibold))
+            .foregroundStyle(accent)
+            .shadow(color: accent.opacity(0.45), radius: 4)
+            .frame(width: size, height: size)
+            .modifier(GlassCircleModifier(scheme: scheme))
+            .overlay(
+                Circle().stroke(
+                    LinearGradient(colors: [.white.opacity(0.95), .white.opacity(0.15)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    lineWidth: 0.8))
+    }
+}
+
+struct GlassCircleModifier: ViewModifier {
+    var scheme: ColorScheme
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.clear, in: Circle())
+        } else {
+            content.background(Color.white.opacity(scheme == .dark ? 0.06 : 0.22),
+                               in: Circle())
+        }
+    }
+}
+
+extension Color {
+    func darkened(_ factor: CGFloat) -> Color {
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        UIColor(self).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        return Color(hue: h, saturation: min(1, s * 1.1),
+                     brightness: b * factor, opacity: a)
     }
 }

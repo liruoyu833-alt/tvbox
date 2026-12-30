@@ -188,7 +188,6 @@ final class AppModel: ObservableObject {
         return nil
     }
 
-    var clientForFeatures: TuyaClient? { makeClient() }
 
     // MARK: - 首页刷新
 
