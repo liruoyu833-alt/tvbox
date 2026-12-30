@@ -378,7 +378,8 @@ final class DisplayBox: ObservableObject {
         guard let cg = context.createCGImage(ci, from: ci.extent) else {
             completion("截图生成失败"); return
         }
-        let image = UIImage(cgImage: cg)
+        // 第十一版：与显示一致顺时针 90° 旋转后存相册（原帧横躺）
+        let image = UIImage(cgImage: cg).rotatedClockwise(degrees: 90)
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async { completion("相册权限没开，去系统设置里允许") }
@@ -649,6 +650,8 @@ final class DecodeCallbackBox: @unchecked Sendable {
     }
 }
 
+/// 第十一版：猫眼原帧横躺（与相册封面同源），显示层顺时针 90° 旋转修正，
+/// 容器改竖屏比例完整显示。旋转在 layer 层做，不动解码管线。
 struct SampleBufferView: UIViewRepresentable {
     let layer: AVSampleBufferDisplayLayer
     func makeUIView(context: Context) -> HostView {
@@ -660,13 +663,23 @@ struct SampleBufferView: UIViewRepresentable {
     }
     func updateUIView(_ uiView: HostView, context: Context) {
         uiView.displayLayer = layer
+        // 全屏/内嵌共用同一显示层：回来时重新挂回本视图
+        if layer.superlayer !== uiView.layer {
+            uiView.layer.addSublayer(layer)
+        }
         uiView.setNeedsLayout()
     }
     final class HostView: UIView {
         var displayLayer: AVSampleBufferDisplayLayer?
         override func layoutSubviews() {
             super.layoutSubviews()
-            displayLayer?.frame = bounds
+            guard let displayLayer else { return }
+            // 旋转 90° 后宽高互换：bounds 给横屏尺寸，position 居中
+            displayLayer.bounds = CGRect(x: 0, y: 0,
+                                         width: bounds.height,
+                                         height: bounds.width)
+            displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            displayLayer.transform = CATransform3DMakeRotation(.pi / 2, 0, 0, 1)
         }
     }
 }
@@ -676,6 +689,7 @@ struct VideoView: View {
     @StateObject private var box = DisplayBox()
     @State private var snapshotNote = ""
     @State private var showUnlockConfirm = false
+    @State private var showFullscreen = false
 
     var body: some View {
         NavigationStack {
@@ -692,9 +706,18 @@ struct VideoView: View {
                                     .padding(12)
                             }
                         }
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .aspectRatio(9.0 / 16.0, contentMode: .fit)
+                        .frame(maxWidth: 360)
                         .frame(maxWidth: .infinity)
                         .clipShape(RoundedRectangle(cornerRadius: 20))
+                        .overlay(alignment: .bottomTrailing) {
+                            Label("点画面全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption2.bold()).foregroundStyle(.white)
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(Color.black.opacity(0.45), in: Capsule())
+                                .padding(10)
+                        }
+                        .onTapGesture { showFullscreen = true }
                             .onAppear {
                                 box.onStall = { model.videoNeedsNextAttempt(reason: "15 秒没解出帧") }
                                 box.onBlackFrame = { model.videoNeedsNextAttempt(reason: $0) }
@@ -803,7 +826,7 @@ struct VideoView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("事件录像（云存储）", systemImage: "film.stack")
                             .font(.headline)
-                        Text("入口预留：云存储开关、录像时间线、门锁相册诊断均已成功；官方云存储 HLS 回放强制要回调服务取解密密钥，纯手机 App 缺这一环，后续再攻。")
+                        Text("事件视频在「记录-相册」点开事件播放（相册 mediaPath 与开门/告警记录 media_infos 两路合并）。云存储 HLS 回放官方强制 callback 回调服务取解密密钥，纯手机 App 缺公网回调，这一环仍断；诊断第 17 项探针显示每路结果。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .padding()
@@ -818,6 +841,10 @@ struct VideoView: View {
             }
             .background(WarmBackground())
             .navigationTitle("视频猫眼")
+            .fullScreenCover(isPresented: $showFullscreen) {
+                FullscreenVideoView(box: box, snapshotNote: $snapshotNote)
+                    .environmentObject(model)
+            }
             .alert("确认远程开锁？", isPresented: $showUnlockConfirm) {
                 Button("取消", role: .cancel) {}
                 Button("确认开锁", role: .destructive) {
@@ -833,6 +860,91 @@ struct VideoView: View {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return fmt.string(from: date)
+    }
+}
+
+
+// MARK: - 视频全屏（第十一版）
+
+/// 竖屏铺满、点画面退出；底部保留截图/长按开锁/关闭。
+/// 防占屏：点触退出 + 3 分钟自动退出且不自动恢复（ DiPlay 教训）。
+struct FullscreenVideoView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var box: DisplayBox
+    @Binding var snapshotNote: String
+    @State private var showUnlockConfirm = false
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            SampleBufferView(layer: box.displayLayer)
+                .ignoresSafeArea()
+                .onTapGesture { dismiss() }
+            VStack {
+                HStack {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(VideoView.clockText(context.date))
+                            .font(.subheadline.monospaced().bold())
+                            .foregroundStyle(.white)
+                            .shadow(color: .black, radius: 3)
+                    }
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title2).foregroundStyle(.white)
+                    }
+                }
+                Spacer()
+                if !snapshotNote.isEmpty {
+                    Text(snapshotNote).font(.footnote).foregroundStyle(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Color.black.opacity(0.5), in: Capsule())
+                }
+                if !model.unlockMessage.isEmpty {
+                    Text(model.unlockMessage).font(.footnote).foregroundStyle(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Color.black.opacity(0.5), in: Capsule())
+                }
+                HStack(spacing: 12) {
+                    Button {
+                        box.snapshotToPhotos { snapshotNote = $0 }
+                    } label: {
+                        Label("截图", systemImage: "camera.fill")
+                            .font(.subheadline.bold()).foregroundStyle(.white)
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(Color.white.opacity(0.22), in: Capsule())
+                    }
+                    Spacer()
+                    Text("点画面退出")
+                        .font(.caption).foregroundStyle(.white.opacity(0.8))
+                    Spacer()
+                    Label(model.unlocking ? "开锁中…" : "长按开锁",
+                          systemImage: "lock.open.fill")
+                        .font(.subheadline.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(Color.teal, in: Capsule())
+                        .onLongPressGesture(minimumDuration: 1.0) {
+                            if !model.unlocking { showUnlockConfirm = true }
+                        }
+                }
+            }
+            .padding()
+        }
+        .statusBarHidden(true)
+        .task {
+            // 3 分钟自动退出，不自动恢复，防占屏锁死
+            try? await Task.sleep(nanoseconds: 180_000_000_000)
+            if !Task.isCancelled { dismiss() }
+        }
+        .alert("确认远程开锁？", isPresented: $showUnlockConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认开锁", role: .destructive) {
+                Task { await model.remoteUnlock() }
+            }
+        } message: {
+            Text("长按已触发。请确认门前是本人或可信的人，再点确认开锁。")
+        }
     }
 }
 
@@ -1043,7 +1155,7 @@ struct SettingsView: View {
                         divider
                         infoRow("数据中心", "中国 openapi.tuyacn.com")
                         divider
-                        infoRow("版本", "第十版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                        infoRow("版本", "第十一版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
                     }
 
                     sectionCard(title: "危险区", icon: "exclamationmark.triangle.fill") {

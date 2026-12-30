@@ -74,7 +74,7 @@ struct RecordsView: View {
                             Text(item.timeText).font(.caption)
                                 .foregroundStyle(.secondary)
                             if !item.mediaPath.isEmpty {
-                                Label("有视频，点开播放", systemImage: "play.circle.fill")
+                                Label("有视频，点开播放\(item.mediaSource.isEmpty ? "" : "（\(item.mediaSource)）")", systemImage: "play.circle.fill")
                                     .font(.caption2).foregroundStyle(.orange)
                             }
                         }
@@ -164,21 +164,30 @@ struct RecordsView: View {
             }
             ForEach(model.alarmEntries) { entry in
                 NavigationLink {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label(entry.title, systemImage: "bell.fill")
-                            .font(.title3.bold())
-                        Text("时间：\(entry.timeText)")
-                        if !entry.detail.isEmpty {
-                            Text("详情：\(entry.detail)").foregroundStyle(.secondary)
+                    if !entry.mediaURL.isEmpty || !entry.fileURL.isEmpty {
+                        AlbumDetailView(item: AlbumItem(
+                            eventType: -1, typeName: entry.title,
+                            timeText: entry.timeText, timestamp: entry.timestamp,
+                            fileURL: entry.fileURL, fileKey: entry.fileKey,
+                            mediaPath: entry.mediaURL, mediaKey: entry.mediaKey,
+                            mediaSource: "告警记录"))
+                    } else {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label(entry.title, systemImage: "bell.fill")
+                                .font(.title3.bold())
+                            Text("时间：\(entry.timeText)")
+                            if !entry.detail.isEmpty {
+                                Text("详情：\(entry.detail)").foregroundStyle(.secondary)
+                            }
+                            Text("门铃/告警事件来自 alarm-logs 接口，这条没带图片/视频。实时弹窗推送需要涂鸦消息订阅服务，暂未接入。")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
                         }
-                        Text("门铃/告警事件来自 alarm-logs 接口。实时弹窗推送需要涂鸦消息订阅服务，暂未接入，这里是事件列表。")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Spacer()
+                        .padding()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(WarmBackground())
+                        .navigationTitle("通知详情")
                     }
-                    .padding()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(WarmBackground())
-                    .navigationTitle("通知详情")
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "bell.fill").foregroundStyle(.orange)
@@ -277,12 +286,20 @@ struct AlbumDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if let player {
-                    VideoPlayer(player: player)
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                        .rotationEffect(.degrees(Double(item.angle)))
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                        .onAppear { player.play() }
-                        .onDisappear { player.pause() }
+                    // 原视频横躺：竖屏容器内旋转 90° 完整显示不裁切
+                    GeometryReader { geo in
+                        VideoPlayer(player: player)
+                            .frame(width: geo.size.height, height: geo.size.width)
+                            .rotationEffect(.degrees(Double(item.angle)))
+                            .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                    }
+                    .aspectRatio(9.0 / 16.0, contentMode: .fit)
+                    .frame(maxWidth: 360)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .onAppear { player.play() }
+                    .onDisappear { player.pause() }
                 } else if let image {
                     Image(uiImage: image)
                         .resizable()
@@ -315,8 +332,12 @@ struct AlbumDetailView: View {
                     .tint(.orange)
                     .disabled(loadingVideo)
                 } else {
-                    Text("这条事件接口没给视频地址（mediaPath 为空），只有封面图。")
+                    Text("这条事件三路都没拿到视频：相册 mediaPath 为空，开门/告警记录 media_infos 未匹配，云存储回放缺 callback 回调。智能生活里能看的免费 3 天视频是其 App 权益。诊断第 17 项探针可看每路结果。")
                         .font(.footnote).foregroundStyle(.secondary)
+                }
+                if !item.mediaSource.isEmpty {
+                    Text("视频来源：\(item.mediaSource)")
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
                 if !note.isEmpty {
                     Text(note).font(.footnote)
@@ -350,8 +371,19 @@ struct AlbumDetailView: View {
         loadingVideo = true
         defer { loadingVideo = false }
         note = ""
-        guard item.mediaPath.hasPrefix("http"),
-              let url = URL(string: item.mediaPath) else {
+        // mediaPath 可能是相对地址 + mediaBucket 仓库名（官方示例 bucket
+        // 形如 ty-cn-storage60-1254153901，文件在 *.cos.tuyacn.com 下）
+        var urlString = item.mediaPath
+        if !urlString.hasPrefix("http"), !item.mediaBucket.isEmpty {
+            let bucket = item.mediaBucket
+                .replacingOccurrences(of: "https://", with: "")
+                .replacingOccurrences(of: "http://", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let host = bucket.contains(".") ? bucket : "\(bucket).cos.tuyacn.com"
+            let path = urlString.hasPrefix("/") ? urlString : "/\(urlString)"
+            urlString = "https://\(host)\(path)"
+        }
+        guard urlString.hasPrefix("http"), let url = URL(string: urlString) else {
             note = "视频地址不是完整 URL（mediaPath=\(String(item.mediaPath.prefix(40)))…，bucket=\(item.mediaBucket)），云 API 没给可直接下载的地址，截图发我定位。"
             return
         }

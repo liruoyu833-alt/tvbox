@@ -212,9 +212,12 @@ final class TuyaClient {
                              query: ["time_g_t": "\(start)", "time_l_t": "\(end)"])
     }
 
-    /// 门锁相册（legacy 文档，仅可视对讲 Wi-Fi 锁，开放性待实测）
-    func doorLockAlbums() async -> APIResult {
-        await request(method: "GET", path: "/v1.0/smart-lock/devices/\(deviceID)/albums-media")
+    /// 门锁相册（legacy 文档，仅可视对讲 Wi-Fi 锁）。
+    /// 官方请求参数只有 device_id，无日期/分页/type；query 仅供诊断探针试变体。
+    func doorLockAlbums(query: [String: String] = [:]) async -> APIResult {
+        await request(method: "GET",
+                      path: "/v1.0/smart-lock/devices/\(deviceID)/albums-media",
+                      query: query)
     }
 
     /// 最近封面图 file_type 1=远程开门 2=告警

@@ -35,6 +35,11 @@ struct AlarmEntry: Identifiable {
     var detail: String
     var timeText: String
     var timestamp: Double
+    // 第十一版：alarm-logs media_infos（事件视频/封面）
+    var fileURL: String = ""
+    var fileKey: String = ""
+    var mediaURL: String = ""
+    var mediaKey: String = ""
 }
 
 struct AlbumItem: Identifiable {
@@ -49,6 +54,7 @@ struct AlbumItem: Identifiable {
     var mediaKey: String = ""
     var mediaBucket: String = ""
     var angle: Int = 90
+    var mediaSource: String = ""  // 视频来源：相册/开门记录/告警记录
 }
 
 struct TempPasswordItem: Identifiable {
@@ -417,6 +423,7 @@ final class AppModel: ObservableObject {
         add("14. 最近告警封面图", await c.latestMediaURL(fileType: 2))
         await addReportLogProbe(c: c, items: &items)
         await addFeatureProbe(c: c, items: &items)
+        await addEventVideoProbe(c: c, items: &items)
     }
 
     /// 第 15 项：上报日志探针。不带 codes 拉近 7 天，统计 code 种类/条数/最近时间，
@@ -639,7 +646,7 @@ final class AppModel: ObservableObject {
             }
         }
         log("实际使用：\(variant.isEmpty ? "无（本招取流全失败）" : variant)")
-        log("播放方式：分片/RTP 拉取+TS 解复用+VT 硬解显示（第十版，AAC 未播）")
+        log("播放方式：分片/RTP 拉取+TS 解复用+VT 硬解显示（第十一版，AAC 未播）")
 
         if let r, r.success, let result = r.result as? [String: Any],
            let urlStr = result["url"] as? String, let url = URL(string: urlStr) {
@@ -846,8 +853,11 @@ final class AppModel: ObservableObject {
                 ts = t > 10_000_000_000 ? t / 1000 : t
             }
             let (title, detail) = Self.alarmName(code: code, value: value)
+            let media = Self.firstMediaInfo(item)
             return AlarmEntry(title: title, detail: detail,
-                              timeText: Self.fullTimeText(ts), timestamp: ts)
+                              timeText: Self.fullTimeText(ts), timestamp: ts,
+                              fileURL: media.fileURL, fileKey: media.fileKey,
+                              mediaURL: media.mediaURL, mediaKey: media.mediaKey)
         }.sorted { $0.timestamp > $1.timestamp }
         alarmMessage = alarmEntries.isEmpty ? "暂无告警/门铃事件" : ""
     }
@@ -873,6 +883,60 @@ final class AppModel: ObservableObject {
         return map[type] ?? "门锁事件（类型 \(type)）"
     }
 
+    // MARK: - 事件视频（第十一版三路合并）
+    //
+    // 官方核实（2026-12-30）：
+    // ① albums-media 请求参数只有 device_id（无日期/分页/type），返回
+    //    albumList[].mediaPath/mediaKey/mediaBucket + orderCode 套餐；
+    //    本锁实测 mediaPath 为空，只有封面。
+    // ② open-logs/alarm-logs（v1.1，show_media_info=true）返回
+    //    media_infos[].media_url（视频全路径）/media_key —— 第十一版解析
+    //    并按时间与相册事件匹配合并，详情页解密播放。
+    // ③ 云存储 HLS 回放 GET storage/stream/hls 的 callback 为必填：
+    //    需公网回调服务 {callback}/api/cloud/key 取解密 Key，纯手机
+    //    App 无公网回调，此路仍断（timeline 只给片段时段，无播放地址）。
+
+    struct MediaInfo {
+        var fileURL = ""; var fileKey = ""
+        var mediaURL = ""; var mediaKey = ""
+        var hasVideo: Bool { !mediaURL.isEmpty }
+    }
+
+    /// 一条日志记录的 media_infos/media_info_list 首项（字段名多变体兼容）。
+    static func firstMediaInfo(_ item: [String: Any]) -> MediaInfo {
+        let arr = (item["media_infos"] as? [[String: Any]])
+            ?? (item["mediaInfos"] as? [[String: Any]])
+            ?? (item["media_info_list"] as? [[String: Any]])
+            ?? (item["mediaInfoList"] as? [[String: Any]]) ?? []
+        guard let m = arr.first else { return MediaInfo() }
+        func str(_ keys: [String]) -> String {
+            for k in keys { if let v = m[k] as? String, !v.isEmpty { return v } }
+            return ""
+        }
+        return MediaInfo(
+            fileURL: str(["file_url", "fileUrl"]),
+            fileKey: str(["file_key", "fileKey"]),
+            mediaURL: str(["media_url", "mediaUrl", "media_path", "mediaPath"]),
+            mediaKey: str(["media_key", "mediaKey"]))
+    }
+
+    /// 日志结果里带视频的媒体条目（时间戳 + 来源），供相册匹配。
+    static func logMediaEntries(_ r: APIResult, source: String)
+        -> [(ts: Double, media: MediaInfo, source: String)] {
+        guard r.success, let dict = r.result as? [String: Any] else { return [] }
+        let arr = (dict["logs"] as? [[String: Any]])
+            ?? (dict["records"] as? [[String: Any]]) ?? []
+        return arr.compactMap { item in
+            let media = firstMediaInfo(item)
+            guard media.hasVideo else { return nil }
+            var ts = (item["update_time"] as? Double)
+                ?? (item["gmt_create"] as? Double) ?? 0
+            if ts > 10_000_000_000 { ts /= 1000 }
+            guard ts > 0 else { return nil }
+            return (ts, media, source)
+        }
+    }
+
     func loadAlbums() async {
         guard let c = makeClient() else { albumMessage = "还没填凭据"; return }
         featureBusy = true; defer { featureBusy = false }
@@ -882,31 +946,139 @@ final class AppModel: ObservableObject {
         }
         let arr = (dict["albumList"] as? [[String: Any]])
             ?? (dict["album_list"] as? [[String: Any]]) ?? []
-        albumItems = arr.map { item in
+        var items = arr.map { item -> AlbumItem in
             let type = (item["eventType"] as? Int) ?? (item["event_type"] as? Int) ?? -1
             var ts = (item["uploadTime"] as? Double) ?? (item["upload_time"] as? Double) ?? 0
             if ts > 10_000_000_000 { ts /= 1000 }
+            let mediaPath = (item["mediaPath"] as? String)
+                ?? (item["media_path"] as? String)
+                ?? (item["mediaUrl"] as? String)
+                ?? (item["media_url"] as? String) ?? ""
             return AlbumItem(eventType: type, typeName: Self.albumEventName(type),
                              timeText: Self.fullTimeText(ts), timestamp: ts,
                              fileURL: (item["fileUrl"] as? String)
                                  ?? (item["file_url"] as? String) ?? "",
                              fileKey: (item["fileKey"] as? String)
                                  ?? (item["file_key"] as? String) ?? "",
-                             mediaPath: (item["mediaPath"] as? String)
-                                 ?? (item["media_path"] as? String)
-                                 ?? (item["mediaUrl"] as? String)
-                                 ?? (item["media_url"] as? String) ?? "",
+                             mediaPath: mediaPath,
                              mediaKey: (item["mediaKey"] as? String)
                                  ?? (item["media_key"] as? String) ?? "",
                              mediaBucket: (item["mediaBucket"] as? String)
                                  ?? (item["media_bucket"] as? String)
                                  ?? (item["bucket"] as? String) ?? "",
-                             angle: (item["angle"] as? Int) ?? 90)
+                             angle: (item["angle"] as? Int) ?? 90,
+                             mediaSource: mediaPath.isEmpty ? "" : "相册")
         }.sorted { $0.timestamp > $1.timestamp }
-        let order = dict["orderCode"] as? String ?? ""
-        albumMessage = albumItems.isEmpty
-            ? "相册暂无事件。免费 3 天视频/14 天图片是智能生活权益，云 API 只给已开通云存储的事件\(order.isEmpty ? "" : "（套餐 \(order)）")。"
-            : ""
+
+        // 路②：open-logs/alarm-logs media_infos 按时间就近匹配（±10 分钟）
+        if items.contains(where: { $0.mediaPath.isEmpty }) {
+            var pool: [(ts: Double, media: MediaInfo, source: String)] = []
+            pool += Self.logMediaEntries(await c.openLogs(pageSize: 50),
+                                         source: "开门记录")
+            pool += Self.logMediaEntries(await c.alarmLogs(pageSize: 50),
+                                         source: "告警记录")
+            for i in items.indices where items[i].mediaPath.isEmpty {
+                let best = pool.min {
+                    abs($0.ts - items[i].timestamp) < abs($1.ts - items[i].timestamp)
+                }
+                if let best, abs(best.ts - items[i].timestamp) <= 600 {
+                    items[i].mediaPath = best.media.mediaURL
+                    items[i].mediaKey = best.media.mediaKey
+                    items[i].mediaSource = best.source
+                }
+            }
+        }
+        albumItems = items
+        let order = (dict["orderCode"] as? String)
+            ?? (dict["order_code"] as? String) ?? ""
+        let withVideo = items.filter { !$0.mediaPath.isEmpty }.count
+        if items.isEmpty {
+            albumMessage = "相册暂无事件。免费 3 天视频/14 天图片是智能生活权益，云 API 只给已开通云存储的事件\(order.isEmpty ? "" : "（套餐 \(order)）")。"
+        } else if withVideo == 0 {
+            albumMessage = "这批事件云 API 只给了封面图：相册 mediaPath 为空，开门/告警记录 media_infos 也没匹配到视频。诊断第 17 项探针显示三路结果；智能生活里能看的免费 3 天视频是其 App 权益，云 API 未必给。\(order.isEmpty ? "" : "套餐 \(order)。")"
+        } else {
+            albumMessage = ""
+        }
+    }
+
+    /// 第 17 项：事件视频探针（三路逐项结果，字段名全量、值不露）。
+    private func addEventVideoProbe(c: TuyaClient, items: inout [DiagItem]) async {
+        var lines: [String] = []
+        var anyVideo = false
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        let variants: [(String, [String: String])] = [
+            ("无参数（官方）", [:]),
+            ("分页 page_no/page_size", ["page_no": "1", "page_size": "20"]),
+            ("日期范围 start/end(ms)", ["start_time": "\(nowMs - 30 * 24 * 3600 * 1000)",
+                                        "end_time": "\(nowMs)"]),
+            ("type=video", ["type": "video"]),
+        ]
+        for (name, query) in variants {
+            let r = await c.doorLockAlbums(query: query)
+            guard r.success, let dict = r.result as? [String: Any] else {
+                lines.append("①相册 \(name)：失败 \(r.summaryLine)")
+                continue
+            }
+            let arr = (dict["albumList"] as? [[String: Any]])
+                ?? (dict["album_list"] as? [[String: Any]]) ?? []
+            let withMedia = arr.filter {
+                !(($0["mediaPath"] as? String) ?? ($0["media_path"] as? String)
+                  ?? ($0["mediaUrl"] as? String) ?? "").isEmpty
+            }.count
+            if withMedia > 0 { anyVideo = true }
+            let keys = Set(arr.flatMap { $0.keys }).sorted().joined(separator: ",")
+            let order = (dict["orderCode"] as? String)
+                ?? (dict["order_code"] as? String) ?? "无"
+            let types = (dict["eventTypes"] as? [Any])
+                .map { $0.map { String(describing: $0) }.joined(separator: ",") } ?? "无"
+            lines.append("①相册 \(name)：成功 \(arr.count) 条，带视频 \(withMedia) 条，orderCode=\(order)，eventTypes=\(types)，字段=\(keys.isEmpty ? "无" : keys)")
+        }
+        for (name, r) in [("open-logs", await c.openLogs(pageSize: 50)),
+                          ("alarm-logs", await c.alarmLogs(pageSize: 50))] {
+            guard r.success, let dict = r.result as? [String: Any] else {
+                lines.append("②\(name) media_infos：失败 \(r.summaryLine)")
+                continue
+            }
+            let arr = (dict["logs"] as? [[String: Any]])
+                ?? (dict["records"] as? [[String: Any]]) ?? []
+            var withInfo = 0, withVideo = 0
+            var keys = Set<String>()
+            for item in arr {
+                let media = Self.firstMediaInfo(item)
+                if !media.fileURL.isEmpty || media.hasVideo { withInfo += 1 }
+                if media.hasVideo { withVideo += 1 }
+                for k in ["media_infos", "mediaInfos", "media_info_list", "mediaInfoList"] {
+                    if let m = (item[k] as? [[String: Any]])?.first {
+                        keys.formUnion(m.keys)
+                    }
+                }
+            }
+            if withVideo > 0 { anyVideo = true }
+            lines.append("②\(name)：\(arr.count) 条，带媒体 \(withInfo) 条，带视频 media_url \(withVideo) 条，媒体字段=\(keys.isEmpty ? "无" : keys.sorted().joined(separator: ","))")
+        }
+        _ = await c.ensureUID()
+        for hours in [24, 24 * 7] {
+            let r = await c.cloudStorageTimeline(hours: hours)
+            if r.success {
+                let text = String(describing: r.result ?? "")
+                let segs = (r.result as? [String: Any])
+                    .flatMap { ($0["list"] as? [Any])?.count }
+                    ?? (r.result as? [Any])?.count ?? -1
+                lines.append("③云存储 timeline 近\(hours)h：成功，片段数=\(segs < 0 ? "未知形态" : "\(segs)")，返回长度 \(text.count) 字符")
+                if segs > 0 { anyVideo = true }
+            } else {
+                lines.append("③云存储 timeline 近\(hours)h：失败 \(r.summaryLine)")
+            }
+        }
+        lines.append("③云存储 HLS 回放：官方 callback 必填，需公网回调服务取解密 Key，纯手机 App 无公网回调，此路断（未发请求，不假装）。")
+        lines.append(anyVideo
+            ? "结论：至少一路给了视频地址/片段，相册详情可播（来源标注在详情页）。"
+            : "结论：三路都没给事件视频——相册只有封面、日志 media_infos 无视频、timeline 无片段或回放缺 callback。智能生活免费 3 天视频是其 App 权益，云 API 这条路拿不到。")
+        items.append(DiagItem(name: "17. 事件视频探针（相册/日志媒体/云存储）",
+                              state: anyVideo ? .ok : .fail,
+                              detail: lines.joined(separator: "\n"),
+                              json: ""))
+        diagItems = items
     }
 
     func loadTempPasswords() async {
