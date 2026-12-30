@@ -757,6 +757,284 @@ final class TuyaClient {
         return (nil, "", diag)
     }
 
+    // MARK: 第二十九版 帧链深挖（逐帧头/逐帧 IV/密钥派生）
+    // 全网无公开实现（官方只给 ipc-player / RecordVideo 组件，encryptKey
+    // =mediaKey 已证实）。本版：①按头字段（105 帧）找长度链自洽的帧
+    // 结构（起点×帧头长×长度字段位置/端序×含头与否×对齐）；②逐帧解密
+    // IV 候选（零/key/序号 LE·BE/帧头首尾16/MD5(key+序号)/帧内 IV/
+    // 官方 64 布局）× CBC/ECB/CTR/CFB/OFB/XOR；③密钥派生
+    // mediaKey±file_id/upload_time/device_id 的 MD5/SHA 前 16。
+    // 命中仍走严格验证（真解码多帧/H.264），随机标记不算。
+
+    static func mediaFrameChainParse(data: Data, mediaKey: String, fileKey: String,
+                                     seeds: [(name: String, value: String)] = [])
+        -> (plain: Data?, how: String, diag: String) {
+        let bytes = [UInt8](data)
+        func u32le(_ o: Int) -> Int {
+            guard o >= 0, o + 4 <= bytes.count else { return -1 }
+            return Int(UInt32(bytes[o]) | UInt32(bytes[o + 1]) << 8
+                       | UInt32(bytes[o + 2]) << 16 | UInt32(bytes[o + 3]) << 24)
+        }
+        func u32be(_ o: Int) -> Int {
+            guard o >= 0, o + 4 <= bytes.count else { return -1 }
+            return Int(UInt32(bytes[o]) << 24 | UInt32(bytes[o + 1]) << 16
+                       | UInt32(bytes[o + 2]) << 8 | UInt32(bytes[o + 3]))
+        }
+        func u16le(_ o: Int) -> Int {
+            guard o >= 0, o + 2 <= bytes.count else { return -1 }
+            return Int(bytes[o]) | Int(bytes[o + 1]) << 8
+        }
+        func u16be(_ o: Int) -> Int {
+            guard o >= 0, o + 2 <= bytes.count else { return -1 }
+            return Int(bytes[o]) << 8 | Int(bytes[o + 1])
+        }
+        var keys: [(String, Data)] = []
+        func addKey(_ name: String, _ key: Data?) {
+            guard let key, [16, 24, 32].contains(key.count),
+                  !keys.contains(where: { $0.1 == key }) else { return }
+            keys.append((name, key))
+        }
+        addKey("mediaKey", Data(mediaKey.utf8))
+        addKey("fileKey", Data(fileKey.utf8))
+        addKey("mediaKey-MD5", Data(Insecure.MD5.hash(data: Data(mediaKey.utf8))))
+        addKey("fileKey-MD5", Data(Insecure.MD5.hash(data: Data(fileKey.utf8))))
+        for seed in seeds where !seed.value.isEmpty {
+            for (label, s) in [("mk+种子", mediaKey + seed.value),
+                               ("种子+mk", seed.value + mediaKey),
+                               ("mk:种子", mediaKey + ":" + seed.value)] {
+                addKey("派生·\(seed.name)·MD5(\(label))",
+                       Data(Insecure.MD5.hash(data: Data(s.utf8))))
+                addKey("派生·\(seed.name)·SHA(\(label))",
+                       Data(SHA256.hash(data: Data(s.utf8)).prefix(16)))
+            }
+        }
+        var diag = "帧链探针：密钥候选 \(keys.count)（含派生）"
+        func headLooksMedia(_ d: Data) -> Bool {
+            let b = [UInt8](d.prefix(160))
+            if b.count > 8, Array(b[4..<8]) == [UInt8]("ftyp".utf8) { return true }
+            for i in b.indices.dropLast() {
+                if b[i] == 0xFF, b[i + 1] == 0xD8 { return true }
+                if i + 4 < b.count, b[i] == 0, b[i + 1] == 0, b[i + 2] == 0,
+                   b[i + 3] == 1, b[i + 4] & 0x1F == 7 { return true }
+                if i + 3 < b.count, b[i] == 0, b[i + 1] == 0, b[i + 2] == 1,
+                   b[i + 3] & 0x1F == 7 { return true }
+            }
+            return false
+        }
+        // 派生密钥整流（41 起）先试
+        if bytes.count > 41 + 4096 {
+            let cipherAll = data.subdata(in: 41..<bytes.count)
+            let probe = Data(cipherAll.prefix(65536))
+            let probeTrim = Data(probe.prefix(probe.count / 16 * 16))
+            let allTrim = Data(cipherAll.prefix(cipherAll.count / 16 * 16))
+            for (kname, key) in keys where kname.hasPrefix("派生") {
+                for (ivName, iv) in [("零IV", Data(count: 16)),
+                                     ("IV=key", Data(key.prefix(16)))] {
+                    let trials: [(String, Data?, Data?)] = [
+                        ("CTR", aesStream(data: probe, key: key, iv: iv, mode: CCMode(kCCModeCTR)),
+                         aesStream(data: cipherAll, key: key, iv: iv, mode: CCMode(kCCModeCTR))),
+                        ("CFB", aesStream(data: probe, key: key, iv: iv, mode: CCMode(kCCModeCFB)),
+                         aesStream(data: cipherAll, key: key, iv: iv, mode: CCMode(kCCModeCFB))),
+                        ("OFB", aesStream(data: probe, key: key, iv: iv, mode: CCMode(kCCModeOFB)),
+                         aesStream(data: cipherAll, key: key, iv: iv, mode: CCMode(kCCModeOFB))),
+                        ("CBC", aesCBC(data: probeTrim, key: key, iv: iv, pkcs7: false),
+                         aesCBC(data: allTrim, key: key, iv: iv, pkcs7: false)),
+                        ("ECB", aesECB(data: probeTrim, key: key, encrypt: false, pkcs7: false),
+                         aesECB(data: allTrim, key: key, encrypt: false, pkcs7: false))]
+                    for (mname, pp, full) in trials {
+                        guard let pp, headLooksMedia(pp),
+                              strictMediaVerdict(pp) != nil,
+                              let plain = full,
+                              let verdict = strictMediaVerdict(plain) else { continue }
+                        let how = "派生整流·\(kname)·\(mname)·\(ivName)"
+                        diag += "\n严格命中 \(how) \(verdict)"
+                        return (plain, how, diag)
+                    }
+                }
+            }
+        }
+        // 长度链自洽帧结构搜索
+        struct Chain {
+            var start: Int; var headerLen: Int; var lenName: String
+            var includesHeader: Bool; var align: Int
+            var frames: [(head: Int, payload: Int, len: Int)]
+            var end: Int; var score: Int
+        }
+        func readLen(_ kind: Int, _ o: Int) -> Int {
+            switch kind {
+            case 0: return u32le(o)
+            case 1: return u32be(o)
+            case 2: return u16le(o)
+            default: return u16be(o)
+            }
+        }
+        var chains: [Chain] = []
+        for start in [41, 40, 44, 48, 56, 64, 0] where bytes.count > start + 4096 {
+            for headerLen in [4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64] {
+                var specs: [(String, Int, Int)] = []
+                var off = 0
+                while off + 4 <= headerLen {
+                    specs.append(("u32le@\(off)", off, 0))
+                    specs.append(("u32be@\(off)", off, 1))
+                    off += 4
+                }
+                specs.append(("u16le@0", 0, 2))
+                specs.append(("u16be@0", 0, 3))
+                if headerLen >= 4 { specs.append(("u16le@2", 2, 2)) }
+                for (lenName, lenOff, kind) in specs {
+                    for includes in [false, true] {
+                        for align in [1, 16, 4] {
+                            var pos = start
+                            var frames: [(head: Int, payload: Int, len: Int)] = []
+                            while pos + headerLen <= bytes.count, frames.count < 2000 {
+                                let raw = readLen(kind, pos + lenOff)
+                                let plen = includes ? raw - headerLen : raw
+                                guard plen >= 16, plen <= 2_000_000,
+                                      pos + headerLen + plen <= bytes.count else { break }
+                                frames.append((pos, pos + headerLen, plen))
+                                var step = headerLen + plen
+                                if align > 1 { step = ((step + align - 1) / align) * align }
+                                pos += step
+                            }
+                            guard frames.count >= 10 else { continue }
+                            let remain = bytes.count - pos
+                            let endClose = remain >= 0 && remain <= 64
+                            let countMatch = abs(frames.count - 105) <= 20
+                            guard endClose || countMatch else { continue }
+                            let score = (endClose ? 1000 : 0) + (countMatch ? 500 : 0)
+                                + frames.count - abs(remain) / 1024
+                            chains.append(Chain(start: start, headerLen: headerLen,
+                                                lenName: lenName, includesHeader: includes,
+                                                align: align, frames: frames,
+                                                end: pos, score: score))
+                        }
+                    }
+                }
+            }
+        }
+        chains.sort { $0.score > $1.score }
+        diag += "\n自洽帧链 \(chains.count) 条"
+        for c in chains.prefix(3) {
+            diag += "\n链 起\(c.start) 头\(c.headerLen) \(c.lenName)"
+                + "\(c.includesHeader ? "含头" : "") 对齐\(c.align)"
+                + " 帧\(c.frames.count) 尾余\(bytes.count - c.end)"
+                + " 首帧长\(c.frames.first?.len ?? 0)"
+        }
+        func makeIV(_ kind: String, idx: Int, head: Int, headerLen: Int, key: Data) -> Data {
+            var iv = [UInt8](repeating: 0, count: 16)
+            switch kind {
+            case "IV=key":
+                return Data(key.prefix(16))
+            case "序号LE首":
+                iv[0] = UInt8(idx & 0xFF); iv[1] = UInt8((idx >> 8) & 0xFF)
+                iv[2] = UInt8((idx >> 16) & 0xFF); iv[3] = UInt8((idx >> 24) & 0xFF)
+            case "序号LE尾":
+                iv[12] = UInt8(idx & 0xFF); iv[13] = UInt8((idx >> 8) & 0xFF)
+                iv[14] = UInt8((idx >> 16) & 0xFF); iv[15] = UInt8((idx >> 24) & 0xFF)
+            case "序号BE尾":
+                iv[12] = UInt8((idx >> 24) & 0xFF); iv[13] = UInt8((idx >> 16) & 0xFF)
+                iv[14] = UInt8((idx >> 8) & 0xFF); iv[15] = UInt8(idx & 0xFF)
+            case "帧头首16":
+                for i in 0..<min(16, headerLen) where head + i < bytes.count {
+                    iv[i] = bytes[head + i]
+                }
+            case "帧头尾16":
+                let s = head + max(0, headerLen - 16)
+                for i in 0..<16 where s + i < bytes.count { iv[i] = bytes[s + i] }
+            case "MD5(key+序号)":
+                var d = key; d.append(Data(String(idx).utf8))
+                return Data(Insecure.MD5.hash(data: d))
+            default:
+                break
+            }
+            return Data(iv)
+        }
+        func decryptFrame(mode: String, ivKind: String, key: Data, idx: Int,
+                          chain: Chain, frame: (head: Int, payload: Int, len: Int),
+                          limit: Int) -> Data? {
+            let payload = data.subdata(in: frame.payload..<(frame.payload + frame.len))
+            let iv = makeIV(ivKind, idx: idx, head: frame.head,
+                            headerLen: chain.headerLen, key: key)
+            switch mode {
+            case "CBC帧内IV":
+                guard payload.count > 16 else { return nil }
+                let c = payload.subdata(in: 16..<payload.count)
+                let t = Data(c.prefix(min(c.count, limit) / 16 * 16))
+                return aesCBC(data: t, key: key, iv: payload.prefix(16), pkcs7: false)
+            case "CBC官方帧布局":
+                guard payload.count > 64 else { return nil }
+                let c = payload.subdata(in: 64..<payload.count)
+                let t = Data(c.prefix(min(c.count, limit) / 16 * 16))
+                return aesCBC(data: t, key: key,
+                              iv: payload.subdata(in: 4..<20), pkcs7: false)
+            case "CBC":
+                let t = Data(payload.prefix(min(payload.count, limit) / 16 * 16))
+                return aesCBC(data: t, key: key, iv: iv, pkcs7: false)
+            case "ECB":
+                let t = Data(payload.prefix(min(payload.count, limit) / 16 * 16))
+                return aesECB(data: t, key: key, encrypt: false, pkcs7: false)
+            case "CTR", "CFB", "OFB":
+                let modeCode: CCMode = mode == "CTR" ? CCMode(kCCModeCTR)
+                    : mode == "CFB" ? CCMode(kCCModeCFB) : CCMode(kCCModeOFB)
+                return aesStream(data: Data(payload.prefix(limit)), key: key,
+                                 iv: iv, mode: modeCode)
+            case "XOR":
+                let kb = [UInt8](key)
+                var b = [UInt8](payload.prefix(limit))
+                for i in b.indices { b[i] ^= kb[i % kb.count] }
+                return Data(b)
+            default:
+                return nil
+            }
+        }
+        let ivKinds = ["零IV", "IV=key", "序号LE首", "序号LE尾", "序号BE尾",
+                       "帧头首16", "帧头尾16", "MD5(key+序号)"]
+        let modes = ["CBC", "ECB", "CTR", "CFB", "OFB", "XOR",
+                     "CBC帧内IV", "CBC官方帧布局"]
+        for chain in chains.prefix(12) {
+            for (kname, key) in keys {
+                for mode in modes {
+                    for ivKind in ivKinds
+                    where mode == "CBC" || mode == "CTR" || mode == "CFB"
+                        || mode == "OFB" || ivKind == "零IV" {
+                        guard let first = chain.frames.first,
+                              let head = decryptFrame(mode: mode, ivKind: ivKind,
+                                                      key: key, idx: 0, chain: chain,
+                                                      frame: first, limit: 65536),
+                              headLooksMedia(head) else { continue }
+                        var plain = Data()
+                        var ok = true
+                        for idx in 0..<min(6, chain.frames.count) {
+                            guard let p = decryptFrame(mode: mode, ivKind: ivKind,
+                                                       key: key, idx: idx, chain: chain,
+                                                       frame: chain.frames[idx],
+                                                       limit: Int.max) else {
+                                ok = false; break
+                            }
+                            plain.append(p)
+                            if plain.count > 600_000 { break }
+                        }
+                        guard ok, strictMediaVerdict(plain) != nil else { continue }
+                        var full = Data()
+                        for idx in chain.frames.indices {
+                            guard let p = decryptFrame(mode: mode, ivKind: ivKind,
+                                                       key: key, idx: idx, chain: chain,
+                                                       frame: chain.frames[idx],
+                                                       limit: Int.max) else { break }
+                            full.append(p)
+                        }
+                        guard let verdict = strictMediaVerdict(full) else { continue }
+                        let how = "帧链起\(chain.start)头\(chain.headerLen)·\(kname)·\(mode)·\(ivKind)"
+                        diag += "\n严格命中 \(how) \(verdict) 共\(chain.frames.count)帧"
+                        return (full, how, diag)
+                    }
+                }
+            }
+        }
+        diag += "\n帧链结论：派生密钥/逐帧IV组合严格验证未命中"
+        return (nil, "", diag)
+    }
+
     static func aesStream(data: Data, key: Data, iv: Data, mode: CCMode) -> Data? {
         var cryptor: CCCryptorRef? = nil
         let status = key.withUnsafeBytes { keyPtr in

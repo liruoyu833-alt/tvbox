@@ -60,6 +60,7 @@ struct AlbumItem: Identifiable {
     // 第二十八版：相册条目全部字段诊断（打码）+ 未用密钥类字段候选
     var fieldDiag: String = ""
     var extraKeys: [(name: String, value: String)] = []
+    var fileID: String = ""  // 第二十九版：密钥派生种子
 }
 
 struct TempPasswordItem: Identifiable {
@@ -855,6 +856,14 @@ final class AppModel: ObservableObject {
         }
     }
 
+    static func fileIDText(_ item: [String: Any]) -> String {
+        if let v = item["file_id"] as? String ?? item["fileId"] as? String { return v }
+        if let v = item["file_id"] as? Double ?? item["fileId"] as? Double {
+            return String(Int64(v))
+        }
+        return ""
+    }
+
     func loadAlbums() async {
         guard let c = makeClient() else { albumMessage = "还没填凭据"; return }
         featureBusy = true; defer { featureBusy = false }
@@ -892,7 +901,8 @@ final class AppModel: ObservableObject {
                              angle: (item["angle"] as? Int) ?? 90,
                              mediaSource: mediaPath.isEmpty ? "" : "相册",
                              fieldDiag: Self.maskedFieldDiag(item, title: "相册条目"),
-                             extraKeys: Self.keyCandidates(from: item, prefix: "相册"))
+                             extraKeys: Self.keyCandidates(from: item, prefix: "相册"),
+                             fileID: Self.fileIDText(item))
         }.sorted { $0.timestamp > $1.timestamp }
 
         // 路②：open-logs/alarm-logs media_infos 按时间就近匹配（±10 分钟）
@@ -1093,6 +1103,8 @@ final class AppModel: ObservableObject {
                 fresh.fieldDiag = Self.maskedFieldDiag(dict, title: "相册result")
                     + "\n" + Self.maskedFieldDiag(entry, title: "相册条目")
                 fresh.extraKeys = Self.keyCandidates(from: entry, prefix: "相册")
+                let fid = Self.fileIDText(entry)
+                if !fid.isEmpty { fresh.fileID = fid }
                 best = fresh
             }
         }

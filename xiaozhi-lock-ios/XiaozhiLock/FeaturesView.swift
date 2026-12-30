@@ -438,7 +438,18 @@ struct AlbumDetailView: View {
             data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey,
             extraKeys: extraKeys)
         diag += "\n" + container.diag
+        // 第二十九版：帧链深挖（逐帧头/逐帧IV/密钥派生）
+        let chain = TuyaClient.mediaFrameChainParse(
+            data: data, mediaKey: cur.mediaKey, fileKey: cur.fileKey,
+            seeds: [("file_id", cur.fileID),
+                    ("upload_s", String(Int(cur.timestamp))),
+                    ("upload_ms", String(Int(cur.timestamp * 1000))),
+                    ("device_id", model.deviceID)])
+        diag += "\n" + chain.diag
         var candidates: [(name: String, plain: Data)] = []
+        if let plain = chain.plain {
+            candidates.append((name: "帧链·\(chain.how)", plain: plain))
+        }
         if let plain = container.plain {
             candidates.append((name: "容器·\(container.how)", plain: plain))
         }
