@@ -373,7 +373,7 @@ final class CarModel: ObservableObject {
     private var attemptPathDesc = ""            // 最近一次 currentPath 描述（接口/本地/远端）
     private var attemptPathIsWiFi: Bool?        // 路径是否走 WiFi，nil=还没拿到
     private var attemptWaitingAt: Date?         // 进入 waiting 的时刻（强制 WiFi 后无 WiFi 会 waiting）
-    private var attemptWaitingError = 
+    private var attemptWaitingError = ""
 
     private let opLock = NSLock()
     private var opChain: Task<Void, Never> = Task {}
