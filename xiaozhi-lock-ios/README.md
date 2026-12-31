@@ -148,3 +148,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 ## 第三十六版 v5.4
 修复官方 RecordVideo ready 后同步 startVideo 必 fail（延迟启动），加自动兜底链（回环同源/官方签名直喂/回环原始query/宽高互换，playing 且时长进度有值锁定）与 fetch/JS/音频诊断，回环服务加 Range 与跨源头。
 触发 1
+触发 2
