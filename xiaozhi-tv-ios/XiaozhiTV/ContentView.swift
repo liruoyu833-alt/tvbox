@@ -117,12 +117,6 @@ extension View {
     }
 }
 
-/// 音量胶囊在遥控器页坐标系中的位置，展开条底边与胶囊底边对齐、向上生长
-struct VolFrameKey: PreferenceKey {
-    static var defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
-}
-
 struct NoctraCard<Content: View>: View {
     @Environment(\.colorScheme) var scheme
     var radius: CGFloat = 28
@@ -622,7 +616,7 @@ struct ContentView: View {
     @State private var volDragging = false
     @State private var volHideTimer: Timer?
     @State private var volLastSent = Date.distantPast
-    @State private var volCapsuleFrame: CGRect = .zero
+    @State private var pickLabel: String?          // 手动选应用作为某快捷按钮
     @State private var kbScrollTick = 0
 
     private var remotePage: some View {
@@ -646,26 +640,24 @@ struct ContentView: View {
                     }
                     // 底部留足原生底栏高+安全区+余量，键盘卡/状态行不被底栏压住
                     .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 110)
+                    // 点空白收起音量条：只接没被按钮/音量条吃掉的点按，
+                    // 不再铺全屏透明层（v1.3 那层把展开的点按也吞了，条刚出就被收回）
+                    .background(Color.clear.contentShape(Rectangle())
+                        .onTapGesture { if volExpanded { collapseVolume() } })
                 }
                 .onChange(of: kbScrollTick) { _, _ in
                     withAnimation { proxy.scrollTo("kbCard", anchor: .bottom) }
                 }
             }
-            if volExpanded {
-                Color.clear.contentShape(Rectangle())
-                    .onTapGesture { collapseVolume() }
-                if volCapsuleFrame != .zero {
-                    // 展开条底边与音量胶囊底边对齐、向上生长，不再向下垂盖键盘卡/底栏
-                    verticalVolumeBar
-                        .position(x: volCapsuleFrame.maxX - 38,
-                                  y: volCapsuleFrame.maxY - 140)
-                        .transition(.scale(scale: 0.55, anchor: .bottom).combined(with: .opacity))
-                }
-            }
         }
-        .coordinateSpace(.named("remoteSpace"))
-        .onPreferenceChange(VolFrameKey.self) { volCapsuleFrame = $0 }
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: volExpanded)
+        .sheet(item: Binding(get: { pickLabel.map { PickLabel(name: $0) } },
+                             set: { pickLabel = $0?.name })) { item in
+            ShortcutPickSheet(label: item.name)
+        }
+        .onChange(of: tv.shortcutPickLabel) { _, v in
+            if let v { pickLabel = v; tv.shortcutPickLabel = nil }
+        }
         .onAppear { if tv.connected { tv.sendRaw("136>>"); tv.sendRaw("140>>") } }
         .onChange(of: tv.volume) { _, v in
             if !volDragging { volValue = v }
@@ -709,24 +701,24 @@ struct ContentView: View {
                 .tag(0)
                 HStack(spacing: 0) {
                     topBtn("arrow.right.to.line", "信源", .blue) { tv.key(29) }
-                    topBtn("wifi", "网络", .teal) {
-                        tv.openShortcut(label: "网络", keywords: ["网络", "WiFi", "WIFI"],
-                                        candidates: ["com.tcl.networksettings", "com.tcl.wifi", "com.tcl.network"])
-                    }
-                    topBtn("person.crop.circle", "用户中心", .purple) {
-                        tv.openShortcut(label: "用户中心", keywords: ["用户中心", "个人中心"],
-                                        candidates: ["com.tcl.usercenter"])
-                    }
-                    topBtn("gearshape", "设置", .orange) {
-                        tv.openShortcut(label: "设置", keywords: ["设置"],
-                                        candidates: ["com.tcl.settings", "com.android.tv.settings",
+                    shortcutBtn("wifi", "网络", .teal,
+                                keywords: ["网络设置", "网络", "无线", "以太网", "连接", "WiFi", "WIFI"],
+                                packageKeywords: ["network", "wifi", "wlan"],
+                                candidates: ["com.tcl.networksettings", "com.tcl.wifi", "com.tcl.network"])
+                    shortcutBtn("person.crop.circle", "用户中心", .purple,
+                                keywords: ["用户中心", "个人中心", "我的"],
+                                packageKeywords: ["usercenter", "user"],
+                                candidates: ["com.tcl.usercenter"])
+                    shortcutBtn("gearshape", "设置", .orange,
+                                keywords: ["设置"],
+                                packageKeywords: ["settings", "setting"],
+                                candidates: ["com.tcl.settings", "com.android.tv.settings",
                                                      "com.tcl.tv.settings", "com.android.settings"])
-                    }
-                    topBtn("externaldrive", "U盘", .green) {
-                        tv.openShortcut(label: "U盘", keywords: ["U盘", "文件", "媒体"],
-                                        candidates: ["com.tcl.mediacenter", "com.tcl.fileexplorer",
+                    shortcutBtn("externaldrive", "U盘", .green,
+                                keywords: ["U盘", "文件管理", "文件", "媒体中心", "媒体"],
+                                packageKeywords: ["filemanager", "fileexplorer", "mediacenter", "documentsui", "usb"],
+                                candidates: ["com.tcl.mediacenter", "com.tcl.fileexplorer",
                                                      "com.android.documentsui", "com.tcl.filemanager"])
-                    }
                 }
                 .tag(1)
             }
@@ -757,6 +749,26 @@ struct ContentView: View {
     private func topBtn(_ icon: String, _ title: String, _ color: Color, _ action: @escaping () -> Void) -> some View {
         Button(action: action) { topBtnLabel(icon, title, color) }
             .buttonStyle(.plain)
+    }
+    /// 第二页快捷按钮：点按自动匹配/开记住的；长按重新选择应用或清除记忆
+    private func shortcutBtn(_ icon: String, _ title: String, _ color: Color,
+                             keywords: [String], packageKeywords: [String],
+                             candidates: [String]) -> some View {
+        Button {
+            tv.openShortcut(label: title, keywords: keywords,
+                            packageKeywords: packageKeywords, candidates: candidates)
+        } label: { topBtnLabel(icon, title, color) }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button { pickLabel = title } label: {
+                Label("重新选择应用", systemImage: "list.bullet")
+            }
+            if tv.rememberedShortcut(title) != nil {
+                Button(role: .destructive) { tv.clearShortcut(title) } label: {
+                    Label("清除记忆（\(tv.rememberedShortcut(title) ?? "")）", systemImage: "trash")
+                }
+            }
+        }
     }
     /// 二次确认从按钮处展开：锚定按钮的 popover，箭头指向按钮，不再跑屏幕底部
     private func topConfirmBtn(_ icon: String, _ title: String, _ color: Color,
@@ -850,6 +862,16 @@ struct ContentView: View {
             }
             volumeCapsule
         }
+        .frame(width: 328)   // 248+16+64 固定几何，整组居中
+        // 展开条挂在按键组 overlay：右缘对齐胶囊右缘、底边对齐胶囊底边向上生长，
+        // 固定偏移不依赖 preference 坐标，滚动时随按键组走
+        .overlay(alignment: .bottomTrailing) {
+            if volExpanded {
+                verticalVolumeBar
+                    .transition(.scale(scale: 0.55, anchor: .bottom).combined(with: .opacity))
+                    .zIndex(10)
+            }
+        }
         .frame(maxWidth: .infinity)
     }
     private func circleBtn(_ icon: String, _ action: @escaping () -> Void) -> some View {
@@ -870,7 +892,7 @@ struct ContentView: View {
                 Image(systemName: "speaker.wave.3.fill").font(.system(size: 19))
                     .frame(width: 64, height: 56)
             }
-            Button { expandVolume() } label: {
+            Button { volExpanded ? collapseVolume() : expandVolume() } label: {
                 VStack(spacing: 2) {
                     Image(systemName: "speaker.wave.2.fill").font(.system(size: 15))
                     Text("\(Int(tv.volume))").font(.system(size: 12, weight: .semibold).monospacedDigit())
@@ -888,10 +910,6 @@ struct ContentView: View {
         .foregroundStyle(.primary)
         .frame(width: 64, height: 160)
         .glass(in: Capsule(style: .continuous), scheme: scheme)
-        .background(GeometryReader { g in
-            Color.clear.preference(key: VolFrameKey.self,
-                                   value: g.frame(in: .named("remoteSpace")))
-        })
     }
 
     // 竖向音量条：高280宽76，底边对齐音量胶囊底边向上展开，填充高度=音量，上下滑动调音
@@ -1141,8 +1159,21 @@ struct ContentView: View {
                             Text("诊断日志").font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary)
                         }
                         .padding(18)
+                        if showDiag {
+                            Button {
+                                UIPasteboard.general.string = tv.diag.joined(separator: "\n")
+                                tv.setStatus("诊断日志已复制")
+                            } label: {
+                                Label("复制日志", systemImage: "doc.on.doc")
+                                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity).frame(height: 46)
+                                    .background(Color.blue, in: Capsule(style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 18).padding(.bottom, 18)
+                        }
                     }
-                    Text("小智多屏 1.2（3）· 无广告 · 只连局域网电视")
+                    Text("小智多屏 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")（\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")）· 无广告 · 只连局域网电视")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 28)
@@ -1359,6 +1390,93 @@ struct ScreenshotSheet: View {
                     note = "下载截屏失败：\(error.localizedDescription)"
                 }
             }
+        }
+        .presetScheme()
+    }
+}
+
+struct PickLabel: Identifiable { let name: String; var id: String { name } }
+
+// MARK: - 手动选应用作为快捷按钮（自动匹配失败兜底，选完记住）
+struct ShortcutPickSheet: View {
+    @EnvironmentObject var tv: TVModel
+    @Environment(\.dismiss) var dismiss
+    @Environment(\.colorScheme) var scheme
+    let label: String
+    @State private var search = ""
+    var filtered: [TVApp] {
+        search.isEmpty ? tv.apps
+            : tv.apps.filter { $0.name.localizedCaseInsensitiveContains(search)
+                               || $0.package.localizedCaseInsensitiveContains(search) }
+    }
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                PresetBackground()
+                List {
+                    Section {
+                        SheetHeader(title: "选应用")
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                        Text("选一个应用作为「\(label)」打开，选完记住，以后点「\(label)」直接开它。长按「\(label)」按钮可重新选择。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .listRowBackground(NT.chipBG(scheme))
+                    }
+                    Section {
+                        if tv.appsLoading {
+                            HStack { ProgressView(); Text("加载应用列表…") }
+                                .listRowBackground(NT.chipBG(scheme))
+                        } else if tv.apps.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("应用列表是空的，电视没回列表。确认已连上电视后点下面重新拉。")
+                                    .foregroundStyle(.secondary)
+                                Button("重新拉应用列表") { tv.loadApps() }
+                                    .buttonStyle(.bordered)
+                            }
+                            .listRowBackground(NT.chipBG(scheme))
+                        }
+                        ForEach(filtered) { app in
+                            Button {
+                                tv.pickShortcut(label: label, app: app)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    AsyncImage(url: URL(string: app.iconURL)) { phase in
+                                        if let img = phase.image { img.resizable().scaledToFit() }
+                                        else { Image(systemName: "app.fill").foregroundStyle(.secondary) }
+                                    }
+                                    .frame(width: 42, height: 42)
+                                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(app.name).foregroundStyle(.primary)
+                                        Text(app.package)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.secondary).lineLimit(1)
+                                        if app.isSystem {
+                                            Text("系统").font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    if tv.rememberedShortcut(label) == app.package {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(NT.spark)
+                                    }
+                                }
+                            }
+                            .listRowBackground(NT.chipBG(scheme))
+                        }
+                    }
+                }
+                .scrollContentBackground(.hidden)
+            }
+            .searchable(text: $search, prompt: "搜应用名或包名")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { tv.loadApps() } label: { Image(systemName: "arrow.clockwise") }
+                }
+                ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } }
+            }
+            .onAppear { if tv.apps.isEmpty && tv.connected { tv.loadApps() } }
         }
         .presetScheme()
     }
