@@ -267,7 +267,7 @@ struct AlbumCoverView: View {
     }
 }
 
-/// 相册事件详情：大图 + 事件视频官方播放器播放/保存到相册（第三十七版 v5.5）。
+/// 相册事件详情：大图 + 事件视频官方播放器播放/保存到相册（第三十八版 v5.6）。
 /// albums-media 字段：fileUrl/fileKey 封面图，mediaPath/mediaKey/mediaBucket
 /// 事件视频。播放走涂鸦官方 RecordVideo 组件（RecordPlayerView），
 /// 旧容器解密探针路径已移除。
