@@ -33,6 +33,117 @@
     return String(s==null?'':s).replace(/\?[^\s'")]+/g,'?…').slice(0,240);
   }
   function diag(s){ post('log',clean(s)); }
+  // 第三十七版 v5.5：保存视频到相册的声音采集。MediaRecorder /
+  // canvas.captureStream 在 WKWebView 容器格式不确定，只做运行时
+  // 检测记录；画面走原生 takeSnapshot，声音走 WebAudio PCM tap
+  // （只采集播放输出，不碰解码）。tap 在 AudioContext 创建时装好，
+  // SDK 任何节点接到 destination 时同时接到 tap，原始连接不变。
+  var exportArmed=false, exportCapturing=false, exportT0=0;
+  var audioPending=[], audioPendingSamples=0, audioChunkStart=0;
+  var audioRate=0, audioTotalSamples=0, audioCtxs=[];
+  function flushAudio(force){
+    if(!audioPendingSamples) return;
+    if(!force&&audioPendingSamples<8192) return;
+    var buf=new Int16Array(audioPendingSamples), off=0;
+    audioPending.forEach(function(a){ buf.set(a,off); off+=a.length; });
+    var samples=audioPendingSamples;
+    audioPending=[]; audioPendingSamples=0;
+    var bytes=new Uint8Array(buf.buffer), bin='';
+    for(var i=0;i<bytes.length;i+=8192){
+      bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));
+    }
+    post('audio',{b64:btoa(bin),rate:audioRate,samples:samples,
+      offsetMs:Math.max(0,Math.round(audioChunkStart-exportT0))});
+  }
+  function onAudioProcess(e){
+    if(!exportCapturing) return;
+    var input=e.inputBuffer, ch0=input.getChannelData(0), n=ch0.length;
+    if(audioPendingSamples===0){
+      audioChunkStart=performance.now()-n*1000/input.sampleRate;
+    }
+    audioRate=input.sampleRate;
+    var out=new Int16Array(n), i, v;
+    if(input.numberOfChannels>1){
+      var ch1=input.getChannelData(1);
+      for(i=0;i<n;i++){ v=(ch0[i]+ch1[i])*0.5;
+        out[i]=Math.max(-32768,Math.min(32767,Math.round(v*32767))); }
+    }else{
+      for(i=0;i<n;i++){ v=ch0[i];
+        out[i]=Math.max(-32768,Math.min(32767,Math.round(v*32767))); }
+    }
+    audioPending.push(out); audioPendingSamples+=n; audioTotalSamples+=n;
+    flushAudio(false);
+  }
+  function installTap(ctx){
+    try{
+      if(ctx.__exportTap) return;
+      var input=ctx.createGain();
+      var script=ctx.createScriptProcessor(4096,2,1);
+      var mute=ctx.createGain(); mute.gain.value=0;
+      script.onaudioprocess=onAudioProcess;
+      input.__isExportTap=true; script.__isExportTap=true;
+      mute.__isExportTap=true;
+      input.connect(script); script.connect(mute);
+      mute.connect(ctx.destination);
+      ctx.__exportTap=input;
+    }catch(e){ diag('声音采集节点创建失败：'+clean(e&&e.message||e)); }
+  }
+  try{
+    var RawAC=window.AudioContext||window.webkitAudioContext;
+    if(RawAC){
+      class WrappedAC extends RawAC{
+        constructor(opts){
+          super(opts);
+          audioCtxs.push(this); installTap(this);
+          diag('音频上下文已创建，采样率 '+this.sampleRate);
+        }
+      }
+      window.AudioContext=WrappedAC;
+      window.webkitAudioContext=WrappedAC;
+      var rawConnect=AudioNode.prototype.connect;
+      AudioNode.prototype.connect=function(dest){
+        var result=rawConnect.apply(this,arguments);
+        try{
+          if(dest&&this.context&&dest===this.context.destination
+             &&!this.__isExportTap&&this.context.__exportTap){
+            rawConnect.call(this,this.context.__exportTap);
+          }
+        }catch(e){}
+        return result;
+      };
+    }
+  }catch(e){ diag('声音采集 hook 失败：'+clean(e&&e.message||e)); }
+  function postCanvasRect(){
+    try{
+      var c=document.getElementById('canvas'), r=c.getBoundingClientRect();
+      post('canvasRect',{x:r.x,y:r.y,w:r.width,h:r.height,
+        dpr:window.devicePixelRatio||1});
+    }catch(e){}
+  }
+  function finishAudioCapture(reason){
+    exportCapturing=false; flushAudio(true);
+    diag('声音采集结束（'+reason+'）：共 '+audioTotalSamples
+      +' 采样，采样率 '+audioRate);
+    post('audioDone',{samples:audioTotalSamples,rate:audioRate});
+  }
+  window.__exportArm=function(){
+    exportArmed=true; exportCapturing=false;
+    audioPending=[]; audioPendingSamples=0;
+    audioTotalSamples=0; audioRate=0;
+    audioCtxs.forEach(installTap);
+    var c=document.getElementById('canvas');
+    diag('保存采集已就绪：MediaRecorder='+(typeof MediaRecorder)
+      +'，canvas.captureStream='+(typeof c.captureStream)
+      +'，音频上下文 '+audioCtxs.length+' 个');
+    postCanvasRect();
+  };
+  window.__exportFinish=function(){
+    if(exportArmed){ finishAudioCapture('手动结束'); exportArmed=false; }
+  };
+  window.__exportCancel=function(){
+    exportArmed=false; exportCapturing=false;
+    audioPending=[]; audioPendingSamples=0;
+  };
   function attemptName(){
     if(!cfg||attemptIdx<0||attemptIdx>=cfg.attempts.length) return '招?';
     return '招'+(attemptIdx+1)+'「'+cfg.attempts[attemptIdx].name+'」';
@@ -97,10 +208,17 @@
   }
   window.__stop=function(){
     clearTimers(); locked=false; finished=false;
+    exportArmed=false; exportCapturing=false;
     teardownPlayer(); attemptIdx=-1;
   };
   function failAttempt(reason){
     if(locked||finished) return;
+    if(exportArmed){
+      exportCapturing=false; audioPending=[]; audioPendingSamples=0;
+      audioTotalSamples=0;
+      diag('保存采集随换招重置');
+      post('exportReset',{});
+    }
     diag(attemptName()+' 失败：'+reason);
     clearTimers(); teardownPlayer();
     if(cfg&&attemptIdx+1<cfg.attempts.length){
@@ -155,15 +273,26 @@
             if(seq===attemptSeq&&!sawPlaying) failAttempt('ready 后 10 秒未进入 playing');
           },10000);
         }else if(data==='playing'){
-          sawPlaying=true; post('status','playing'); checkProgress();
+          sawPlaying=true;
+          if(exportArmed&&!exportCapturing){
+            exportCapturing=true; exportT0=performance.now();
+            audioPending=[]; audioPendingSamples=0; audioTotalSamples=0;
+            diag('保存采集开始（声音）');
+            post('exportStarted',{});
+            postCanvasRect();
+          }
+          post('status','playing'); checkProgress();
           later(function(){
             if(seq===attemptSeq&&!locked) failAttempt('playing 但 8 秒内时长/进度均为 0');
           },8000);
         }else if(data==='fail'){
           if(!locked) failAttempt('status fail');
           else post('status','fail');
-        }else if(data==='pause'||data==='end'){
-          post('status',String(data));
+        }else if(data==='pause'){
+          post('status','pause');
+        }else if(data==='end'){
+          if(exportArmed){ finishAudioCapture('播放结束'); exportArmed=false; }
+          post('status','end');
         }
       }else if(message==='durations'){
         durationsVal=Number(data)||0; post('durations',durationsVal);
@@ -177,6 +306,7 @@
           canvas.style.height=data.canvasHeight+'px';
         }
         diag(attemptName()+' 画布尺寸：'+JSON.stringify(data||{}));
+        postCanvasRect();
       }
     });
     later(function(){

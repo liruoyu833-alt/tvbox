@@ -3,8 +3,14 @@ import UIKit
 import WebKit
 import Network
 import AVFoundation
+import Photos
+import CoreMedia
 
-// MARK: - 相册事件视频：涂鸦官方 RecordVideo 播放器（第三十六版 v5.4）
+// MARK: - 相册事件视频：涂鸦官方 RecordVideo 播放器（第三十七版 v5.5）
+// v5.5 保存视频到相册：官方组件无导出 API，走播放时采集——画面原生
+// takeSnapshot 定时截取画布区域存临时 JPEG，声音页面内 WebAudio PCM
+// tap 采集，播完 AVAssetWriter 编码 H.264 MP4（采不到声音则无声版并
+// 明示），存系统相册。播放兜底链与时序修复不变。
 // 官方 SDK（@ray-js/video-streams-sdk RecordVideo 子树，MIT）打包在
 // RecordPlayer/ 离线资源里，WKWebView 嵌播放页。事件文件由原生先下载，
 // 再经本机回环 HTTP 同源喂给播放页（绕开签名 COS 地址跨域），
@@ -129,6 +135,11 @@ final class LoopbackPlayerServer {
     }
 }
 
+private struct ExportEncodeError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 @MainActor
 final class RecordPlayerModel: NSObject, ObservableObject,
                                WKScriptMessageHandler, WKNavigationDelegate {
@@ -136,7 +147,33 @@ final class RecordPlayerModel: NSObject, ObservableObject,
     @Published var currentSeconds: Double = 0
     @Published var durationSeconds: Double = 0
     @Published var angle: Int = 90
+    @Published var exporting = false
+    @Published var exportProgress: Double = 0
+    @Published var exportText = ""
     var onDiag: ((String) -> Void)?
+    /// 保存进度/结果回调：(提示文案, 是否仍在保存中)
+    var onExportEvent: ((String, Bool) -> Void)?
+
+    private enum ExportPhase { case idle, preparing, recording, finishing }
+    private var exportPhase: ExportPhase = .idle
+    private var pendingExport = false
+    private var exportCancelled = false
+    private var canvasRect: CGRect? = nil
+    private var exportDir: URL? = nil
+    nonisolated(unsafe) private var frameFiles: [(url: URL, pts: Double)] = []
+    private var frameSeq = 0
+    private var droppedFrames = 0
+    nonisolated(unsafe) private var outputSize = CGSize.zero
+    private var snapshotInFlight = false
+    private var pendingFrameWrites = 0
+    private let frameWriteQueue = DispatchQueue(label: "record-export-frames")
+    private var captureTask: Task<Void, Never>? = nil
+    private var recordingStart: CFTimeInterval = 0
+    private var audioHandle: FileHandle? = nil
+    private var audioURL: URL? = nil
+    private var audioRate: Double = 0
+    private var audioFirstOffset: Double = 0
+    private var audioSamples = 0
 
     let webView: WKWebView
     private let server = LoopbackPlayerServer()
@@ -211,6 +248,13 @@ final class RecordPlayerModel: NSObject, ObservableObject,
     }
 
     func stop() {
+        if exporting {
+            cleanupExport()
+            exporting = false
+            exportPhase = .idle
+            pendingExport = false
+            onExportEvent?("已取消保存视频", false)
+        }
         webView.evaluateJavaScript("window.__stop && window.__stop()")
         server.stop()
         started = false
@@ -218,6 +262,7 @@ final class RecordPlayerModel: NSObject, ObservableObject,
     }
 
     func togglePlay() {
+        guard !exporting else { return }
         if status == "playing" {
             webView.evaluateJavaScript("window.__pause && window.__pause()")
         } else if status == "fail" {
@@ -232,6 +277,7 @@ final class RecordPlayerModel: NSObject, ObservableObject,
     }
 
     func rotate() {
+        guard !exporting else { return }
         angle = (angle + 90) % 360
         status = "unPlayed"
         currentSeconds = 0
@@ -240,7 +286,7 @@ final class RecordPlayerModel: NSObject, ObservableObject,
         initPlayer()
     }
 
-    private func initPlayer() {
+    private func initPlayer(prefixJS: String = "") {
         guard pageLoaded, !loopbackBase.isEmpty else { return }
         // 自动兜底链（JS 侧逐招试，playing 且时长/进度有值即锁定）：
         // 1 回环同源（文件已下载，不受 CORS/签名过期影响）
@@ -278,7 +324,7 @@ final class RecordPlayerModel: NSObject, ObservableObject,
         guard let jsonData = try? JSONSerialization.data(withJSONObject: cfg),
               let json = String(data: jsonData, encoding: .utf8)
         else { return }
-        webView.evaluateJavaScript("window.__init(\(json))") { [weak self] _, error in
+        webView.evaluateJavaScript("\(prefixJS)window.__init(\(json))") { [weak self] _, error in
             if let error {
                 Task { @MainActor in
                     self?.onDiag?("初始化调用失败：\(error.localizedDescription)")
@@ -288,12 +334,568 @@ final class RecordPlayerModel: NSObject, ObservableObject,
         }
     }
 
+    // MARK: - 保存视频到相册（v5.5：播放采集 + 离线编码）
+
+    func beginExport() {
+        guard !exporting else { return }
+        exporting = true
+        exportCancelled = false
+        exportProgress = 0
+        exportText = "正在保存视频：准备中…"
+        onExportEvent?("正在保存视频：从头播放并采集，播完自动存到相册", true)
+        if pageLoaded, !loopbackBase.isEmpty {
+            armAndRestartForExport()
+        } else {
+            // 播放页还没加载完（刚点保存先下载视频的情形），加载完再开始
+            pendingExport = true
+            exportPhase = .preparing
+            onDiag?("保存已排队，等播放页加载")
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 35_000_000_000)
+                guard let self, self.exporting, self.pendingExport
+                else { return }
+                self.failExport("保存失败：播放页 35 秒未加载，展开诊断详情截图发我。")
+            }
+        }
+    }
+
+    private func armAndRestartForExport() {
+        setupExportTemp()
+        exportPhase = .preparing
+        status = "unPlayed"
+        currentSeconds = 0
+        onDiag?("保存开始：重新从头播放并采集画面/声音，angle=\(angle)")
+        initPlayer(prefixJS: "window.__exportArm&&window.__exportArm();")
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 35_000_000_000)
+            guard let self, self.exporting, self.exportPhase == .preparing
+            else { return }
+            self.failExport("保存失败：播放器 35 秒未开始播放，展开诊断详情截图发我。")
+        }
+    }
+
+    private func setupExportTemp() {
+        cleanupExportFilesOnly()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("record-export-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        exportDir = dir
+        frameFiles = []
+        frameSeq = 0
+        droppedFrames = 0
+        outputSize = .zero
+        audioRate = 0
+        audioFirstOffset = 0
+        audioSamples = 0
+        let audio = dir.appendingPathComponent("audio.pcm")
+        FileManager.default.createFile(atPath: audio.path, contents: nil)
+        audioURL = audio
+        audioHandle = try? FileHandle(forWritingTo: audio)
+    }
+
+    private func cleanupExportFilesOnly() {
+        try? audioHandle?.close()
+        audioHandle = nil
+        if let exportDir {
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+        exportDir = nil
+        audioURL = nil
+    }
+
+    private func cleanupExport() {
+        captureTask?.cancel()
+        captureTask = nil
+        cleanupExportFilesOnly()
+        frameFiles = []
+    }
+
+    func cancelExport() {
+        guard exporting else { return }
+        if exportPhase == .finishing {
+            exportCancelled = true
+            exportText = "正在取消保存…"
+            return
+        }
+        webView.evaluateJavaScript(
+            "window.__exportCancel&&window.__exportCancel();"
+            + "window.__pause&&window.__pause()")
+        cleanupExport()
+        exporting = false
+        exportPhase = .idle
+        pendingExport = false
+        if status == "playing" { status = "pause" }
+        onDiag?("保存已取消，临时文件已删")
+        onExportEvent?("已取消保存视频", false)
+    }
+
+    private func failExport(_ message: String) {
+        guard exporting else { return }
+        webView.evaluateJavaScript("window.__exportCancel&&window.__exportCancel()")
+        cleanupExport()
+        exporting = false
+        exportPhase = .idle
+        pendingExport = false
+        onDiag?(message)
+        onExportEvent?(message, false)
+    }
+
+    /// 换招时 JS 发 exportReset：清掉已采集帧/声音，回到准备阶段等下一招。
+    private func resetExportCapture() {
+        guard exporting, exportPhase == .recording || exportPhase == .preparing
+        else { return }
+        captureTask?.cancel()
+        captureTask = nil
+        frameWriteQueue.sync {}
+        for frame in frameFiles {
+            try? FileManager.default.removeItem(at: frame.url)
+        }
+        frameFiles = []
+        frameSeq = 0
+        try? audioHandle?.close()
+        if let audioURL {
+            try? FileManager.default.removeItem(at: audioURL)
+            FileManager.default.createFile(atPath: audioURL.path, contents: nil)
+            audioHandle = try? FileHandle(forWritingTo: audioURL)
+        }
+        audioRate = 0
+        audioSamples = 0
+        exportPhase = .preparing
+        exportProgress = 0
+        onDiag?("保存采集已重置，等下一招播放")
+    }
+
+    private func startRecordingCapture() {
+        guard exporting, exportPhase == .preparing else { return }
+        exportPhase = .recording
+        recordingStart = CACurrentMediaTime()
+        exportText = "正在保存视频：采集中…"
+        onDiag?("保存画面采集开始（目标约 15fps，画布区域 "
+            + "\(canvasRect.map { "\(Int($0.width))×\(Int($0.height))pt" } ?? "整页")）")
+        captureTask?.cancel()
+        captureTask = Task { @MainActor [weak self] in
+            while let self, self.exporting, self.exportPhase == .recording,
+                  !Task.isCancelled {
+                self.captureFrame()
+                try? await Task.sleep(nanoseconds: 66_000_000)
+                let elapsed = CACurrentMediaTime() - self.recordingStart
+                let limit = max(60, self.durationSeconds + 20)
+                if elapsed > limit {
+                    self.onDiag?("保存采集超时（\(Int(elapsed)) 秒），按已采集部分生成")
+                    self.finishExport()
+                    break
+                }
+            }
+        }
+    }
+
+    private func captureFrame() {
+        guard exportPhase == .recording, let exportDir else { return }
+        guard !snapshotInFlight, pendingFrameWrites < 4 else {
+            droppedFrames += 1
+            return
+        }
+        var rect = canvasRect ?? webView.bounds
+        rect = rect.insetBy(dx: 1, dy: 1).intersection(webView.bounds)
+        guard rect.width > 10, rect.height > 10 else { return }
+        let config = WKSnapshotConfiguration()
+        config.rect = rect
+        let pts = CACurrentMediaTime() - recordingStart
+        frameSeq += 1
+        let seq = frameSeq
+        snapshotInFlight = true
+        webView.takeSnapshot(with: config) { [weak self] image, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.snapshotInFlight = false
+                guard self.exporting, self.exportPhase == .recording,
+                      let image else {
+                    self.droppedFrames += 1
+                    return
+                }
+                self.pendingFrameWrites += 1
+                let file = exportDir.appendingPathComponent(
+                    String(format: "frame_%04d.jpg", seq))
+                self.frameWriteQueue.async { [weak self] in
+                    guard let self else { return }
+                    if self.outputSize == .zero {
+                        self.outputSize = Self.exportOutputSize(for: image.size)
+                    }
+                    let target = self.outputSize
+                    var out = image
+                    if image.size != target {
+                        let format = UIGraphicsImageRendererFormat()
+                        format.scale = 1
+                        format.opaque = true
+                        out = UIGraphicsImageRenderer(size: target, format: format)
+                            .image { _ in
+                                image.draw(in: CGRect(origin: .zero, size: target))
+                            }
+                    }
+                    if let jpeg = out.jpegData(compressionQuality: 0.82) {
+                        try? jpeg.write(to: file)
+                        self.frameFiles.append((url: file, pts: pts))
+                    }
+                    DispatchQueue.main.async { self.pendingFrameWrites -= 1 }
+                }
+            }
+        }
+    }
+
+    private nonisolated static func exportOutputSize(for size: CGSize) -> CGSize {
+        let longest = max(size.width, size.height)
+        let scale = longest > 864 ? 864 / longest : 1
+        func even(_ v: CGFloat) -> CGFloat {
+            max(2, (v * scale / 2).rounded() * 2)
+        }
+        return CGSize(width: even(size.width), height: even(size.height))
+    }
+
+    private func appendAudio(_ dict: [String: Any]) {
+        guard exporting, let b64 = dict["b64"] as? String,
+              let data = Data(base64Encoded: b64) else { return }
+        let rate = (dict["rate"] as? NSNumber)?.doubleValue ?? 0
+        let samples = (dict["samples"] as? NSNumber)?.intValue ?? (data.count / 2)
+        if audioSamples == 0 {
+            audioRate = rate
+            audioFirstOffset = ((dict["offsetMs"] as? NSNumber)?.doubleValue ?? 0) / 1000
+        }
+        audioHandle?.write(data)
+        audioSamples += samples
+    }
+
+    private func finishExport() {
+        guard exporting, exportPhase == .recording else { return }
+        exportPhase = .finishing
+        captureTask?.cancel()
+        captureTask = nil
+        exportProgress = 1
+        exportText = "正在生成视频…"
+        onExportEvent?("正在生成视频…", true)
+        // 让页面把最后一截声音发回来
+        webView.evaluateJavaScript("window.__exportFinish&&window.__exportFinish()")
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, self.exporting else { return }
+            self.frameWriteQueue.sync {}
+            try? self.audioHandle?.close()
+            self.audioHandle = nil
+            let frames = self.frameFiles.sorted { $0.pts < $1.pts }
+            let size = self.outputSize
+            let audioURL = self.audioURL
+            let rate = self.audioRate
+            let offset = self.audioFirstOffset
+            let samples = self.audioSamples
+            let dropped = self.droppedFrames
+            let dir = self.exportDir
+            guard frames.count >= 5, size.width > 0, let dir else {
+                self.failExport("保存失败：只采集到 \(frames.count) 帧画面，展开诊断详情截图发我。")
+                return
+            }
+            let wantAudio = samples > 0 && rate > 0
+                && Double(samples) / rate > 0.5
+            self.onDiag?("保存采集完成：\(frames.count) 帧（丢 \(dropped) 帧），"
+                + "输出 \(Int(size.width))×\(Int(size.height))，声音 "
+                + (wantAudio
+                   ? "\(samples) 采样 @\(Int(rate))Hz"
+                   : "未采集到，按无声生成"))
+            do {
+                let outURL = dir.appendingPathComponent("event.mp4")
+                var hasAudio = false
+                if wantAudio, let audioURL {
+                    do {
+                        try await Task.detached(priority: .userInitiated) {
+                            try Self.encodeMP4(
+                                frames: frames, size: size,
+                                audioURL: audioURL, audioRate: rate,
+                                audioOffset: offset, output: outURL)
+                        }.value
+                        hasAudio = true
+                    } catch {
+                        self.onDiag?("带声音编码失败（\(error.localizedDescription)），改无声重试")
+                        try? FileManager.default.removeItem(at: outURL)
+                        try await Task.detached(priority: .userInitiated) {
+                            try Self.encodeMP4(
+                                frames: frames, size: size,
+                                audioURL: nil, audioRate: 0,
+                                audioOffset: 0, output: outURL)
+                        }.value
+                    }
+                } else {
+                    try await Task.detached(priority: .userInitiated) {
+                        try Self.encodeMP4(
+                            frames: frames, size: size,
+                            audioURL: nil, audioRate: 0,
+                            audioOffset: 0, output: outURL)
+                    }.value
+                }
+                if self.exportCancelled {
+                    self.cleanupExport()
+                    self.exporting = false
+                    self.exportPhase = .idle
+                    self.onDiag?("保存已取消，生成的视频已删")
+                    self.onExportEvent?("已取消保存视频", false)
+                    return
+                }
+                let saved = await Self.saveVideoToPhotos(outURL)
+                let seconds = frames.last?.pts ?? 0
+                self.cleanupExport()
+                self.exporting = false
+                self.exportPhase = .idle
+                if saved {
+                    let msg = "视频已保存到相册（\(Int(seconds.rounded())) 秒，"
+                        + "\(Int(size.width))×\(Int(size.height))，"
+                        + (hasAudio ? "有声音" : "无声音") + "）"
+                    self.onDiag?(msg)
+                    self.onExportEvent?(msg, false)
+                } else {
+                    let msg = "保存失败：相册权限没开或写入失败，去系统设置里允许后重试。"
+                    self.onDiag?(msg)
+                    self.onExportEvent?(msg, false)
+                }
+            } catch {
+                self.failExport("保存失败：生成视频出错（\(error.localizedDescription)），展开诊断详情截图发我。")
+            }
+        }
+    }
+
+    private static func saveVideoToPhotos(_ url: URL) async -> Bool {
+        let status = await withCheckedContinuation { cont in
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { cont.resume(returning: $0) }
+        }
+        guard status == .authorized || status == .limited else { return false }
+        return await withCheckedContinuation { cont in
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            }) { ok, _ in cont.resume(returning: ok) }
+        }
+    }
+
+    // MARK: 离线编码（采集帧 JPEG + PCM 声音 -> H.264/AAC MP4）
+
+    private nonisolated static func encodeMP4(
+        frames: [(url: URL, pts: Double)], size: CGSize,
+        audioURL: URL?, audioRate: Double, audioOffset: Double,
+        output: URL) throws {
+        let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: Int(size.width),
+            AVVideoHeightKey: Int(size.height),
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 1_500_000,
+                AVVideoMaxKeyFrameIntervalKey: 30,
+            ],
+        ]
+        let videoInput = AVAssetWriterInput(
+            mediaType: .video, outputSettings: videoSettings)
+        videoInput.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String:
+                    kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: Int(size.width),
+                kCVPixelBufferHeightKey as String: Int(size.height),
+            ])
+        guard writer.canAdd(videoInput) else {
+            throw ExportEncodeError(message: "视频编码器不可用")
+        }
+        writer.add(videoInput)
+
+        var audioInput: AVAssetWriterInput? = nil
+        var audioChunks: [(data: Data, pts: Double, samples: Int)] = []
+        if let audioURL, audioRate > 0,
+           let pcm = try? Data(contentsOf: audioURL), pcm.count >= 2048 {
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: audioRate,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: 64_000,
+            ]
+            let input = AVAssetWriterInput(
+                mediaType: .audio, outputSettings: settings,
+                sourceFormatHint: makeAudioFormatDescription(rate: audioRate))
+            input.expectsMediaDataInRealTime = false
+            guard writer.canAdd(input) else {
+                throw ExportEncodeError(message: "声音编码器不可用")
+            }
+            writer.add(input)
+            audioInput = input
+            let chunkSamples = 2048
+            var sampleIndex = 0
+            var byteOffset = 0
+            while byteOffset + 2 <= pcm.count {
+                let count = min(chunkSamples, (pcm.count - byteOffset) / 2)
+                let data = pcm.subdata(
+                    in: byteOffset..<(byteOffset + count * 2))
+                audioChunks.append((
+                    data: data,
+                    pts: audioOffset + Double(sampleIndex) / audioRate,
+                    samples: count))
+                sampleIndex += count
+                byteOffset += count * 2
+            }
+        }
+
+        guard writer.startWriting() else {
+            throw ExportEncodeError(
+                message: writer.error?.localizedDescription ?? "编码启动失败")
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        var frameIndex = 0
+        var audioIndex = 0
+        var lastPTS = -1.0
+        while frameIndex < frames.count || audioIndex < audioChunks.count {
+            if writer.status == .failed {
+                throw ExportEncodeError(
+                    message: writer.error?.localizedDescription ?? "编码失败")
+            }
+            let nextFramePTS = frameIndex < frames.count
+                ? frames[frameIndex].pts : Double.greatestFiniteMagnitude
+            let nextAudioPTS = audioIndex < audioChunks.count
+                ? audioChunks[audioIndex].pts : Double.greatestFiniteMagnitude
+            if nextFramePTS <= nextAudioPTS {
+                guard videoInput.isReadyForMoreMediaData else {
+                    Thread.sleep(forTimeInterval: 0.005)
+                    continue
+                }
+                let frame = frames[frameIndex]
+                frameIndex += 1
+                guard let image = UIImage(contentsOfFile: frame.url.path),
+                      let cgImage = image.cgImage,
+                      let pool = adaptor.pixelBufferPool
+                else { continue }
+                var pixelBuffer: CVPixelBuffer? = nil
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
+                guard let buffer = pixelBuffer else { continue }
+                CVPixelBufferLockBaseAddress(buffer, [])
+                if let context = CGContext(
+                    data: CVPixelBufferGetBaseAddress(buffer),
+                    width: Int(size.width), height: Int(size.height),
+                    bitsPerComponent: 8,
+                    bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                        | CGBitmapInfo.byteOrder32Little.rawValue) {
+                    context.translateBy(x: 0, y: size.height)
+                    context.scaleBy(x: 1, y: -1)
+                    context.draw(cgImage, in: CGRect(
+                        origin: .zero, size: size))
+                }
+                CVPixelBufferUnlockBaseAddress(buffer, [])
+                let pts = max(frame.pts, lastPTS + 1.0 / 30.0)
+                lastPTS = pts
+                adaptor.append(
+                    buffer,
+                    withPresentationTime: CMTime(
+                        seconds: pts, preferredTimescale: 600))
+            } else if let audioInput {
+                guard audioInput.isReadyForMoreMediaData else {
+                    Thread.sleep(forTimeInterval: 0.005)
+                    continue
+                }
+                let chunk = audioChunks[audioIndex]
+                audioIndex += 1
+                if let sample = makeAudioSampleBuffer(
+                    data: chunk.data, rate: audioRate,
+                    pts: chunk.pts, samples: chunk.samples) {
+                    audioInput.append(sample)
+                }
+            } else {
+                break
+            }
+        }
+        videoInput.markAsFinished()
+        audioInput?.markAsFinished()
+        let semaphore = DispatchSemaphore(value: 0)
+        writer.finishWriting { semaphore.signal() }
+        semaphore.wait()
+        guard writer.status == .completed else {
+            throw ExportEncodeError(
+                message: writer.error?.localizedDescription ?? "编码收尾失败")
+        }
+    }
+
+    private nonisolated static func makeAudioFormatDescription(
+        rate: Double) -> CMAudioFormatDescription? {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: rate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger
+                | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0)
+        var format: CMAudioFormatDescription? = nil
+        guard CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, asbd: &asbd,
+            layoutSize: 0, layout: nil,
+            magicCookieSize: 0, magicCookie: nil,
+            extensions: nil, formatDescriptionOut: &format) == noErr
+        else { return nil }
+        return format
+    }
+
+    private nonisolated static func makeAudioSampleBuffer(
+        data: Data, rate: Double, pts: Double, samples: Int
+    ) -> CMSampleBuffer? {
+        guard let format = makeAudioFormatDescription(rate: rate)
+        else { return nil }
+        guard let memory = malloc(data.count) else { return nil }
+        data.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                memcpy(memory, base, data.count)
+            }
+        }
+        var block: CMBlockBuffer? = nil
+        guard CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: memory, blockLength: data.count,
+            blockAllocator: kCFAllocatorMalloc,
+            customBlockSource: nil, offsetToData: 0,
+            dataLength: data.count, flags: 0,
+            blockBufferOut: &block) == noErr, let block
+        else {
+            free(memory)
+            return nil
+        }
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(seconds: Double(samples) / rate,
+                             preferredTimescale: 600),
+            presentationTimeStamp: CMTime(seconds: pts,
+                                          preferredTimescale: 600),
+            decodeTimeStamp: .invalid)
+        var sampleSize = 2
+        var sampleBuffer: CMSampleBuffer? = nil
+        guard CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block, dataReady: true,
+            makeDataReadyCallback: nil, refcon: nil,
+            formatDescription: format, sampleCount: samples,
+            sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer) == noErr
+        else { return nil }
+        return sampleBuffer
+    }
+
     // MARK: WKNavigationDelegate / WKScriptMessageHandler
 
     nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in
             pageLoaded = true
-            initPlayer()
+            if pendingExport {
+                pendingExport = false
+                armAndRestartForExport()
+            } else {
+                initPlayer()
+            }
         }
     }
 
@@ -317,17 +919,58 @@ final class RecordPlayerModel: NSObject, ObservableObject,
             case "status":
                 status = (value as? String) ?? status
                 onDiag?("播放器状态：\(status)")
+                if exporting {
+                    if status == "playing" {
+                        startRecordingCapture()
+                    } else if status == "end" {
+                        if exportPhase == .recording {
+                            finishExport()
+                        } else if exportPhase == .preparing {
+                            failExport("保存失败：视频没开始播放就结束了，展开诊断详情截图发我。")
+                        }
+                    } else if status == "fail" {
+                        failExport("保存失败：播放失败，展开诊断详情截图发我。")
+                    }
+                }
             case "durations":
                 let raw = (value as? NSNumber)?.doubleValue ?? 0
                 durationSeconds = raw > 1000 ? raw / 1000 : raw
             case "currentDuration":
                 let raw = (value as? NSNumber)?.doubleValue ?? 0
                 currentSeconds = raw / 1000
+                if exporting, exportPhase == .recording {
+                    exportProgress = durationSeconds > 0
+                        ? min(currentSeconds / durationSeconds, 1) : 0
+                    exportText = "正在保存视频… "
+                        + "\(RecordPlayerView.timeText(currentSeconds))/"
+                        + "\(RecordPlayerView.timeText(durationSeconds))"
+                }
             case "canvasSize":
+                break
+            case "canvasRect":
+                if let dict = value as? [String: Any] {
+                    let x = (dict["x"] as? NSNumber)?.doubleValue ?? 0
+                    let y = (dict["y"] as? NSNumber)?.doubleValue ?? 0
+                    let w = (dict["w"] as? NSNumber)?.doubleValue ?? 0
+                    let h = (dict["h"] as? NSNumber)?.doubleValue ?? 0
+                    if w > 10, h > 10 {
+                        canvasRect = CGRect(x: x, y: y, width: w, height: h)
+                    }
+                }
+            case "exportStarted":
+                startRecordingCapture()
+            case "exportReset":
+                resetExportCapture()
+            case "audio":
+                if let dict = value as? [String: Any] { appendAudio(dict) }
+            case "audioDone":
                 break
             case "error":
                 status = "fail"
                 onDiag?((value as? String) ?? "播放器错误")
+                if exporting {
+                    failExport("保存失败：播放失败，展开诊断详情截图发我。")
+                }
             case "log":
                 onDiag?((value as? String) ?? "")
             default:
@@ -351,7 +994,11 @@ struct RecordPlayerView: View {
     let signedURL: String
     let mediaKey: String
     let initialAngle: Int
+    var exportToken: Int = 0
+    var autoExport: Bool = false
     var onDiag: (String) -> Void
+    var onExportEvent: (String, Bool) -> Void = { _, _ in }
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = RecordPlayerModel()
 
     var body: some View {
@@ -370,7 +1017,7 @@ struct RecordPlayerView: View {
                           ? "pause.circle.fill" : "play.circle.fill")
                         .font(.title2)
                 }
-                .disabled(model.status == "unPlayed")
+                .disabled(model.status == "unPlayed" || model.exporting)
                 VStack(alignment: .leading, spacing: 3) {
                     ProgressView(
                         value: model.durationSeconds > 0
@@ -385,18 +1032,42 @@ struct RecordPlayerView: View {
                     Image(systemName: "rotate.right")
                         .font(.title3)
                 }
+                .disabled(model.exporting)
             }
             .padding(.horizontal, 4)
+            if model.exporting {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ProgressView(value: model.exportProgress)
+                        Text(model.exportText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("取消保存") { model.cancelExport() }
+                        .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 4)
+            }
         }
         .onAppear {
             model.onDiag = onDiag
+            model.onExportEvent = onExportEvent
             model.start(data: data, signedURL: signedURL,
                         mediaKey: mediaKey, angle: initialAngle)
+            if autoExport { model.beginExport() }
+        }
+        .onChange(of: exportToken) { _, newValue in
+            if newValue > 0 { model.beginExport() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active, model.exporting {
+                model.cancelExport()
+            }
         }
         .onDisappear { model.stop() }
     }
 
-    private static func timeText(_ seconds: Double) -> String {
+    static func timeText(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds > 0 else { return "0:00" }
         let total = Int(seconds.rounded())
         return "\(total / 60):\(String(format: "%02d", total % 60))"

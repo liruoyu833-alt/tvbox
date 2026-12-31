@@ -267,7 +267,7 @@ struct AlbumCoverView: View {
     }
 }
 
-/// 相册事件详情：大图 + 事件视频官方播放器播放（第三十六版 v5.4）。
+/// 相册事件详情：大图 + 事件视频官方播放器播放/保存到相册（第三十七版 v5.5）。
 /// albums-media 字段：fileUrl/fileKey 封面图，mediaPath/mediaKey/mediaBucket
 /// 事件视频。播放走涂鸦官方 RecordVideo 组件（RecordPlayerView），
 /// 旧容器解密探针路径已移除。
@@ -283,6 +283,9 @@ struct AlbumDetailView: View {
     @State private var videoSignedURL = ""
     @State private var videoMediaKey = ""
     @State private var videoAngle = 90
+    @State private var exportToken = 0
+    @State private var autoExport = false
+    @State private var exportingVideo = false
 
     var body: some View {
         ScrollView {
@@ -293,15 +296,24 @@ struct AlbumDetailView: View {
                         signedURL: videoSignedURL,
                         mediaKey: videoMediaKey,
                         initialAngle: videoAngle,
+                        exportToken: exportToken,
+                        autoExport: autoExport,
                         onDiag: { line in
                             diag += "\n" + line
-                            if line.contains("播放器状态：playing") {
+                            if exportingVideo {
+                                // 保存中的提示由保存回调管，不被播放状态覆盖
+                            } else if line.contains("播放器状态：playing") {
                                 note = ""
                             } else if line.contains("播放器状态：fail")
                                         || line.contains("失败")
                                         || line.contains("未就绪") {
                                 note = "事件视频播放失败，展开诊断详情截图发我。"
                             }
+                        },
+                        onExportEvent: { message, busy in
+                            note = message
+                            exportingVideo = busy
+                            if !busy { autoExport = false }
                         })
                 } else if let image {
                     Image(uiImage: image)
@@ -333,7 +345,20 @@ struct AlbumDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
-                    .disabled(loadingVideo)
+                    .disabled(loadingVideo || exportingVideo)
+                    Button {
+                        if videoData != nil {
+                            exportToken += 1
+                        } else {
+                            Task { await loadVideo(autoExport: true) }
+                        }
+                    } label: {
+                        Label(exportingVideo ? "正在保存视频…" : "保存视频到相册",
+                              systemImage: "square.and.arrow.down")
+                            .frame(maxWidth: .infinity).padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(loadingVideo || exportingVideo)
                 }
                 if image != nil {
                     Button {
@@ -381,8 +406,9 @@ struct AlbumDetailView: View {
 
     /// 官方方式：重拉最新条目 → door-lock/media/url 换签名 media_url →
     /// 原生下载事件文件 → 官方 RecordVideo 播放器同源播放。
-    private func loadVideo() async {
+    private func loadVideo(autoExport: Bool = false) async {
         loadingVideo = true; defer { loadingVideo = false }
+        self.autoExport = autoExport
         note = "正在获取签名视频地址…"; diag = ""
         videoData = nil
         var cur = item
@@ -390,20 +416,24 @@ struct AlbumDetailView: View {
         let signed = await model.signedAlbumVideoURL(for: cur)
         diag = signed.diag
         guard let url = signed.url else {
+            autoExport = false
             note = "事件视频暂时播不了：官方签名地址没拿到，封面可正常看和保存。"
             return
         }
         guard !cur.mediaKey.isEmpty else {
+            autoExport = false
             note = "事件视频暂时播不了：这条事件没给 mediaKey，封面可正常看和保存。"
             diag += "\nmediaKey 为空"
             return
         }
         note = "正在下载事件视频…"
         guard let (data, response) = try? await URLSession.shared.data(from: url) else {
+            autoExport = false
             note = "事件视频下载失败（网络错误）。"; return
         }
         let http = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard http == 200, data.count > 1024 else {
+            autoExport = false
             note = "事件视频下载失败（HTTP \(http)）。"
             diag += "\n下载 \(data.count) 字节"
             return
