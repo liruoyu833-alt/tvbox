@@ -290,7 +290,8 @@ private struct HandshakeStrategy {
 private struct HandshakeAttemptFailure: Error {
     let error: Error
     let retryable: Bool
-    let summary: String
+    let summary: String        // 详细诊断，进日志
+    let shortSummary: String   // 一行短汇总，进失败卡
 }
 
 private final class ADBStream {
@@ -369,6 +370,10 @@ final class CarModel: ObservableObject {
     private var attemptFirstFrame = ""
     private var attemptLastHeaderHex = ""
     private var attemptWaitingLogged = false
+    private var attemptPathDesc = ""            // 最近一次 currentPath 描述（接口/本地/远端）
+    private var attemptPathIsWiFi: Bool?        // 路径是否走 WiFi，nil=还没拿到
+    private var attemptWaitingAt: Date?         // 进入 waiting 的时刻（强制 WiFi 后无 WiFi 会 waiting）
+    private var attemptWaitingError = 
 
     private let opLock = NSLock()
     private var opChain: Task<Void, Never> = Task {}
@@ -591,8 +596,9 @@ final class CarModel: ObservableObject {
         _ = try ADBKey.privateKey()
 
         // 一次点连接内依次试三种 CNXN 策略；收到 AUTH/CNXN 立即锁定，不再切换。
-        // 车机已永久开启 ADB 时，CNXN 后关闭更可能是 version/banner/maxdata 兼容或 adbd 过滤，
-        // 不把「未开启无线 ADB」当首要原因，结论以每种策略的诊断结果为准。
+        // v1.5.3：连接强制走 WiFi 接口（目标 198.18.34.15 不在手机 WiFi 子网内，
+        // 默认路由可能走蜂窝/默认路径致数据黑洞）；车机已永久开启 ADB，
+        // 不把「未开启无线 ADB」当首要原因，结论以路径日志与每种策略结果为准。
         var results: [String] = []
         for (index, strategy) in HandshakeStrategy.ordered.enumerated() {
             if q.sync(execute: { connectCancelled }) {
@@ -604,19 +610,20 @@ final class CarModel: ObservableObject {
             do {
                 try await connectAttempt(ip: ip, strategy: strategy)
                 let locked = q.sync { lockedStrategyName }
+                let pathTag = q.sync { attemptPathIsWiFi == true ? "，路径 wifi" : "" }
                 UserDefaults.standard.set(ip, forKey: "carLastIP")
                 DispatchQueue.main.async { self.connectWarning = "" }
                 setState(.connected)
-                setStatus("已连接车机 \(ip)（ADB 授权通过，握手策略 \(locked.isEmpty ? strategy.name : locked)）")
+                setStatus("已连接车机 \(ip)（ADB 授权通过，握手策略 \(locked.isEmpty ? strategy.name : locked)\(pathTag)）")
                 return
             } catch let failure as HandshakeAttemptFailure {
-                results.append(failure.summary)
+                results.append(failure.shortSummary)
                 log("握手策略 \(strategy.name) 结果：\(failure.summary)")
                 if !failure.retryable {
-                    // 已收到 AUTH/CNXN 并锁定，或等待授权超时/被拒：不再换策略
+                    // 已收到 AUTH/CNXN 并锁定，或等待授权超时/被拒/无 WiFi 路径：不再换策略
                     let prior = results.dropLast().isEmpty ? ""
-                        : "此前尝试：\(results.dropLast().joined(separator: "；"))。"
-                    let message = "\(failure.error.localizedDescription) \(prior)诊断：\(failure.summary)"
+                        : "\n此前尝试：\n" + results.dropLast().joined(separator: "\n")
+                    let message = "\(failure.error.localizedDescription)\(prior)"
                     if let adbError = failure.error as? ADBError,
                        case .authRejected = adbError {
                         setState(.authRejected)
@@ -634,9 +641,9 @@ final class CarModel: ObservableObject {
                 }
             }
         }
-        let message = "三种握手策略都没收到 AUTH：\(results.joined(separator: "；"))。"
-            + "TCP 能连上但 CNXN 后被关闭（未收到 AUTH），更可能是车机 adbd 对协议 version/banner/maxdata 的兼容或过滤问题；"
-            + "把诊断日志发来可看每种策略的耗时、收到字节与首帧。"
+        let message = "三种握手都没收到 AUTH（已强制走 WiFi 接口）：\n"
+            + results.joined(separator: "\n")
+            + "\n确认 iPhone 已连车机热点、WiFi 图标在；详情在「我的 → 诊断日志」，可复制发来。"
         setState(.failed(message))
         throw ADBError.disconnected(message)
     }
@@ -668,14 +675,27 @@ final class CarModel: ObservableObject {
             attemptFirstFrame = ""
             attemptLastHeaderHex = ""
             attemptWaitingLogged = false
+            attemptPathDesc = ""
+            attemptPathIsWiFi = nil
+            attemptWaitingAt = nil
+            attemptWaitingError = ""
             return generation
         }
-        log("握手尝试 \(strategy.name)：version=\(strategy.versionText) maxdata=\(strategy.maxData) banner=\(strategy.bannerText)")
+        log("握手尝试 \(strategy.name)：version=\(strategy.versionText) maxdata=\(strategy.maxData) banner=\(strategy.bannerText)，强制 WiFi 接口、禁用蜂窝")
 
         let c = NWConnection(host: NWEndpoint.Host(ip),
                              port: NWEndpoint.Port(rawValue: 5555)!,
                              using: Self.tcpParameters())
         q.sync { conn = c }
+        c.pathUpdateHandler = { [weak self] path in
+            guard let self, self.generation == gen else { return }  // 回调在 q 上
+            let desc = Self.pathDescription(path)
+            if desc != self.attemptPathDesc {
+                self.attemptPathDesc = desc
+                self.attemptPathIsWiFi = path.usesInterfaceType(.wifi)
+                self.log("策略 \(strategy.name)：路径更新 \(desc)")
+            }
+        }
         c.stateUpdateHandler = { [weak self] st in
             guard let self, self.generation == gen else { return }  // 回调在 q 上，不能 q.sync
             switch st {
@@ -684,6 +704,10 @@ final class CarModel: ObservableObject {
                 self.attemptTCPReadyAt = now
                 self.attemptCNXNSentAt = now
                 let elapsed = self.attemptStartedAt.map { now.timeIntervalSince($0) } ?? 0
+                self.logPathLocked(c, label: "策略 \(strategy.name) TCP ready 时路径")
+                if self.attemptPathIsWiFi == false {
+                    self.setStatus("警告：当前连接路径不是 WiFi（\(self.attemptPathDesc)），去车机热点的连接可能走错接口")
+                }
                 self.log("策略 \(strategy.name)：TCP ready（\(String(format: "%.1f", elapsed)) 秒），发 CNXN version=\(strategy.versionText) maxdata=\(strategy.maxData) banner=\(strategy.bannerText)")
                 self.sendFrame(cmd: ADBCmd.cnxn, arg0: strategy.version, arg1: strategy.maxData,
                                payload: Data(strategy.banner.utf8))
@@ -692,11 +716,17 @@ final class CarModel: ObservableObject {
                 if self.isRefused(e) {
                     self.failHandshake(ADBError.portClosed(
                         "连接被拒：\(ip):5555 没人监听（策略 \(strategy.name)）"))
-                } else if !self.attemptWaitingLogged {
-                    self.attemptWaitingLogged = true
-                    self.log("策略 \(strategy.name)：连接等待中：\(e.localizedDescription)")
+                } else {
+                    if self.attemptWaitingAt == nil { self.attemptWaitingAt = Date() }
+                    self.attemptWaitingError = e.localizedDescription
+                    if !self.attemptWaitingLogged {
+                        self.attemptWaitingLogged = true
+                        self.logPathLocked(c, label: "策略 \(strategy.name) waiting 时路径")
+                        self.log("策略 \(strategy.name)：连接等待中（已强制 WiFi）：\(e.localizedDescription)；确认 iPhone 已连车机热点、WiFi 图标在")
+                    }
                 }
             case .failed(let e):
+                self.logPathLocked(c, label: "策略 \(strategy.name) 连接失败时路径")
                 if self.isRefused(e) {
                     self.failHandshake(ADBError.portClosed(
                         "连接被拒：\(ip):5555 没人监听（策略 \(strategy.name)）"))
@@ -717,23 +747,26 @@ final class CarModel: ObservableObject {
                 (done: handshakeDone, err: handshakeError, locked: handshakeLocked,
                  waiting: sentPublicKey, cancelled: connectCancelled,
                  started: attemptStartedAt, cnxnSent: attemptCNXNSentAt,
-                 lockedAt: attemptLockedAt, publicAt: attemptPublicKeySentAt)
+                 lockedAt: attemptLockedAt, publicAt: attemptPublicKeySentAt,
+                 pathWaitingAt: attemptWaitingAt, pathWaitingError: attemptWaitingError)
             }
             if snap.done { return }
             if snap.cancelled {
                 q.async { c.cancel() }
                 let summary = q.sync { self.attemptSummaryLocked(reason: "用户取消") }
+                let short = q.sync { self.attemptShortSummaryLocked() }
                 throw HandshakeAttemptFailure(
                     error: ADBError.disconnected("已取消连接车机"),
-                    retryable: false, summary: summary)
+                    retryable: false, summary: summary, shortSummary: short)
             }
             if let err = snap.err {
                 q.async { c.cancel() }
                 let summary = q.sync { self.attemptSummaryLocked(reason: err.localizedDescription) }
+                let short = q.sync { self.attemptShortSummaryLocked() }
                 throw HandshakeAttemptFailure(
                     error: err,
                     retryable: !snap.locked && !snap.waiting,
-                    summary: summary)
+                    summary: summary, shortSummary: short)
             }
             let now = Date()
             if snap.waiting {
@@ -744,10 +777,11 @@ final class CarModel: ObservableObject {
                     q.async { c.cancel() }
                     setState(.authRejected)
                     let summary = q.sync { self.attemptSummaryLocked(reason: "等待车机授权超时") }
+                    let short = q.sync { self.attemptShortSummaryLocked() }
                     throw HandshakeAttemptFailure(
                         error: ADBError.authRejected(
                             "等待车机授权超时：车机屏幕没点允许，或授权弹窗没出现。重新连接再试，连接时盯着车机屏幕"),
-                        retryable: false, summary: summary)
+                        retryable: false, summary: summary, shortSummary: short)
                 }
             } else if snap.locked {
                 // 已收到 AUTH 并锁定策略：等签名后续/公钥阶段，15 秒无后续判失败且不换策略
@@ -756,40 +790,114 @@ final class CarModel: ObservableObject {
                     q.sync { generation += 1; conn = nil }
                     q.async { c.cancel() }
                     let summary = q.sync { self.attemptSummaryLocked(reason: "收到 AUTH 后 15 秒无后续") }
+                    let short = q.sync { self.attemptShortSummaryLocked() }
                     throw HandshakeAttemptFailure(
                         error: ADBError.disconnected(
                             "收到 AUTH 后车机 15 秒无后续（策略 \(strategy.name) 已锁定，不再换策略）"),
-                        retryable: false, summary: summary)
+                        retryable: false, summary: summary, shortSummary: short)
                 }
             } else if let cnxnSent = snap.cnxnSent {
                 // CNXN 后约 4 秒还没 AUTH/CNXN：换下一种策略
                 if now.timeIntervalSince(cnxnSent) > 4 {
+                    q.sync { self.logPathLocked(c, label: "策略 \(strategy.name) CNXN 无响应时路径") }
                     let summary = q.sync { self.attemptSummaryLocked(reason: "CNXN 后 4 秒无响应，未收到 AUTH") }
+                    let short = q.sync { self.attemptShortSummaryLocked() }
                     q.sync { generation += 1; conn = nil; handshakeDone = false }
                     q.async { c.cancel() }
                     throw HandshakeAttemptFailure(
                         error: ADBError.connectTimeout(
                             "CNXN 后 4 秒无响应，未收到 AUTH（策略 \(strategy.name)）"),
-                        retryable: true, summary: summary)
+                        retryable: true, summary: summary, shortSummary: short)
                 }
-            } else if let started = snap.started, now.timeIntervalSince(started) > 6 {
-                let summary = q.sync { self.attemptSummaryLocked(reason: "TCP 6 秒未 ready") }
+            } else if let pathWaitingAt = snap.pathWaitingAt,
+                      now.timeIntervalSince(pathWaitingAt) > 4 {
+                // 已强制 WiFi 仍 waiting 超过 4 秒：多半没连车机热点/WiFi 不可用，
+                // 三种策略走同一接口，换策略没用，直接明说不重试
+                q.sync { self.logPathLocked(c, label: "策略 \(strategy.name) waiting 超时时路径") }
+                let summary = q.sync { self.attemptSummaryLocked(reason: "强制 WiFi 后连接 waiting 超过 4 秒：\(snap.pathWaitingError)") }
+                let short = q.sync { self.attemptShortSummaryLocked(conclusion: "WiFi 路径等待超时") }
                 q.sync { generation += 1; conn = nil; handshakeDone = false }
                 q.async { c.cancel() }
                 throw HandshakeAttemptFailure(
                     error: ADBError.connectTimeout(
-                        "连接超时：\(ip):5555 无响应（策略 \(strategy.name)，TCP 6 秒未 ready）"),
-                    retryable: true, summary: summary)
+                        "连接在等待 WiFi 路径（已强制走 WiFi、禁用蜂窝）：确认 iPhone 已连车机热点、WiFi 图标在，再点连接。系统提示：\(snap.pathWaitingError)"),
+                    retryable: false, summary: summary, shortSummary: short)
+            } else if let started = snap.started, now.timeIntervalSince(started) > 6 {
+                q.sync { self.logPathLocked(c, label: "策略 \(strategy.name) TCP 超时时路径") }
+                let summary = q.sync { self.attemptSummaryLocked(reason: "TCP 6 秒未 ready") }
+                let short = q.sync { self.attemptShortSummaryLocked() }
+                q.sync { generation += 1; conn = nil; handshakeDone = false }
+                q.async { c.cancel() }
+                throw HandshakeAttemptFailure(
+                    error: ADBError.connectTimeout(
+                        "连接超时：\(ip):5555 无响应（策略 \(strategy.name)，已强制 WiFi，TCP 6 秒未 ready）；确认 iPhone 已连车机热点、WiFi 图标在"),
+                    retryable: true, summary: summary, shortSummary: short)
             }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
-    /// TCP 参数：开 TCP_NODELAY，减小握手小包延迟
+    /// 车机 ADB 的 TCP 参数：TCP_NODELAY + 强制 WiFi 接口、禁用蜂窝。
+    /// 领克固定地址 198.18.34.15 不在手机 WiFi 子网（192.168.15.0/24）内，
+    /// 默认路由可能把连接走蜂窝/默认路径（车机热点无外网）致数据黑洞；
+    /// 甲壳虫在安卓上会绑 WiFi 网络，iOS 这边用 requiredInterfaceType 对齐。
+    /// 只用于车机连接与扫描 probe，电视模式连接不走这里、不受影响。
     private static func tcpParameters() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
-        return NWParameters(tls: nil, tcp: tcp)
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.requiredInterfaceType = .wifi
+        params.prohibitedInterfaceTypes = [.cellular]
+        return params
+    }
+
+    private static func interfaceTypeName(_ t: NWInterface.InterfaceType) -> String {
+        switch t {
+        case .wifi: return "wifi"
+        case .cellular: return "cellular"
+        case .wiredEthernet: return "wiredEthernet"
+        case .loopback: return "loopback"
+        case .other: return "other"
+        @unknown default: return "other"
+        }
+    }
+
+    private static func endpointText(_ e: NWEndpoint?) -> String {
+        guard let e else { return "无" }
+        switch e {
+        case .hostPort(let host, let port): return "\(host):\(port.rawValue)"
+        default: return "\(e)"
+        }
+    }
+
+    /// 路径一行描述：接口类型（wifi/cellular/other）+ 本地/远端 endpoint + 状态
+    private static func pathDescription(_ path: NWPath?) -> String {
+        guard let path else { return "接口=未知（无 currentPath）" }
+        let ifaces = path.availableInterfaces
+            .map { "\(interfaceTypeName($0.type))(\($0.name))" }
+            .joined(separator: ",")
+        let status: String
+        switch path.status {
+        case .satisfied: status = "satisfied"
+        case .unsatisfied: status = "unsatisfied"
+        case .requiresConnection: status = "requiresConnection"
+        @unknown default: status = "unknown"
+        }
+        return "接口=\(ifaces.isEmpty ? "无" : ifaces) 本地=\(endpointText(path.localEndpoint))"
+            + " 远端=\(endpointText(path.remoteEndpoint)) 状态=\(status)"
+            + (path.isExpensive ? " expensive" : "")
+    }
+
+    /// 记录当前路径一行并更新 attemptPathIsWiFi（必须在 q 上调用）
+    private func logPathLocked(_ c: NWConnection?, label: String) {
+        if let path = c?.currentPath {
+            attemptPathDesc = Self.pathDescription(path)
+            attemptPathIsWiFi = path.usesInterfaceType(.wifi)
+            log("\(label)：\(attemptPathDesc)")
+        } else {
+            // 连接已取消时 currentPath 可能为空，保留最近一次已知路径不覆盖
+            log("\(label)：\(attemptPathDesc.isEmpty ? "接口=未知（无 currentPath）" : attemptPathDesc + "（最近一次已知路径）")")
+        }
     }
 
     private static func cmdName(_ cmd: UInt32) -> String {
@@ -816,6 +924,22 @@ final class CarModel: ObservableObject {
         return "\(attemptStrategyName)：\(reason)，耗时 \(String(format: "%.1f", elapsed)) 秒，"
             + "收到 \(attemptReceivedBytes) 字节，首帧 \(first)，"
             + (handshakeLocked ? "已收到 AUTH/CNXN 并锁定" : "未收到 AUTH")
+            + "，路径 \(attemptPathDesc.isEmpty ? "未知" : attemptPathDesc)"
+    }
+
+    /// 失败卡用的一行短汇总：策略名 + 耗时 + 收到字节 + 路径接口 + 结论（必须在 q 上调用）
+    private func attemptShortSummaryLocked(conclusion: String? = nil) -> String {
+        let base = attemptCNXNSentAt ?? attemptTCPReadyAt ?? attemptStartedAt
+        let elapsed = base.map { Date().timeIntervalSince($0) } ?? 0
+        let pathTag: String
+        switch attemptPathIsWiFi {
+        case .some(true): pathTag = "wifi"
+        case .some(false): pathTag = "非wifi"
+        case .none: pathTag = "路径未知"
+        }
+        let verdict = conclusion ?? (handshakeLocked ? "已收到 AUTH"
+            : (attemptReceivedBytes == 0 ? "未收到 AUTH" : "首帧 \(attemptFirstFrame)"))
+        return "\(attemptStrategyName) · \(String(format: "%.1f", elapsed))s · 收到\(attemptReceivedBytes)B · \(pathTag) · \(verdict)"
     }
 
     private func isRefused(_ e: NWError) -> Bool {
@@ -836,6 +960,7 @@ final class CarModel: ObservableObject {
                 default: self.setState(.failed(error.localizedDescription))
                 }
             }
+            self.logPathLocked(self.conn, label: "策略 \(self.attemptStrategyName) 失败时路径")
             self.log("握手尝试失败：\(self.attemptSummaryLocked(reason: error.localizedDescription))")
         }
     }
@@ -847,13 +972,12 @@ final class CarModel: ObservableObject {
             let wasWaiting = self.sentPublicKey && !self.handshakeDone
             let wasLocked = self.handshakeLocked && !self.handshakeDone
             let sentCNXN = self.attemptCNXNSentAt != nil
-            let summary = self.attemptSummaryLocked(reason: reason)
             self.streams.values.forEach { $0.closed = true }
             self.streams.removeAll()
             self.handshakeDone = false
             if wasWaiting {
                 self.failHandshakeLocked(ADBError.authRejected(
-                    "授权未通过：车机拒绝了授权或弹窗超时。重新连接，弹窗出现时在车机屏幕点允许。诊断：\(summary)"))
+                    "授权未通过：车机拒绝了授权或弹窗超时。重新连接，弹窗出现时在车机屏幕点允许。\(self.attemptShortSummaryLocked())"))
             } else if wasConnected {
                 self.handshakeLocked = false
                 self.setState(.disconnected)
@@ -861,13 +985,13 @@ final class CarModel: ObservableObject {
             } else if self.handshakeError == nil {
                 if wasLocked {
                     self.failHandshakeLocked(ADBError.disconnected(
-                        "收到 AUTH 后连接被关闭（策略 \(self.attemptStrategyName) 已锁定，不再换策略）：\(summary)"))
+                        "收到 AUTH 后连接被关闭（策略 \(self.attemptStrategyName) 已锁定，不再换策略）：\(self.attemptShortSummaryLocked())"))
                 } else if sentCNXN {
                     self.failHandshakeLocked(ADBError.disconnected(
-                        "CNXN 后被关闭（未收到 AUTH）：\(summary)。车机已永久开启 ADB 时更可能是 adbd 协议 version/banner/maxdata 兼容或过滤"))
+                        "CNXN 后被关闭（未收到 AUTH）：\(self.attemptShortSummaryLocked())"))
                 } else {
                     self.failHandshakeLocked(ADBError.disconnected(
-                        "TCP 连接在发 CNXN 前被关闭：\(summary)"))
+                        "TCP 连接在发 CNXN 前被关闭：\(self.attemptShortSummaryLocked())"))
                 }
             }
         }
@@ -885,6 +1009,7 @@ final class CarModel: ObservableObject {
             default: setState(.failed(error.localizedDescription))
             }
         }
+        logPathLocked(conn, label: "策略 \(attemptStrategyName) 失败时路径")
         log("握手尝试失败：\(attemptSummaryLocked(reason: error.localizedDescription))")
     }
 
@@ -1326,7 +1451,7 @@ final class CarModel: ObservableObject {
             }
             await MainActor.run { self.scanning = false }
             if hits.isEmpty {
-                setStatus("没扫到开放 5555 的设备（手机 \(myIP)，领克固定地址 198.18.34.15 与网段 \(base).0/24 都没响应）：确认手机连的是车机热点后重扫，或手动填 198.18.34.15 连接看握手策略诊断；热点网关如 192.168.15.1 超时不代表 ADB 没开，别的地址找不到车机")
+                setStatus("没扫到开放 5555 的设备（已强制走 WiFi 扫描，手机 \(myIP)）：确认 iPhone 已连车机热点、WiFi 图标在后重扫，或手动填 198.18.34.15 连接看路径与握手诊断；热点网关如 192.168.15.1 超时不代表 ADB 没开，别的地址找不到车机")
             } else {
                 setStatus("扫到 \(hits.count) 台开放 5555 的设备，点选连接（未验证是否为车机）")
             }

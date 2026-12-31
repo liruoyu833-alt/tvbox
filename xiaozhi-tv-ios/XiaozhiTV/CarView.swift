@@ -94,10 +94,19 @@ struct CarStatusLine: View {
     @EnvironmentObject var car: CarModel
     var body: some View {
         Group {
-            if !car.status.isEmpty {
+            // 失败原因已在状态卡里完整显示，状态行不再重复一遍占屏
+            if !car.status.isEmpty, !isFailureState {
                 Text(car.status).font(.footnote).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
+    }
+    private var isFailureState: Bool {
+        switch car.state {
+        case .failed, .portClosed, .timeout, .authRejected, .invalidAddress:
+            return true
+        default:
+            return false
         }
     }
 }
@@ -164,9 +173,9 @@ struct CarStateCard: View {
         case .invalidAddress:
             return "填车机连 WiFi 后分到的 IPv4 地址，如 192.168.1.30（带 :5555 也行，会自动去掉）。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")，车机地址应在同一网段，或先扫描。"
         case .portClosed:
-            return "地址能到达，但车机 5555 没对外监听或连接被拒。看诊断日志里三种握手策略的结果再判断是端口、协议兼容还是 adbd 过滤。"
+            return "地址能到达，但车机 5555 没对外监听或连接被拒。详情在「我的 → 诊断日志」。"
         case .timeout:
-            return "手机连车机热点时优先试领克固定地址 198.18.34.15（连接卡有快捷按钮，别的地址找不到车机；热点网关如 192.168.15.1 超时不代表 ADB 没开）。连接会自动依次试三种 CNXN 握手策略，结果看诊断日志。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")。"
+            return "连接已强制走 WiFi 接口。确认 iPhone 已连车机热点、WiFi 图标在，再点领克固定地址 198.18.34.15 连接（别的地址找不到车机）。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")。"
         case .authRejected:
             return "车机没接受这台 iPhone 的授权。重新连接，弹窗出现时在车机屏幕点允许。"
         case .connecting:
@@ -221,7 +230,7 @@ struct CarConnectCard: View {
                         .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
-                Text("手机连车机热点时，领克车机 ADB 是固定地址 198.18.34.15（可带 :5555，App 会自动剥离），优先试这个；热点网关如 192.168.15.1 超时不代表 ADB 没开。连接会自动依次试三种 CNXN 握手策略，收到 AUTH 即锁定。")
+                Text("手机连车机热点时，领克车机 ADB 是固定地址 198.18.34.15（可带 :5555，App 会自动剥离），优先试这个；连接已强制走 WiFi 接口、禁用蜂窝，会自动依次试三种 CNXN 握手策略，收到 AUTH 即锁定。")
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if !car.connectWarning.isEmpty {
