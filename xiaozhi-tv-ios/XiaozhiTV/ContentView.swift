@@ -1550,6 +1550,36 @@ struct AppsSheet: View {
                                     Image(systemName: "trash")
                                 }
                                 .buttonStyle(.borderless)
+                                // 二次确认锚定这一行的垃圾桶按钮展开，箭头指向该行，不再飘列表顶部
+                                .popover(isPresented: Binding(
+                                            get: { uninstallTarget?.package == app.package },
+                                            set: { if !$0 { uninstallTarget = nil } }),
+                                         attachmentAnchor: .point(.bottom), arrowEdge: .top) {
+                                    VStack(spacing: 14) {
+                                        Text("卸载「\(app.name)」？")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .multilineTextAlignment(.center)
+                                        HStack(spacing: 12) {
+                                            Button("取消") { uninstallTarget = nil }
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .foregroundStyle(.primary)
+                                                .frame(maxWidth: .infinity).frame(height: 44)
+                                                .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
+                                            Button("卸载") {
+                                                tv.send("223>>UNINSTALL>>\(app.package)>>\(app.name)")
+                                                uninstallTarget = nil
+                                            }
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .frame(maxWidth: .infinity).frame(height: 44)
+                                            .background(Color.red, in: Capsule(style: .continuous))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(18)
+                                    .frame(width: 270)
+                                    .presentationCompactAdaptation(.popover)
+                                }
                             }
                             .listRowBackground(NT.chipBG(scheme))
                         }
@@ -1564,16 +1594,6 @@ struct AppsSheet: View {
                     Button { tv.loadApps(); tv.send("239>>1") } label: { Image(systemName: "arrow.clockwise") }
                 }
                 ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } }
-            }
-            .confirmationDialog("卸载「\(uninstallTarget?.name ?? "")」？",
-                                isPresented: Binding(get: { uninstallTarget != nil },
-                                                     set: { if !$0 { uninstallTarget = nil } }),
-                                titleVisibility: .visible) {
-                Button("卸载", role: .destructive) {
-                    if let a = uninstallTarget { tv.send("223>>UNINSTALL>>\(a.package)>>\(a.name)") }
-                    uninstallTarget = nil
-                }
-                Button("取消", role: .cancel) { uninstallTarget = nil }
             }
             .onAppear { if tv.apps.isEmpty { tv.loadApps() }; tv.send("239>>1") }
         }
