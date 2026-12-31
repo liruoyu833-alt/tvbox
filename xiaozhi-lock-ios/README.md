@@ -150,3 +150,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 触发 1
 触发 2
 触发 3
+触发 4
