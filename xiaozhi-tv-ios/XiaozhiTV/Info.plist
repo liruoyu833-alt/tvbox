@@ -15,11 +15,11 @@
     <key>UISupportedInterfaceOrientations</key>
     <array><string>UIInterfaceOrientationPortrait</string></array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>连接同一 WiFi 下的电视进行遥控和投屏</string>
+    <string>连接同一 WiFi 下的电视进行遥控和投屏，或连接同一局域网的车机进行遥控</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>选择照片和视频投屏到电视</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
-    <string>把电视截屏保存到相册</string>
+    <string>把电视或车机截屏保存到相册</string>
     <key>ITSAppUsesNonExemptEncryption</key><false/>
     <key>NSAppTransportSecurity</key>
     <dict><key>NSAllowsArbitraryLoads</key><true/></dict>

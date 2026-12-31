@@ -293,6 +293,8 @@ enum ActiveSheet: Identifiable {
 // MARK: - 主界面（原生 TabView，iOS27 原生液态玻璃底栏）
 struct ContentView: View {
     @EnvironmentObject var tv: TVModel
+    @EnvironmentObject var car: CarModel
+    @AppStorage("deviceMode") private var deviceMode = "tv"
     @Environment(\.colorScheme) var scheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
@@ -304,17 +306,17 @@ struct ContentView: View {
     @AppStorage("bgPreset") private var presetRaw = BgPreset.black.rawValue
 
     var body: some View {
-        TabView(selection: $tab) {
-            homePage
-                .tabItem { Label("首页", systemImage: "house.fill") }.tag(0)
-            castPage
-                .tabItem { Label("影视投屏", systemImage: "play.rectangle.fill") }.tag(1)
-            remotePage
-                .tabItem { Label("遥控器", systemImage: "dot.radiowaves.left.and.right") }.tag(2)
-            myPage
-                .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }.tag(3)
+        ZStack {
+            PresetBackground()
+            VStack(spacing: 0) {
+                ModeSwitchBar()
+                if deviceMode == "car" {
+                    CarRootView()
+                } else {
+                    tvTabView
+                }
+            }
         }
-        .tint(NT.spark)
         .presetScheme()
         .sheet(item: $sheet) { s in
             switch s {
@@ -352,12 +354,29 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background: tv.appDidEnterBackground()
-            case .active: tv.appDidBecomeActive()
+            case .active:
+                tv.appDidBecomeActive()
+                car.appDidBecomeActive()
             default: break
             }
         }
         .onChange(of: tv.screenshotTick) { _, _ in sheet = .screenshot }
         .onChange(of: tv.historyTick) { _, _ in sheet = .history }
+    }
+
+    /// 电视模式四栏（v1.4 已验证路径不动）
+    private var tvTabView: some View {
+        TabView(selection: $tab) {
+            homePage
+                .tabItem { Label("首页", systemImage: "house.fill") }.tag(0)
+            castPage
+                .tabItem { Label("影视投屏", systemImage: "play.rectangle.fill") }.tag(1)
+            remotePage
+                .tabItem { Label("遥控器", systemImage: "dot.radiowaves.left.and.right") }.tag(2)
+            myPage
+                .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }.tag(3)
+        }
+        .tint(NT.spark)
     }
 
     private var importerTypes: [UTType] {
