@@ -164,9 +164,9 @@ struct CarStateCard: View {
         case .invalidAddress:
             return "填车机连 WiFi 后分到的 IPv4 地址，如 192.168.1.30（带 :5555 也行，会自动去掉）。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")，车机地址应在同一网段，或先扫描。"
         case .portClosed:
-            return "地址能到达，但车机 5555 没对外监听。应用管家显示「ADB 已连接」只是车机本机通道通；去应用管家「实验室」确认已点临时/永久开启无线 ADB 后重连。"
+            return "地址能到达，但车机 5555 没对外监听或连接被拒。看诊断日志里三种握手策略的结果再判断是端口、协议兼容还是 adbd 过滤。"
         case .timeout:
-            return "手机连车机热点时优先试领克固定地址 198.18.34.15（连接卡有快捷按钮，别的地址找不到车机；热点网关如 192.168.15.1 超时不代表 ADB 没开）。填固定地址还超时，去应用管家「实验室」确认已临时/永久开启无线 ADB 后重连。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")。"
+            return "手机连车机热点时优先试领克固定地址 198.18.34.15（连接卡有快捷按钮，别的地址找不到车机；热点网关如 192.168.15.1 超时不代表 ADB 没开）。连接会自动依次试三种 CNXN 握手策略，结果看诊断日志。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")。"
         case .authRejected:
             return "车机没接受这台 iPhone 的授权。重新连接，弹窗出现时在车机屏幕点允许。"
         case .connecting:
@@ -174,7 +174,7 @@ struct CarStateCard: View {
         case .failed(let msg):
             return msg
         case .disconnected:
-            return "先在车机应用管家开启无线 ADB，手机与车机连同一局域网（家里 WiFi 或手机热点），再扫描或填 IP 连接。首次连接要在车机屏幕点允许授权。"
+            return "手机连车机热点后点领克固定地址连接，或扫描/填 IP 连接。首次连接要在车机屏幕点允许授权。"
         }
     }
 }
@@ -221,7 +221,7 @@ struct CarConnectCard: View {
                         .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
-                Text("手机连车机热点时，领克车机 ADB 是固定地址 198.18.34.15（可带 :5555，App 会自动剥离），优先试这个；热点网关如 192.168.15.1 超时不代表 ADB 没开。填固定地址还超时，去应用管家「实验室」确认已临时开启无线 ADB 后重连。")
+                Text("手机连车机热点时，领克车机 ADB 是固定地址 198.18.34.15（可带 :5555，App 会自动剥离），优先试这个；热点网关如 192.168.15.1 超时不代表 ADB 没开。连接会自动依次试三种 CNXN 握手策略，收到 AUTH 即锁定。")
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if !car.connectWarning.isEmpty {

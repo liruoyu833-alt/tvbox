@@ -255,6 +255,42 @@ private enum ADBCmd {
     static let wrte: UInt32 = 0x45545257  // "WRTE"
 }
 
+/// CNXN 握手策略：一次点连接内按 A→B→C 依次试，收到 AUTH/CNXN 立即锁定不再切换。
+/// 领克 OSN Android 9 改版 adbd 在新版 version/空 banner 下可能直接关闭连接（实测约 3 秒、未收到 AUTH），
+/// 故先试 legacy version + features banner，再试当前写法，最后试 legacy 小包。
+private struct HandshakeStrategy {
+    let name: String
+    let version: UInt32
+    let maxData: UInt32
+    let banner: String
+    var versionText: String { String(format: "0x%08x", version) }
+    var bannerText: String { banner.replacingOccurrences(of: "\0", with: "\\0") }
+    static let ordered: [HandshakeStrategy] = [
+        HandshakeStrategy(
+            name: "A legacy-features",
+            version: 0x0100_0000,
+            maxData: 256 * 1024,
+            banner: "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,abb,abb_exec,remount_shell,sendrecv_v2\0"),
+        HandshakeStrategy(
+            name: "B current",
+            version: 0x0100_0001,
+            maxData: 256 * 1024,
+            banner: "host::\0"),
+        HandshakeStrategy(
+            name: "C legacy-small",
+            version: 0x0100_0000,
+            maxData: 4096,
+            banner: "host::\0")
+    ]
+}
+
+/// 单次握手尝试失败：retryable=true 表示还没收到 AUTH/CNXN，可自动换下一种策略
+private struct HandshakeAttemptFailure: Error {
+    let error: Error
+    let retryable: Bool
+    let summary: String
+}
+
 private final class ADBStream {
     let localId: UInt32
     var remoteId: UInt32 = 0
@@ -316,6 +352,21 @@ final class CarModel: ObservableObject {
     private var sentPublicKey = false
     private var connectingIP = ""
     private var generation = 0   // 连接代次，旧连接回调不干扰新连接
+    // 握手尝试诊断（均在 q 上读写）：策略锁定后不再自动换策略
+    private var handshakeLocked = false       // 已收到 AUTH 或 CNXN
+    private var lockedStrategyName = ""
+    private var connectCancelled = false
+    private var attemptStrategyName = ""
+    private var attemptStartedAt: Date?
+    private var attemptTCPReadyAt: Date?
+    private var attemptCNXNSentAt: Date?
+    private var attemptLockedAt: Date?
+    private var attemptPublicKeySentAt: Date?
+    private var attemptReceivedBytes = 0
+    private var attemptFrameCount = 0
+    private var attemptFirstFrame = ""
+    private var attemptLastHeaderHex = ""
+    private var attemptWaitingLogged = false
 
     private let opLock = NSLock()
     private var opChain: Task<Void, Never> = Task {}
@@ -504,11 +555,13 @@ final class CarModel: ObservableObject {
     func disconnect() {
         q.async { [weak self] in
             guard let self else { return }
+            self.connectCancelled = true
             self.generation += 1
             self.conn?.cancel(); self.conn = nil
             self.streams.values.forEach { $0.closed = true }
             self.streams.removeAll()
             self.handshakeDone = false
+            self.handshakeLocked = false
         }
         setState(.disconnected)
         setStatus("已断开车机连接")
@@ -521,7 +574,74 @@ final class CarModel: ObservableObject {
                 "车机地址格式不对：「\(rawIP)」。填车机 WiFi 的 IPv4 地址，如 192.168.1.30")
         }
         if connected, carIP == ip { return }
-        // 关旧连接
+        q.sync { connectCancelled = false }
+        let myIP = localWiFiIP() ?? ""
+        let warning = Self.targetWarning(target: ip, phoneIP: myIP)
+        DispatchQueue.main.async {
+            self.carIP = ip
+            self.phoneIP = myIP
+            self.connectWarning = warning ?? ""
+        }
+        log("ADB 连接 目标 \(ip):5555，手机 IP \(myIP.isEmpty ? "未知" : myIP)"
+            + (Self.subnetBase(myIP).map { "，网段 \($0).0/24" } ?? ""))
+        if let warning { log("连接前诊断：\(warning)") }
+        // 预生成密钥，失败早暴露
+        _ = try ADBKey.privateKey()
+
+        // 一次点连接内依次试三种 CNXN 策略；收到 AUTH/CNXN 立即锁定，不再切换。
+        // 车机已永久开启 ADB 时，CNXN 后关闭更可能是 version/banner/maxdata 兼容或 adbd 过滤，
+        // 不把「未开启无线 ADB」当首要原因，结论以每种策略的诊断结果为准。
+        var results: [String] = []
+        for (index, strategy) in HandshakeStrategy.ordered.enumerated() {
+            if q.sync(execute: { connectCancelled }) {
+                setState(.disconnected)
+                throw ADBError.disconnected("已取消连接车机")
+            }
+            setState(.connecting)
+            setStatus("连接车机 \(ip):5555，握手策略 \(strategy.name)（\(index + 1)/\(HandshakeStrategy.ordered.count)）…")
+            do {
+                try await connectAttempt(ip: ip, strategy: strategy)
+                let locked = q.sync { lockedStrategyName }
+                UserDefaults.standard.set(ip, forKey: "carLastIP")
+                DispatchQueue.main.async { self.connectWarning = "" }
+                setState(.connected)
+                setStatus("已连接车机 \(ip)（ADB 授权通过，握手策略 \(locked.isEmpty ? strategy.name : locked)）")
+                return
+            } catch let failure as HandshakeAttemptFailure {
+                results.append(failure.summary)
+                log("握手策略 \(strategy.name) 结果：\(failure.summary)")
+                if !failure.retryable {
+                    // 已收到 AUTH/CNXN 并锁定，或等待授权超时/被拒：不再换策略
+                    let prior = results.dropLast().isEmpty ? ""
+                        : "此前尝试：\(results.dropLast().joined(separator: "；"))。"
+                    let message = "\(failure.error.localizedDescription) \(prior)诊断：\(failure.summary)"
+                    if let adbError = failure.error as? ADBError,
+                       case .authRejected = adbError {
+                        setState(.authRejected)
+                        throw ADBError.authRejected(message)
+                    }
+                    if q.sync(execute: { connectCancelled }) {
+                        setState(.disconnected)
+                        throw ADBError.disconnected("已取消连接车机")
+                    }
+                    setState(.failed(message))
+                    throw ADBError.disconnected(message)
+                }
+                if index + 1 < HandshakeStrategy.ordered.count {
+                    log("策略 \(strategy.name) 未收到 AUTH/CNXN，自动换下一种策略")
+                }
+            }
+        }
+        let message = "三种握手策略都没收到 AUTH：\(results.joined(separator: "；"))。"
+            + "TCP 能连上但 CNXN 后被关闭（未收到 AUTH），更可能是车机 adbd 对协议 version/banner/maxdata 的兼容或过滤问题；"
+            + "把诊断日志发来可看每种策略的耗时、收到字节与首帧。"
+        setState(.failed(message))
+        throw ADBError.disconnected(message)
+    }
+
+    /// 单次握手尝试：未收到 AUTH/CNXN 前被关闭/无响应可重试下一种策略；
+    /// 已发公钥等待授权时给足 75 秒，不被策略超时误杀。
+    private func connectAttempt(ip: String, strategy: HandshakeStrategy) async throws {
         let gen: Int = q.sync {
             generation += 1
             conn?.cancel(); conn = nil
@@ -530,50 +650,57 @@ final class CarModel: ObservableObject {
             recvBuffer.removeAll()
             handshakeDone = false
             handshakeError = nil
+            handshakeLocked = false
+            lockedStrategyName = ""
             sentSignature = false
             sentPublicKey = false
             connectingIP = ip
+            attemptStrategyName = strategy.name
+            attemptStartedAt = Date()
+            attemptTCPReadyAt = nil
+            attemptCNXNSentAt = nil
+            attemptLockedAt = nil
+            attemptPublicKeySentAt = nil
+            attemptReceivedBytes = 0
+            attemptFrameCount = 0
+            attemptFirstFrame = ""
+            attemptLastHeaderHex = ""
+            attemptWaitingLogged = false
             return generation
         }
-        let myIP = localWiFiIP() ?? ""
-        let warning = Self.targetWarning(target: ip, phoneIP: myIP)
-        DispatchQueue.main.async {
-            self.carIP = ip
-            self.phoneIP = myIP
-            self.connectWarning = warning ?? ""
-        }
-        setState(.connecting)
-        setStatus("连接车机 \(ip):5555 …（手机 \(myIP.isEmpty ? "IP 未知" : myIP)，同一局域网）")
-        log("ADB 连接 目标 \(ip):5555，手机 IP \(myIP.isEmpty ? "未知" : myIP)"
-            + (Self.subnetBase(myIP).map { "，网段 \($0).0/24" } ?? ""))
-        if let warning { log("连接前诊断：\(warning)") }
-        // 预生成密钥，失败早暴露
-        _ = try ADBKey.privateKey()
+        log("握手尝试 \(strategy.name)：version=\(strategy.versionText) maxdata=\(strategy.maxData) banner=\(strategy.bannerText)")
 
         let c = NWConnection(host: NWEndpoint.Host(ip),
-                             port: NWEndpoint.Port(rawValue: 5555)!, using: .tcp)
+                             port: NWEndpoint.Port(rawValue: 5555)!,
+                             using: Self.tcpParameters())
         q.sync { conn = c }
         c.stateUpdateHandler = { [weak self] st in
             guard let self, self.generation == gen else { return }  // 回调在 q 上，不能 q.sync
             switch st {
             case .ready:
-                self.log("TCP 已连上 5555，发 CNXN 握手")
-                self.sendFrame(cmd: ADBCmd.cnxn, arg0: 0x01000001, arg1: 256 * 1024,
-                               payload: Data("host::\0".utf8))
+                let now = Date()
+                self.attemptTCPReadyAt = now
+                self.attemptCNXNSentAt = now
+                let elapsed = self.attemptStartedAt.map { now.timeIntervalSince($0) } ?? 0
+                self.log("策略 \(strategy.name)：TCP ready（\(String(format: "%.1f", elapsed)) 秒），发 CNXN version=\(strategy.versionText) maxdata=\(strategy.maxData) banner=\(strategy.bannerText)")
+                self.sendFrame(cmd: ADBCmd.cnxn, arg0: strategy.version, arg1: strategy.maxData,
+                               payload: Data(strategy.banner.utf8))
                 self.receiveLoop(c, gen: gen)
             case .waiting(let e):
                 if self.isRefused(e) {
                     self.failHandshake(ADBError.portClosed(
-                        "连接被拒：\(ip):5555 没人监听。地址能到达但无线 ADB 没对外开放；去应用管家「实验室」确认已点临时/永久开启无线 ADB（只显示 ADB 已连接不够），再重连"))
-                } else {
-                    self.log("连接等待中：\(e.localizedDescription)")
+                        "连接被拒：\(ip):5555 没人监听（策略 \(strategy.name)）"))
+                } else if !self.attemptWaitingLogged {
+                    self.attemptWaitingLogged = true
+                    self.log("策略 \(strategy.name)：连接等待中：\(e.localizedDescription)")
                 }
             case .failed(let e):
                 if self.isRefused(e) {
                     self.failHandshake(ADBError.portClosed(
-                        "连接被拒：\(ip):5555 没人监听。去应用管家「实验室」确认已点临时/永久开启无线 ADB（只显示 ADB 已连接不够），再重连"))
+                        "连接被拒：\(ip):5555 没人监听（策略 \(strategy.name)）"))
                 } else {
-                    self.failHandshake(ADBError.disconnected("连接失败：\(e.localizedDescription)"))
+                    self.failHandshake(ADBError.disconnected(
+                        "连接失败（策略 \(strategy.name)）：\(e.localizedDescription)"))
                 }
             case .cancelled:
                 break
@@ -583,35 +710,110 @@ final class CarModel: ObservableObject {
         }
         c.start(queue: q)
 
-        // 等握手：普通阶段 12 秒；进入等待授权后放宽到 75 秒给车机点确认
-        let start = Date()
-        var authStart: Date?
         while true {
-            let (done, err, waiting) = q.sync { (handshakeDone, handshakeError, sentPublicKey) }
-            if done { break }
-            if let err {
-                q.async { c.cancel() }
-                throw err
+            let snap = q.sync {
+                (done: handshakeDone, err: handshakeError, locked: handshakeLocked,
+                 waiting: sentPublicKey, cancelled: connectCancelled,
+                 started: attemptStartedAt, cnxnSent: attemptCNXNSentAt,
+                 lockedAt: attemptLockedAt, publicAt: attemptPublicKeySentAt)
             }
-            if waiting, authStart == nil { authStart = Date() }
-            let limit: TimeInterval = waiting ? 75 : 12
-            let base = waiting ? (authStart ?? start) : start
-            if Date().timeIntervalSince(base) > limit {
+            if snap.done { return }
+            if snap.cancelled {
                 q.async { c.cancel() }
-                if waiting {
+                let summary = q.sync { self.attemptSummaryLocked(reason: "用户取消") }
+                throw HandshakeAttemptFailure(
+                    error: ADBError.disconnected("已取消连接车机"),
+                    retryable: false, summary: summary)
+            }
+            if let err = snap.err {
+                q.async { c.cancel() }
+                let summary = q.sync { self.attemptSummaryLocked(reason: err.localizedDescription) }
+                throw HandshakeAttemptFailure(
+                    error: err,
+                    retryable: !snap.locked && !snap.waiting,
+                    summary: summary)
+            }
+            let now = Date()
+            if snap.waiting {
+                // 已发公钥等车机屏幕授权：给足 75 秒
+                let base = snap.publicAt ?? snap.lockedAt ?? snap.started ?? now
+                if now.timeIntervalSince(base) > 75 {
+                    q.sync { generation += 1; conn = nil }
+                    q.async { c.cancel() }
                     setState(.authRejected)
-                    throw ADBError.authRejected("等待车机授权超时：车机屏幕没点允许，或授权弹窗没出现。重新连接再试，连接时盯着车机屏幕")
+                    let summary = q.sync { self.attemptSummaryLocked(reason: "等待车机授权超时") }
+                    throw HandshakeAttemptFailure(
+                        error: ADBError.authRejected(
+                            "等待车机授权超时：车机屏幕没点允许，或授权弹窗没出现。重新连接再试，连接时盯着车机屏幕"),
+                        retryable: false, summary: summary)
                 }
-                setState(.timeout)
-                throw ADBError.connectTimeout(
-                    "连接超时：\(ip):5555 无响应。手机连车机热点时优先试领克固定地址 198.18.34.15（别的地址找不到车机，热点网关如 192.168.15.1 超时不代表 ADB 没开）；填 198.18.34.15 还超时，去车机应用管家「实验室」确认已临时/永久开启无线 ADB 后重连。手机 IP \(myIP.isEmpty ? "未知" : myIP)")
+            } else if snap.locked {
+                // 已收到 AUTH 并锁定策略：等签名后续/公钥阶段，15 秒无后续判失败且不换策略
+                let base = snap.lockedAt ?? snap.started ?? now
+                if now.timeIntervalSince(base) > 15 {
+                    q.sync { generation += 1; conn = nil }
+                    q.async { c.cancel() }
+                    let summary = q.sync { self.attemptSummaryLocked(reason: "收到 AUTH 后 15 秒无后续") }
+                    throw HandshakeAttemptFailure(
+                        error: ADBError.disconnected(
+                            "收到 AUTH 后车机 15 秒无后续（策略 \(strategy.name) 已锁定，不再换策略）"),
+                        retryable: false, summary: summary)
+                }
+            } else if let cnxnSent = snap.cnxnSent {
+                // CNXN 后约 4 秒还没 AUTH/CNXN：换下一种策略
+                if now.timeIntervalSince(cnxnSent) > 4 {
+                    let summary = q.sync { self.attemptSummaryLocked(reason: "CNXN 后 4 秒无响应，未收到 AUTH") }
+                    q.sync { generation += 1; conn = nil; handshakeDone = false }
+                    q.async { c.cancel() }
+                    throw HandshakeAttemptFailure(
+                        error: ADBError.connectTimeout(
+                            "CNXN 后 4 秒无响应，未收到 AUTH（策略 \(strategy.name)）"),
+                        retryable: true, summary: summary)
+                }
+            } else if let started = snap.started, now.timeIntervalSince(started) > 6 {
+                let summary = q.sync { self.attemptSummaryLocked(reason: "TCP 6 秒未 ready") }
+                q.sync { generation += 1; conn = nil; handshakeDone = false }
+                q.async { c.cancel() }
+                throw HandshakeAttemptFailure(
+                    error: ADBError.connectTimeout(
+                        "连接超时：\(ip):5555 无响应（策略 \(strategy.name)，TCP 6 秒未 ready）"),
+                    retryable: true, summary: summary)
             }
-            try await Task.sleep(nanoseconds: 80_000_000)
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
-        UserDefaults.standard.set(ip, forKey: "carLastIP")
-        DispatchQueue.main.async { self.connectWarning = "" }
-        setState(.connected)
-        setStatus("已连接车机 \(ip)（ADB 授权通过）")
+    }
+
+    /// TCP 参数：开 TCP_NODELAY，减小握手小包延迟
+    private static func tcpParameters() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        return NWParameters(tls: nil, tcp: tcp)
+    }
+
+    private static func cmdName(_ cmd: UInt32) -> String {
+        switch cmd {
+        case ADBCmd.cnxn: return "CNXN"
+        case ADBCmd.auth: return "AUTH"
+        case ADBCmd.open: return "OPEN"
+        case ADBCmd.okay: return "OKAY"
+        case ADBCmd.clse: return "CLSE"
+        case ADBCmd.wrte: return "WRTE"
+        default: return "未知(0x\(String(cmd, radix: 16)))"
+        }
+    }
+
+    private static func hexPrefix(_ data: Data, _ count: Int) -> String {
+        data.prefix(count).map { String(format: "%02x", $0) }.joined(separator: " ")
+    }
+
+    /// 当前尝试的一行诊断汇总（必须在 q 上调用）
+    private func attemptSummaryLocked(reason: String) -> String {
+        let base = attemptCNXNSentAt ?? attemptTCPReadyAt ?? attemptStartedAt
+        let elapsed = base.map { Date().timeIntervalSince($0) } ?? 0
+        let first = attemptFirstFrame.isEmpty ? "无" : attemptFirstFrame
+        return "\(attemptStrategyName)：\(reason)，耗时 \(String(format: "%.1f", elapsed)) 秒，"
+            + "收到 \(attemptReceivedBytes) 字节，首帧 \(first)，"
+            + (handshakeLocked ? "已收到 AUTH/CNXN 并锁定" : "未收到 AUTH")
     }
 
     private func isRefused(_ e: NWError) -> Bool {
@@ -632,7 +834,7 @@ final class CarModel: ObservableObject {
                 default: self.setState(.failed(error.localizedDescription))
                 }
             }
-            self.log("握手失败：\(error.localizedDescription)")
+            self.log("握手尝试失败：\(self.attemptSummaryLocked(reason: error.localizedDescription))")
         }
     }
 
@@ -641,17 +843,30 @@ final class CarModel: ObservableObject {
             guard let self else { return }
             let wasConnected = self.handshakeDone
             let wasWaiting = self.sentPublicKey && !self.handshakeDone
+            let wasLocked = self.handshakeLocked && !self.handshakeDone
+            let sentCNXN = self.attemptCNXNSentAt != nil
+            let summary = self.attemptSummaryLocked(reason: reason)
             self.streams.values.forEach { $0.closed = true }
             self.streams.removeAll()
             self.handshakeDone = false
             if wasWaiting {
                 self.failHandshakeLocked(ADBError.authRejected(
-                    "授权未通过：车机拒绝了授权或弹窗超时。重新连接，弹窗出现时在车机屏幕点允许"))
+                    "授权未通过：车机拒绝了授权或弹窗超时。重新连接，弹窗出现时在车机屏幕点允许。诊断：\(summary)"))
             } else if wasConnected {
+                self.handshakeLocked = false
                 self.setState(.disconnected)
                 self.setStatus("车机连接已断开（\(reason)），点连接可重连")
             } else if self.handshakeError == nil {
-                self.failHandshakeLocked(ADBError.disconnected("连接中断：\(reason)"))
+                if wasLocked {
+                    self.failHandshakeLocked(ADBError.disconnected(
+                        "收到 AUTH 后连接被关闭（策略 \(self.attemptStrategyName) 已锁定，不再换策略）：\(summary)"))
+                } else if sentCNXN {
+                    self.failHandshakeLocked(ADBError.disconnected(
+                        "CNXN 后被关闭（未收到 AUTH）：\(summary)。车机已永久开启 ADB 时更可能是 adbd 协议 version/banner/maxdata 兼容或过滤"))
+                } else {
+                    self.failHandshakeLocked(ADBError.disconnected(
+                        "TCP 连接在发 CNXN 前被关闭：\(summary)"))
+                }
             }
         }
     }
@@ -668,7 +883,7 @@ final class CarModel: ObservableObject {
             default: setState(.failed(error.localizedDescription))
             }
         }
-        log("握手失败：\(error.localizedDescription)")
+        log("握手尝试失败：\(attemptSummaryLocked(reason: error.localizedDescription))")
     }
 
     // MARK: 帧收发
@@ -682,8 +897,18 @@ final class CarModel: ObservableObject {
         for b in payload { checksum &+= UInt32(b) }
         le32(cmd); le32(arg0); le32(arg1); le32(UInt32(payload.count)); le32(checksum); le32(cmd ^ 0xffff_ffff)
         frame.append(payload)
+        let cmdLabel = Self.cmdName(cmd)
+        let payloadCount = payload.count
         q.async { [weak self] in
-            self?.conn?.send(content: frame, completion: .contentProcessed { _ in })
+            guard let self, let conn = self.conn else {
+                self?.log("发送 \(cmdLabel) 失败：连接已不存在（payload \(payloadCount) 字节）")
+                return
+            }
+            conn.send(content: frame, completion: .contentProcessed { [weak self] error in
+                if let error {
+                    self?.log("发送 \(cmdLabel) 失败：\(error.localizedDescription)（payload \(payloadCount) 字节）")
+                }
+            })
         }
     }
 
@@ -693,6 +918,7 @@ final class CarModel: ObservableObject {
             // 回调在 q 上
             guard self.generation == gen else { return }
             if let data, !data.isEmpty {
+                self.attemptReceivedBytes += data.count
                 self.recvBuffer.append(data)
                 self.parseFrames()
             }
@@ -701,6 +927,7 @@ final class CarModel: ObservableObject {
                 return
             }
             if isComplete {
+                self.log("连接被车机关闭：\(self.attemptSummaryLocked(reason: "车机关闭了连接"))")
                 self.connectionLost("车机关闭了连接")
                 return
             }
@@ -716,10 +943,17 @@ final class CarModel: ObservableObject {
                 return UInt32(recvBuffer[i]) | UInt32(recvBuffer[i + 1]) << 8
                     | UInt32(recvBuffer[i + 2]) << 16 | UInt32(recvBuffer[i + 3]) << 24
             }
+            let header = recvBuffer.subdata(
+                in: recvBuffer.startIndex..<(recvBuffer.startIndex + 24))
+            attemptLastHeaderHex = Self.hexPrefix(header, 24)
             let cmd = u32(0), arg0 = u32(4), arg1 = u32(8)
             let len = Int(u32(12)), checksum = u32(16), magic = u32(20)
             guard magic == (cmd ^ 0xffff_ffff), len >= 0, len <= 16 * 1024 * 1024 else {
-                log("ADB 帧头异常，断开连接")
+                if attemptFirstFrame.isEmpty {
+                    attemptFirstFrame = "未知帧头"
+                }
+                log("ADB 帧头异常（策略 \(attemptStrategyName)，收到 \(attemptReceivedBytes) 字节），"
+                    + "前 24 字节 hex：\(attemptLastHeaderHex)，断开连接")
                 conn?.cancel()
                 connectionLost("协议帧异常")
                 return
@@ -730,10 +964,19 @@ final class CarModel: ObservableObject {
             var sum: UInt32 = 0
             for b in payload { sum &+= UInt32(b) }
             guard sum == checksum else {
-                log("ADB 帧校验失败，断开连接")
+                if attemptFirstFrame.isEmpty {
+                    attemptFirstFrame = Self.cmdName(cmd)
+                }
+                log("ADB 帧校验失败（策略 \(attemptStrategyName)，命令 \(Self.cmdName(cmd))，"
+                    + "收到 \(attemptReceivedBytes) 字节），帧头 hex：\(attemptLastHeaderHex)，断开连接")
                 conn?.cancel()
                 connectionLost("协议校验失败")
                 return
+            }
+            attemptFrameCount += 1
+            if attemptFirstFrame.isEmpty {
+                attemptFirstFrame = Self.cmdName(cmd)
+                log("策略 \(attemptStrategyName)：首帧 \(attemptFirstFrame) arg0=\(arg0) arg1=\(arg1) payload=\(payload.count) 字节，累计收到 \(attemptReceivedBytes) 字节")
             }
             handleFrame(cmd: cmd, arg0: arg0, arg1: arg1, payload: payload)
         }
@@ -743,11 +986,23 @@ final class CarModel: ObservableObject {
         // 在 q 上调用
         switch cmd {
         case ADBCmd.cnxn:
+            if !handshakeLocked {
+                handshakeLocked = true
+                lockedStrategyName = attemptStrategyName
+                attemptLockedAt = Date()
+                log("策略 \(attemptStrategyName) 收到 CNXN，已锁定该策略")
+            }
             serverMaxPayload = max(4096, min(Int(arg1), 256 * 1024))
             let banner = String(data: payload, encoding: .utf8) ?? ""
-            log("CNXN 握手成功，车机 banner：\(banner.prefix(120))，maxPayload=\(serverMaxPayload)")
+            log("CNXN 握手成功（策略 \(attemptStrategyName)），车机 banner：\(banner.prefix(120))，maxPayload=\(serverMaxPayload)")
             handshakeDone = true
         case ADBCmd.auth:
+            if !handshakeLocked {
+                handshakeLocked = true
+                lockedStrategyName = attemptStrategyName
+                attemptLockedAt = Date()
+                log("策略 \(attemptStrategyName) 收到 AUTH，已锁定该策略，不再切换")
+            }
             guard arg0 == 1 else {
                 log("收到未知 AUTH 类型 \(arg0)")
                 return
@@ -764,6 +1019,7 @@ final class CarModel: ObservableObject {
                 }
             } else if !sentPublicKey {
                 sentPublicKey = true
+                attemptPublicKeySentAt = Date()
                 do {
                     let pub = try ADBKey.publicKeyPayload()
                     log("签名未被认识，发送公钥，等待车机屏幕授权弹窗")
@@ -798,10 +1054,13 @@ final class CarModel: ObservableObject {
                 s.closed = true
                 streams.removeValue(forKey: arg1)
             } else if !handshakeDone {
-                failHandshakeLocked(ADBError.disconnected("车机在握手阶段关闭了连接"))
+                failHandshakeLocked(ADBError.disconnected(
+                    handshakeLocked
+                        ? "收到 AUTH 后车机发 CLSE 关闭握手（策略 \(attemptStrategyName) 已锁定）"
+                        : "CNXN 后被关闭（未收到 AUTH，车机发 CLSE，策略 \(attemptStrategyName)）"))
             }
         default:
-            log("收到未知 ADB 命令 0x\(String(cmd, radix: 16))")
+            log("收到未知 ADB 命令 0x\(String(cmd, radix: 16))（策略 \(attemptStrategyName)），帧头 hex：\(attemptLastHeaderHex)")
         }
     }
 
@@ -1065,7 +1324,7 @@ final class CarModel: ObservableObject {
             }
             await MainActor.run { self.scanning = false }
             if hits.isEmpty {
-                setStatus("没扫到开放 5555 的设备（手机 \(myIP)，领克固定地址 198.18.34.15 与网段 \(base).0/24 都没响应）：多半无线 ADB 没对外开放——去应用管家「实验室」确认已点临时/永久开启（只显示「ADB 已连接」不够），确认手机连的是车机热点后重扫，或手动填 198.18.34.15 连接；热点网关如 192.168.15.1 超时不代表 ADB 没开，别的地址找不到车机")
+                setStatus("没扫到开放 5555 的设备（手机 \(myIP)，领克固定地址 198.18.34.15 与网段 \(base).0/24 都没响应）：确认手机连的是车机热点后重扫，或手动填 198.18.34.15 连接看握手策略诊断；热点网关如 192.168.15.1 超时不代表 ADB 没开，别的地址找不到车机")
             } else {
                 setStatus("扫到 \(hits.count) 台开放 5555 的设备，点选连接（未验证是否为车机）")
             }
@@ -1075,7 +1334,8 @@ final class CarModel: ObservableObject {
     private static func probe5555(_ ip: String) async -> Bool {
         await withCheckedContinuation { cont in
             let c = NWConnection(host: NWEndpoint.Host(ip),
-                                 port: NWEndpoint.Port(rawValue: 5555)!, using: .tcp)
+                                 port: NWEndpoint.Port(rawValue: 5555)!,
+                                 using: tcpParameters())
             let lock = NSLock()
             var done = false
             func finish(_ ok: Bool) {
