@@ -1,0 +1,23 @@
+name: Build XiaozhiTV IPA-3
+on:
+  push:
+    paths: ['xiaozhi-tv-ios/**', '.github/workflows/build-xiaozhi-tv-3.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore icon
+        run: base64 -D -i xiaozhi-tv-ios/icon.b64 -o xiaozhi-tv-ios/XiaozhiTV/Assets.xcassets/AppIcon.appiconset/icon1024.png
+      - name: Build unsigned
+        run: bash xiaozhi-tv-ios/build.sh
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/XiaozhiTV.app Payload/
+          zip -qr XiaozhiTV-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XiaozhiTV-unsigned-ipa
+          path: XiaozhiTV-unsigned.ipa
