@@ -166,7 +166,7 @@ struct CarStateCard: View {
         case .portClosed:
             return "地址能到达，但车机 5555 没对外监听。应用管家显示「ADB 已连接」只是车机本机通道通；去应用管家「实验室」确认已点临时/永久开启无线 ADB 后重连。"
         case .timeout:
-            return "若填的是车机热点网关（如 192.168.15.1）还超时，地址多半没错，是无线 ADB 未对外开放或 adbd 没监听热点接口 5555：去应用管家「实验室」临时/永久开启无线 ADB 后重连或扫描。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")；网关地址看 iPhone 设置→无线局域网→当前热点里的「路由器」（不要填 198.18 开头地址），扫描会优先探网关 .1。"
+            return "手机连车机热点时优先试领克固定地址 198.18.34.15（连接卡有快捷按钮，别的地址找不到车机；热点网关如 192.168.15.1 超时不代表 ADB 没开）。填固定地址还超时，去应用管家「实验室」确认已临时/永久开启无线 ADB 后重连。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")。"
         case .authRejected:
             return "车机没接受这台 iPhone 的授权。重新连接，弹窗出现时在车机屏幕点允许。"
         case .connecting:
@@ -188,7 +188,7 @@ struct CarConnectCard: View {
         NoctraCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
-                    TextField("车机 IP，如 192.168.1.30", text: $manualIP)
+                    TextField("车机 IP，如 198.18.34.15", text: $manualIP)
                         .padding(.horizontal, 14).frame(height: 48)
                         .background(NT.insetBG(scheme),
                                     in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -208,10 +208,20 @@ struct CarConnectCard: View {
                 }
                 Text(car.phoneIP.isEmpty
                      ? "手机 WiFi IP：未知（确认连着 WiFi 并允许本地网络）"
-                     : "手机 IP \(car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : " · 网段 \(car.phoneSubnet)")，车机地址应在同一网段")
+                     : "手机 IP \(car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : " · 网段 \(car.phoneSubnet)")")
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("手机连车机热点时，车机是网关：车机 IP 看 iPhone 设置→无线局域网→当前热点里的「路由器」地址（你这台是 192.168.15.1 这种 .1 地址）。填网关还超时，说明无线 ADB 没对外开放或没监听热点接口，去应用管家「实验室」临时开启无线 ADB 后重连/扫描。")
+                Button {
+                    manualIP = "198.18.34.15"
+                    car.connect(ip: "198.18.34.15")
+                } label: {
+                    Label("领克车机 198.18.34.15（连车机热点时点这个）", systemImage: "car.fill")
+                        .font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
+                        .padding(.horizontal, 18).frame(height: 46)
+                        .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                Text("手机连车机热点时，领克车机 ADB 是固定地址 198.18.34.15（可带 :5555，App 会自动剥离），优先试这个；热点网关如 192.168.15.1 超时不代表 ADB 没开。填固定地址还超时，去应用管家「实验室」确认已临时开启无线 ADB 后重连。")
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if !car.connectWarning.isEmpty {

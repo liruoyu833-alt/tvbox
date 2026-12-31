@@ -410,13 +410,15 @@ final class CarModel: ObservableObject {
         return false
     }
 
-    /// 连接前诊断警告（不硬拦截）：保留网段/回环/链路本地/跨网段都明说
+    /// 连接前诊断警告（不硬拦截）：回环/链路本地/跨网段明说；198.18.x.x 是领克固定 ADB 地址不警告
     static func targetWarning(target: String, phoneIP: String) -> String? {
         guard let o = octets(target) else { return nil }
         let phoneDesc = phoneIP.isEmpty ? "手机 WiFi IP 没拿到"
             : "手机 \(phoneIP)（\(subnetBase(phoneIP) ?? "?").0/24）"
         if o[0] == 198, o[1] == 18 || o[1] == 19 {
-            return "\(target) 是 198.18.0.0/15 保留网段，多为车内以太网地址，不是车机在当前网络里的地址，手机大概率连不上。\(phoneDesc)；若手机连的是车机热点，车机就是网关，去 iPhone 设置→无线局域网→当前热点，里面的「路由器」地址就是车机 IP，填那个（不要填 \(target)）；若手机车机连同一家里 WiFi，改填车机 WiFi 的 192.168 / 172.20 / 10 开头地址。也可以先点扫描，扫描会优先探网关 .1。仍可点连接尝试。"
+            // 领克车机 ADB 固定内网地址（教程：连车机热点后填 198.18.34.15:5555，
+            // 别的地址找不到车机），与手机网段不同是正常的，不警告
+            return nil
         }
         if o[0] == 127 {
             return "\(target) 是回环地址（127.0.0.0/8），指的是设备自己，不是车机在局域网里的地址。\(phoneDesc)；请改填车机 WiFi 地址，或先点扫描。"
@@ -429,7 +431,7 @@ final class CarModel: ObservableObject {
         }
         if let phoneBase = subnetBase(phoneIP), let targetBase = subnetBase(target),
            phoneBase != targetBase {
-            return "目标 \(target) 与\(phoneDesc)不在同一 /24 网段，可能不是同一 WiFi，或中间隔了路由器网段。若手机连的是车机热点，车机是网关，填 iPhone 设置→无线局域网→当前热点里的「路由器」地址；否则确认手机与车机连同一个 WiFi 后再连。仍可点连接尝试。"
+            return "目标 \(target) 与\(phoneDesc)不在同一 /24 网段，可能不是同一 WiFi。若手机连的是车机热点，优先试领克固定地址 198.18.34.15（连接卡有快捷填入），热点网关如 192.168.15.1 超时不代表 ADB 没开；否则确认手机与车机连同一个 WiFi 后再连。仍可点连接尝试。"
         }
         if phoneIP.isEmpty {
             return "没拿到手机 WiFi IP，确认手机连着家里 WiFi 或开着热点、且已允许本地网络权限。目标 \(target)，仍可点连接尝试。"
@@ -602,7 +604,7 @@ final class CarModel: ObservableObject {
                 }
                 setState(.timeout)
                 throw ADBError.connectTimeout(
-                    "连接超时：\(ip):5555 无响应。若填的是车机热点网关（如 192.168.15.1，iPhone 设置→无线局域网→当前热点里的「路由器」地址），地址多半没错，问题在无线 ADB 未对外开放、或 adbd 没监听热点接口的 5555：去车机应用管家「实验室」临时/永久开启无线 ADB 后，回来重连或先扫描（优先探网关 .1）。手机 IP \(myIP.isEmpty ? "未知" : myIP)")
+                    "连接超时：\(ip):5555 无响应。手机连车机热点时优先试领克固定地址 198.18.34.15（别的地址找不到车机，热点网关如 192.168.15.1 超时不代表 ADB 没开）；填 198.18.34.15 还超时，去车机应用管家「实验室」确认已临时/永久开启无线 ADB 后重连。手机 IP \(myIP.isEmpty ? "未知" : myIP)")
             }
             try await Task.sleep(nanoseconds: 80_000_000)
         }
@@ -1017,16 +1019,24 @@ final class CarModel: ObservableObject {
             self.found = []
             self.phoneIP = myIP
         }
-        setStatus("手机 IP \(myIP)，扫描 \(base).0/24 的 5555 端口（先探网关 \(base).1）…")
-        log("扫描开始：手机 IP \(myIP)，网段 \(base).0/24，先探网关 \(base).1")
+        setStatus("手机 IP \(myIP)，先探领克固定地址 198.18.34.15，再扫 \(base).0/24（网关 \(base).1 优先）…")
+        log("扫描开始：手机 IP \(myIP)，先探 198.18.34.15，再扫网段 \(base).0/24")
         Task {
             var hits: [String] = []
-            // 手机连车机热点时车机就是网关，先单独探 .1，命中立刻显示
+            // 领克车机 ADB 固定内网地址，手机连车机热点时优先探它
+            if await Self.probe5555("198.18.34.15") {
+                hits.append("198.18.34.15")
+                await MainActor.run { self.found = [FoundCar(ip: "198.18.34.15")] }
+                self.setStatus("领克固定地址 198.18.34.15 的 5555 开放，点选连接；继续扫其余地址…")
+                self.log("扫描命中领克固定地址 198.18.34.15:5555")
+            }
+            // 再探网关 .1，命中立刻显示
             let gateway = "\(base).1"
             if gateway != myIP, await Self.probe5555(gateway) {
                 hits.append(gateway)
-                await MainActor.run { self.found = [FoundCar(ip: gateway)] }
-                self.setStatus("网关 \(gateway) 的 5555 开放（手机连车机热点时这就是车机），点选连接；继续扫其余地址…")
+                let soFar = hits
+                await MainActor.run { self.found = soFar.map { FoundCar(ip: $0) } }
+                self.setStatus("网关 \(gateway) 的 5555 开放，点选连接；继续扫其余地址…")
                 self.log("扫描命中网关 \(gateway):5555")
             }
             let ips = (2...254).map { "\(base).\($0)" }.filter { $0 != myIP }
@@ -1041,8 +1051,10 @@ final class CarModel: ObservableObject {
                     return r
                 }
                 hits.append(contentsOf: batchHits)
-                // 网关 .1 排最前，其余按末段数字
+                // 领克固定地址最前，其次网关 .1，其余按末段数字
                 let sorted = hits.sorted {
+                    if $0 == "198.18.34.15" { return true }
+                    if $1 == "198.18.34.15" { return false }
                     let a = Int($0.split(separator: ".").last ?? "0") ?? 0
                     let b = Int($1.split(separator: ".").last ?? "0") ?? 0
                     if a == 1 { return true }
@@ -1053,7 +1065,7 @@ final class CarModel: ObservableObject {
             }
             await MainActor.run { self.scanning = false }
             if hits.isEmpty {
-                setStatus("没扫到开放 5555 的设备（手机 \(myIP)，网段 \(base).0/24，网关 \(base).1 也没响应）：两种可能——无线 ADB 没对外开放（去应用管家「实验室」确认已点临时/永久开启，只显示「ADB 已连接」不够），或 adbd 只监听车机 WiFi 接口、没监听热点接口（手机连车机热点时会出现）。先去实验室临时开启无线 ADB，再回来重扫或手动填网关地址连接（车机热点网关如 192.168.15.1，即 iPhone 无线局域网当前热点的「路由器」地址）；仍不行可改让手机与车机连同一家里 WiFi 再扫")
+                setStatus("没扫到开放 5555 的设备（手机 \(myIP)，领克固定地址 198.18.34.15 与网段 \(base).0/24 都没响应）：多半无线 ADB 没对外开放——去应用管家「实验室」确认已点临时/永久开启（只显示「ADB 已连接」不够），确认手机连的是车机热点后重扫，或手动填 198.18.34.15 连接；热点网关如 192.168.15.1 超时不代表 ADB 没开，别的地址找不到车机")
             } else {
                 setStatus("扫到 \(hits.count) 台开放 5555 的设备，点选连接（未验证是否为车机）")
             }
