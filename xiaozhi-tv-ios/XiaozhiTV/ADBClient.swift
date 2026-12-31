@@ -62,6 +62,25 @@ struct CarApp: Identifiable, Equatable {
     let isSystem: Bool
 }
 
+/// 车机端镜像接收端（AirPlay/CarPlay），ADB 本身不能镜像 iPhone 画面
+struct MirrorReceiver: Identifiable, Equatable {
+    var id: String { package }
+    let name: String
+    let package: String
+}
+
+enum CarLinkMode: String, CaseIterable, Identifiable {
+    case auto, browser, player
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "自动"
+        case .browser: return "浏览器"
+        case .player: return "视频播放器"
+        }
+    }
+}
+
 // MARK: - ADB RSA 密钥（Keychain）
 
 enum ADBKey {
@@ -265,6 +284,12 @@ final class CarModel: ObservableObject {
     @Published var installStatus = ""
     @Published var screenshotData: Data?
     @Published var screenshotTick = 0
+    @Published var previewData: Data?
+    @Published var previewBusy = false
+    @Published var mirrorReceivers: [MirrorReceiver] = []
+    @Published var mirrorChecked = false
+    @Published var mirrorChecking = false
+    @Published var castHistory: [String] = []
 
     var connected: Bool { state.isConnected }
     var lastIP: String { UserDefaults.standard.string(forKey: "carLastIP") ?? "" }
@@ -287,6 +312,7 @@ final class CarModel: ObservableObject {
 
     init() {
         carIP = lastIP
+        castHistory = UserDefaults.standard.stringArray(forKey: "carCastHistory") ?? []
     }
 
     // MARK: 日志/状态
@@ -812,6 +838,7 @@ final class CarModel: ObservableObject {
                 self.batteryText = batt
             }
             log("车机信息：\(model) Android \(androidVersion) \(resolution)")
+            await detectMirrorInternal()
         } catch {
             setStatus("读取车机信息失败：\(error.localizedDescription)")
         }
@@ -1056,22 +1083,148 @@ final class CarModel: ObservableObject {
         }
     }
 
-    /// 实验功能：把链接发到车机打开，失败明说
-    func openLink(_ url: String) {
+    /// 视频链接投屏：ADB am start VIEW 打开，命令结果进诊断，不假装已播放
+    func openLink(_ url: String, mode: CarLinkMode = .auto) {
         let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard u.hasPrefix("http://") || u.hasPrefix("https://") else {
             setStatus("链接要以 http:// 或 https:// 开头")
             return
         }
+        guard !u.contains(" "), !u.contains("\n"), !u.contains("\r") else {
+            setStatus("链接里不能有空格或换行，先检查粘贴的链接")
+            return
+        }
+        // 单引号包裹 + 转义内部单引号，防 shell 注入
         let escaped = u.replacingOccurrences(of: "'", with: "'\\''")
-        perform("车机打开链接") { [weak self] in
-            guard let self else { return }
-            let (out, exit) = try await self.shellInternal(
-                "am start -a android.intent.action.VIEW -d '\(escaped)'", timeout: 15)
-            if out.contains("Error") || out.contains("Exception") || (exit ?? 0) != 0 {
-                throw ADBError.message(out.isEmpty ? "车机拒绝打开链接（exit=\(exit ?? -1)）" : out)
+        let lower = u.lowercased()
+        let mime: String = {
+            if lower.contains(".m3u8") { return "application/x-mpegURL" }
+            if lower.contains(".mp4") || lower.contains(".m4v") { return "video/mp4" }
+            if lower.contains(".mkv") { return "video/x-matroska" }
+            if lower.contains(".mov") { return "video/quicktime" }
+            return "video/*"
+        }()
+        let cmd: String = {
+            switch mode {
+            case .auto:
+                return "am start -a android.intent.action.VIEW -d '\(escaped)'"
+            case .browser:
+                return "am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d '\(escaped)'"
+            case .player:
+                return "am start -a android.intent.action.VIEW -d '\(escaped)' -t '\(mime)'"
             }
-            self.setStatus("已把链接发到车机打开（实验功能，看车机屏幕确认）")
+        }()
+        perform("视频链接投屏") { [weak self] in
+            guard let self else { return }
+            let (out, exit) = try await self.shellInternal(cmd, timeout: 15)
+            self.log("投屏命令（\(mode.title)）exit=\(exit.map { String($0) } ?? "?") 返回：\(out)")
+            if out.contains("Error") || out.contains("Exception")
+                || out.contains("No Activity found") || (exit ?? 0) != 0 {
+                throw ADBError.message(out.isEmpty
+                    ? "车机拒绝打开链接（exit=\(exit ?? -1)），换打开方式再试" : out)
+            }
+            await MainActor.run {
+                self.castHistory.removeAll { $0 == u }
+                self.castHistory.insert(u, at: 0)
+                if self.castHistory.count > 20 {
+                    self.castHistory = Array(self.castHistory.prefix(20))
+                }
+                UserDefaults.standard.set(self.castHistory, forKey: "carCastHistory")
+            }
+            self.setStatus("已把链接发到车机（\(mode.title)），看车机屏幕确认是否开始播放")
+        }
+    }
+    func deleteHistory(_ url: String) {
+        castHistory.removeAll { $0 == url }
+        UserDefaults.standard.set(castHistory, forKey: "carCastHistory")
+    }
+    func clearHistory() {
+        castHistory = []
+        UserDefaults.standard.removeObject(forKey: "carCastHistory")
+    }
+
+    // MARK: 镜像接收端检测（只检测/拉起，不擅自安装）
+    static let knownReceivers: [MirrorReceiver] = [
+        MirrorReceiver(name: "OsnPlay", package: "com.sinyee.babybus.story"),
+        MirrorReceiver(name: "OsnPlay", package: "com.shihab.osnplay"),
+        MirrorReceiver(name: "DiPlay", package: "com.shilapi.xcertplay"),
+        MirrorReceiver(name: "DiPlay", package: "com.shihab.diplay"),
+        MirrorReceiver(name: "LynkCo-Link", package: "com.kugou.android.auto"),
+        MirrorReceiver(name: "CoPlay", package: "run.jianyun.coplay")
+    ]
+
+    func detectMirrorReceivers() {
+        perform("检测镜像接收端") { [weak self] in
+            guard let self else { return }
+            try await self.ensureConnected()
+            await self.detectMirrorInternal()
+        }
+    }
+    private func detectMirrorInternal() async {
+        await MainActor.run { self.mirrorChecking = true }
+        defer { DispatchQueue.main.async { self.mirrorChecking = false } }
+        let pkgs = Self.knownReceivers.map { $0.package }.joined(separator: " ")
+        do {
+            let (out, _) = try await shellInternal(
+                "for p in \(pkgs); do pm path $p >/dev/null 2>&1 && echo FOUND:$p; done; true",
+                timeout: 20)
+            let foundPkgs = Set(out.split(separator: "\n")
+                .filter { $0.hasPrefix("FOUND:") }
+                .map { String($0.dropFirst("FOUND:".count)) })
+            let found = Self.knownReceivers.filter { foundPkgs.contains($0.package) }
+            await MainActor.run {
+                self.mirrorReceivers = found
+                self.mirrorChecked = true
+            }
+            if found.isEmpty {
+                log("镜像接收端检测：未装已知接收端（\(pkgs)）")
+            } else {
+                log("镜像接收端检测：已装 \(found.map { "\($0.name) \($0.package)" }.joined(separator: ", "))")
+            }
+        } catch {
+            await MainActor.run { self.mirrorChecked = false }
+            setStatus("检测镜像接收端失败：\(error.localizedDescription)")
+        }
+    }
+
+    func launchReceiver(_ receiver: MirrorReceiver) {
+        perform("拉起镜像接收端") { [weak self] in
+            guard let self else { return }
+            let out = try await self.shellInternal(
+                "monkey -p \(receiver.package) -c android.intent.category.LAUNCHER 1",
+                timeout: 20).0
+            self.log("拉起接收端 \(receiver.package) 返回：\(out.prefix(200))")
+            if out.contains("Events injected: 1") || out.contains("events injected") {
+                self.setStatus("已把 \(receiver.name) 拉到车机前台，现在在 iPhone 控制中心选屏幕镜像 / CarPlay")
+            } else {
+                throw ADBError.message(out.isEmpty
+                    ? "车机没返回拉起结果，看车机屏幕确认" : out)
+            }
+        }
+    }
+
+    // MARK: 车机画面预览（独立流，不堵按键命令队列）
+    func refreshPreview() {
+        guard connected else {
+            setStatus("还没连接车机，预览不了")
+            return
+        }
+        guard !previewBusy else { return }
+        DispatchQueue.main.async { self.previewBusy = true }
+        Task {
+            defer { DispatchQueue.main.async { self.previewBusy = false } }
+            do {
+                let data = try await execInternal("screencap -p", timeout: 20)
+                guard data.count > 8,
+                      data.prefix(4) == Data([0x89, 0x50, 0x4e, 0x47]) else {
+                    let preview = String(data: data.prefix(160), encoding: .utf8)
+                        ?? "\(data.count) 字节非 PNG"
+                    throw ADBError.message("预览返回不是图片：\(preview)")
+                }
+                await MainActor.run { self.previewData = data }
+            } catch {
+                setStatus("刷新车机预览失败：\(error.localizedDescription)")
+            }
         }
     }
 

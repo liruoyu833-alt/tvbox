@@ -62,12 +62,14 @@ struct CarRootView: View {
         TabView(selection: $tab) {
             CarHomePage(tab: $tab, showInstall: $showInstall)
                 .tabItem { Label("首页", systemImage: "house.fill") }.tag(0)
+            CarCastPage()
+                .tabItem { Label("投屏", systemImage: "play.rectangle.fill") }.tag(1)
             CarRemotePage()
-                .tabItem { Label("遥控器", systemImage: "dot.radiowaves.left.and.right") }.tag(1)
+                .tabItem { Label("遥控器", systemImage: "dot.radiowaves.left.and.right") }.tag(2)
             CarAppsPage()
-                .tabItem { Label("应用", systemImage: "square.grid.2x2.fill") }.tag(2)
+                .tabItem { Label("应用", systemImage: "square.grid.2x2.fill") }.tag(3)
             CarMyPage()
-                .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }.tag(3)
+                .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }.tag(4)
         }
         .tint(NT.spark)
         .sheet(isPresented: $showScreenshot) { CarScreenshotSheet() }
@@ -272,7 +274,6 @@ struct CarHomePage: View {
     @Binding var tab: Int
     @Binding var showInstall: Bool
     @State private var confirmClean = false
-    @State private var link = ""
 
     var body: some View {
         ZStack {
@@ -290,7 +291,7 @@ struct CarHomePage: View {
                                       colors: [.green, .teal]) { car.screenshot() }
                         FeatureButton(icon: "square.grid.2x2.fill", title: "应用管理",
                                       colors: [.teal, .green]) {
-                            tab = 2
+                            tab = 3
                             if car.apps.isEmpty { car.loadApps() }
                         }
                         FeatureButton(icon: "tray.and.arrow.up.fill", title: "安装 APK",
@@ -299,14 +300,14 @@ struct CarHomePage: View {
                                       colors: [.orange, .yellow]) {
                             withAnimation { confirmClean.toggle() }
                         }
+                        FeatureButton(icon: "play.rectangle.fill", title: "视频投屏",
+                                      colors: [.indigo, .blue]) { tab = 1 }
+                        FeatureButton(icon: "iphone.radiowaves.left.and.right", title: "镜像投屏",
+                                      colors: [.pink, .red]) { tab = 1 }
                         FeatureButton(icon: "moon.fill", title: "息屏",
                                       colors: [.indigo, .purple]) { car.key(223, "息屏") }
                         FeatureButton(icon: "sun.max.fill", title: "唤醒",
                                       colors: [.orange, .pink]) { car.key(224, "唤醒") }
-                        FeatureButton(icon: "playpause.fill", title: "播放 / 暂停",
-                                      colors: [.pink, .purple]) { car.key(85, "播放暂停") }
-                        FeatureButton(icon: "arrow.clockwise", title: "刷新信息",
-                                      colors: [.blue, .cyan]) { car.refreshInfo() }
                     }
                     if confirmClean {
                         NoctraCard {
@@ -336,28 +337,6 @@ struct CarHomePage: View {
                             .padding(18)
                         }
                     }
-                    SectionLabel(text: "链接打开（实验）")
-                    NoctraCard {
-                        VStack(spacing: 12) {
-                            TextField("粘贴链接 https://…", text: $link, axis: .vertical)
-                                .lineLimit(2...3)
-                                .padding(14)
-                                .background(NT.insetBG(scheme),
-                                            in: RoundedRectangle(cornerRadius: 16,
-                                                                 style: .continuous))
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                            Button { car.openLink(link) } label: {
-                                Label("发到车机打开", systemImage: "link")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .frame(maxWidth: .infinity).frame(height: 52)
-                                    .background(Color.blue, in: Capsule(style: .continuous))
-                                    .foregroundStyle(.white)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(18)
-                    }
                     SectionLabel(text: "车机信息")
                     NoctraCard {
                         VStack(spacing: 0) {
@@ -381,12 +360,227 @@ struct CarHomePage: View {
     }
 }
 
+
+// MARK: - 车机投屏（视频链接 + 手机镜像）
+struct CarCastPage: View {
+    @EnvironmentObject var car: CarModel
+    @Environment(\.colorScheme) var scheme
+    @State private var link = ""
+    @State private var mode: CarLinkMode = .auto
+
+    var body: some View {
+        ZStack {
+            PresetBackground()
+            ScrollView {
+                VStack(spacing: 14) {
+                    CarHeader(title: "车机投屏")
+                    if !car.connected { CarStateCard() }
+                    SectionLabel(text: "手机镜像投屏")
+                    mirrorCard
+                    SectionLabel(text: "视频链接投屏")
+                    linkCard
+                    SectionLabel(text: "播放控制")
+                    playbackCard
+                    if !car.castHistory.isEmpty {
+                        SectionLabel(text: "投屏历史")
+                        historyCard
+                    }
+                    CarStatusLine()
+                }
+                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 28)
+            }
+        }
+        .onAppear {
+            if car.connected, !car.mirrorChecked, !car.mirrorChecking {
+                car.detectMirrorReceivers()
+            }
+        }
+    }
+
+    private var mirrorCard: some View {
+        NoctraCard {
+            VStack(alignment: .leading, spacing: 12) {
+                if !car.connected {
+                    Text("先连接车机，连接后会自动检测车机有没有镜像接收端。")
+                        .font(.system(size: 15)).foregroundStyle(.secondary)
+                } else if car.mirrorChecking {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在检测车机镜像接收端…").font(.system(size: 15))
+                    }
+                } else if !car.mirrorReceivers.isEmpty {
+                    Text("车机已装镜像接收端，拉起后在 iPhone 控制中心选屏幕镜像 / CarPlay。")
+                        .font(.system(size: 15))
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(car.mirrorReceivers) { r in
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(r.name).font(.system(size: 16, weight: .semibold))
+                                Text(r.package).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            Button { car.launchReceiver(r) } label: {
+                                Text("拉起到车机")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 16).frame(height: 44)
+                                    .background(Color.blue, in: Capsule(style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(12)
+                        .background(NT.insetBG(scheme),
+                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                } else if car.mirrorChecked {
+                    Text("车机没有镜像接收端，ADB 本身不能把 iPhone 画面镜像过去。")
+                        .font(.system(size: 15, weight: .semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("可选方案：另行给车机装 AirPlay/CarPlay 接收端（装之前先确认，不会自动安装），或用车机系统自带互联。装好后回来点重新检测。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button { car.detectMirrorReceivers() } label: {
+                        Text("重新检测")
+                            .font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
+                            .padding(.horizontal, 18).frame(height: 46)
+                            .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button { car.detectMirrorReceivers() } label: {
+                        Label("检测镜像接收端", systemImage: "iphone.radiowaves.left.and.right")
+                            .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 18).frame(height: 46)
+                            .background(Color.blue, in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(18)
+        }
+    }
+
+    private var linkCard: some View {
+        NoctraCard {
+            VStack(spacing: 12) {
+                TextField("粘贴视频直链或网页链接 https://…", text: $link, axis: .vertical)
+                    .lineLimit(2...4)
+                    .padding(14)
+                    .background(NT.insetBG(scheme),
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                HStack(spacing: 0) {
+                    ForEach(CarLinkMode.allCases) { m in
+                        Button { mode = m } label: {
+                            Text(m.title)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(mode == m ? Color.primary : Color.secondary)
+                                .frame(maxWidth: .infinity).frame(height: 38)
+                                .background(mode == m ? NT.chipBG(scheme) : Color.clear,
+                                            in: Capsule(style: .continuous))
+                                .contentShape(Capsule(style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(4)
+                .glass(in: Capsule(style: .continuous), scheme: scheme)
+                Button { car.openLink(link, mode: mode) } label: {
+                    Label("投到车机", systemImage: "play.tv.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(maxWidth: .infinity).frame(height: 52)
+                        .background(Color.blue, in: Capsule(style: .continuous))
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                Text("直链（mp4/m3u8 等）选视频播放器，网页链接选浏览器，不确定选自动。投过去后看车机屏幕确认是否播放。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(18)
+        }
+    }
+
+    private var playbackCard: some View {
+        NoctraCard {
+            HStack(spacing: 10) {
+                playBtn("gobackward.10", "快退") { car.key(89, "快退") }
+                playBtn("backward.fill", "上一曲") { car.key(88, "上一曲") }
+                playBtn("playpause.fill", "播放/暂停") { car.key(85, "播放暂停") }
+                playBtn("forward.fill", "下一曲") { car.key(87, "下一曲") }
+                playBtn("goforward.10", "快进") { car.key(90, "快进") }
+            }
+            .padding(16)
+            HStack(spacing: 10) {
+                playBtn("stop.fill", "停止") { car.key(86, "停止") }
+                playBtn("arrow.uturn.backward", "返回") { car.key(4, "返回") }
+                playBtn("speaker.wave.1.fill", "音量−") { car.key(25, "音量减小") }
+                playBtn("speaker.wave.3.fill", "音量+") { car.key(24, "音量增大") }
+            }
+            .padding(.horizontal, 16).padding(.bottom, 16)
+        }
+    }
+    private func playBtn(_ icon: String, _ title: String,
+                         _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 19, weight: .semibold))
+                Text(title).font(.system(size: 11))
+            }
+            .foregroundStyle(.primary)
+            .frame(maxWidth: .infinity).frame(height: 62)
+            .background(NT.chipBG(scheme),
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var historyCard: some View {
+        NoctraCard {
+            VStack(spacing: 0) {
+                ForEach(car.castHistory, id: \.self) { url in
+                    HStack(spacing: 10) {
+                        Button {
+                            link = url
+                            car.openLink(url, mode: mode)
+                        } label: {
+                            Text(url)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Button { car.deleteHistory(url) } label: {
+                            Image(systemName: "trash").foregroundStyle(.red)
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 8)
+                    if url != car.castHistory.last { Divider() }
+                }
+                Button("清空历史") { car.clearHistory() }
+                    .font(.system(size: 14)).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity).frame(height: 42)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8)
+        }
+    }
+}
+
 // MARK: - 车机遥控器
 struct CarRemotePage: View {
     @EnvironmentObject var car: CarModel
     @Environment(\.colorScheme) var scheme
     @State private var remoteMode = 0   // 0 按键 1 触控板
     @State private var keyboardText = ""
+    @State private var autoPreview = false
+    private let previewTimer = Timer.publish(every: 4, on: .main, in: .common).autoconnect()
 
     var body: some View {
         ZStack {
@@ -395,6 +589,7 @@ struct CarRemotePage: View {
                 VStack(spacing: 16) {
                     CarHeader(title: "车机遥控")
                     if !car.connected { CarStateCard() }
+                    previewCard
                     modeSegment
                     if remoteMode == 0 {
                         dpad
@@ -407,6 +602,73 @@ struct CarRemotePage: View {
                 }
                 .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 110)
             }
+        }
+        .onReceive(previewTimer) { _ in
+            if autoPreview, car.connected, !car.previewBusy {
+                car.refreshPreview()
+            }
+        }
+    }
+
+    /// 车机画面预览（与手机镜像分开）：截图预览，点按映射触控到车机
+    private var previewCard: some View {
+        NoctraCard {
+            VStack(spacing: 10) {
+                HStack {
+                    Text("车机画面预览").font(.system(size: 16, weight: .semibold))
+                    Spacer()
+                    Toggle("自动刷新", isOn: $autoPreview)
+                        .font(.system(size: 14))
+                        .fixedSize()
+                }
+                GeometryReader { geo in
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(NT.insetBG(scheme))
+                        if let data = car.previewData, let img = UIImage(data: data) {
+                            Image(uiImage: img).resizable().scaledToFill()
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 16,
+                                                            style: .continuous))
+                        } else {
+                            VStack(spacing: 6) {
+                                Image(systemName: "car.side")
+                                    .font(.system(size: 32)).foregroundStyle(.secondary)
+                                Text(car.previewBusy ? "刷新中…" : "点刷新看车机画面")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onEnded { g in
+                        guard car.previewData != nil else { return }
+                        let nx = min(max(g.location.x / max(geo.size.width, 1), 0), 1)
+                        let ny = min(max(g.location.y / max(geo.size.height, 1), 0), 1)
+                        car.tap(x: mapX(nx), y: mapY(ny))
+                        if autoPreview {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                car.refreshPreview()
+                            }
+                        }
+                    })
+                }
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                HStack(spacing: 10) {
+                    Button { car.refreshPreview() } label: {
+                        Label(car.previewBusy ? "刷新中…" : "刷新预览",
+                              systemImage: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 18).frame(height: 46)
+                            .background(Color.blue, in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    Text("点按预览 = 点车机对应位置")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(16)
         }
     }
 
