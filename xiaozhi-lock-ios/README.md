@@ -154,3 +154,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 
 第三十七版 v5.5：相册事件视频保存到相册（播放采集画面/声音，编码 MP4 存系统相册）。
 触发 2
+触发 3
