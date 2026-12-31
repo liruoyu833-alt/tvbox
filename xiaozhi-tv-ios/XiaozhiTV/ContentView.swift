@@ -101,7 +101,7 @@ enum NT {
 
 extension View {
     /// 半透明材质 + 高光渐变 + 顶部亮描边 + 柔影，背景光晕透得出来
-    func glass<S: Shape>(in shape: S, scheme: ColorScheme) -> some View {
+    func glass<S: InsettableShape>(in shape: S, scheme: ColorScheme) -> some View {
         self
             .background {
                 ZStack {
