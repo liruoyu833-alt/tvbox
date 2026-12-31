@@ -166,7 +166,7 @@ struct CarStateCard: View {
         case .portClosed:
             return "地址能到达，但车机 5555 没对外监听。应用管家显示「ADB 已连接」只是车机本机通道通；去应用管家「实验室」确认已点临时/永久开启无线 ADB 后重连。"
         case .timeout:
-            return "目标地址无响应，多半填的不是车机在当前网络的地址，或无线 ADB 没监听当前接口。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")；手机连车机热点时车机是网关，填 iPhone 设置→无线局域网→当前热点里的「路由器」地址（不要填 198.18 开头地址）；先扫描局域网，扫描会优先探网关 .1。"
+            return "若填的是车机热点网关（如 192.168.15.1）还超时，地址多半没错，是无线 ADB 未对外开放或 adbd 没监听热点接口 5555：去应用管家「实验室」临时/永久开启无线 ADB 后重连或扫描。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")；网关地址看 iPhone 设置→无线局域网→当前热点里的「路由器」（不要填 198.18 开头地址），扫描会优先探网关 .1。"
         case .authRejected:
             return "车机没接受这台 iPhone 的授权。重新连接，弹窗出现时在车机屏幕点允许。"
         case .connecting:
@@ -211,7 +211,7 @@ struct CarConnectCard: View {
                      : "手机 IP \(car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : " · 网段 \(car.phoneSubnet)")，车机地址应在同一网段")
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("手机连车机热点时，车机是网关：车机 IP 看 iPhone 设置→无线局域网→当前热点里的「路由器」地址。")
+                Text("手机连车机热点时，车机是网关：车机 IP 看 iPhone 设置→无线局域网→当前热点里的「路由器」地址（你这台是 192.168.15.1 这种 .1 地址）。填网关还超时，说明无线 ADB 没对外开放或没监听热点接口，去应用管家「实验室」临时开启无线 ADB 后重连/扫描。")
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if !car.connectWarning.isEmpty {

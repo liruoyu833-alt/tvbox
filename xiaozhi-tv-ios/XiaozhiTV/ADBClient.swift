@@ -602,7 +602,7 @@ final class CarModel: ObservableObject {
                 }
                 setState(.timeout)
                 throw ADBError.connectTimeout(
-                    "连接超时：\(ip):5555 无响应。地址可能不可达，或无线 ADB 没对外开放/没监听当前接口。手机 IP \(myIP.isEmpty ? "未知" : myIP)；若手机连车机热点，车机是网关，改填 iPhone 设置→无线局域网→当前热点里的「路由器」地址；先扫描局域网（优先探网关 .1），再去应用管家「实验室」确认已开启无线 ADB")
+                    "连接超时：\(ip):5555 无响应。若填的是车机热点网关（如 192.168.15.1，iPhone 设置→无线局域网→当前热点里的「路由器」地址），地址多半没错，问题在无线 ADB 未对外开放、或 adbd 没监听热点接口的 5555：去车机应用管家「实验室」临时/永久开启无线 ADB 后，回来重连或先扫描（优先探网关 .1）。手机 IP \(myIP.isEmpty ? "未知" : myIP)")
             }
             try await Task.sleep(nanoseconds: 80_000_000)
         }
@@ -1053,7 +1053,7 @@ final class CarModel: ObservableObject {
             }
             await MainActor.run { self.scanning = false }
             if hits.isEmpty {
-                setStatus("没扫到开放 5555 的设备（手机 \(myIP)，网段 \(base).0/24，网关 \(base).1 也没响应）：两种可能——无线 ADB 没对外开放（去应用管家「实验室」确认已点临时/永久开启，只显示「ADB 已连接」不够），或 adbd 只监听车机 WiFi 接口、没监听热点接口（手机连车机热点时会出现）。可改让手机与车机连同一家里 WiFi 再扫；连热点时车机 IP 看 iPhone 设置→无线局域网→当前热点里的「路由器」地址，手动填它连接试一次")
+                setStatus("没扫到开放 5555 的设备（手机 \(myIP)，网段 \(base).0/24，网关 \(base).1 也没响应）：两种可能——无线 ADB 没对外开放（去应用管家「实验室」确认已点临时/永久开启，只显示「ADB 已连接」不够），或 adbd 只监听车机 WiFi 接口、没监听热点接口（手机连车机热点时会出现）。先去实验室临时开启无线 ADB，再回来重扫或手动填网关地址连接（车机热点网关如 192.168.15.1，即 iPhone 无线局域网当前热点的「路由器」地址）；仍不行可改让手机与车机连同一家里 WiFi 再扫")
             } else {
                 setStatus("扫到 \(hits.count) 台开放 5555 的设备，点选连接（未验证是否为车机）")
             }
