@@ -156,3 +156,5 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 触发 2
 触发 3
 触发 4
+
+第三十九版 v5.7：保存视频修画面倒置，带声改分开编码再合成。

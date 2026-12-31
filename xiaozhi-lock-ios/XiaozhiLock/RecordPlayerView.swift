@@ -6,7 +6,7 @@ import AVFoundation
 import Photos
 import CoreMedia
 
-// MARK: - 相册事件视频：涂鸦官方 RecordVideo 播放器（第三十八版 v5.6）
+// MARK: - 相册事件视频：涂鸦官方 RecordVideo 播放器（第三十九版 v5.7）
 // v5.5 保存视频到相册：官方组件无导出 API，走播放时采集——画面原生
 // takeSnapshot 定时截取画布区域存临时 JPEG，声音页面内 WebAudio PCM
 // tap 采集，播完 AVAssetWriter 编码 H.264 MP4（采不到声音则无声版并
@@ -639,9 +639,10 @@ final class RecordPlayerModel: NSObject, ObservableObject,
                 let onEncodeDiag: (String) -> Void = { line in
                     Task { @MainActor in diagHandler?(line) }
                 }
-                func runEncode(withAudio: Bool) async throws {
+                // encodeMP4 内部带声失败自动降无声并返回是否有声音
+                func runEncode(withAudio: Bool) async throws -> Bool {
                     try? FileManager.default.removeItem(at: outURL)
-                    try await Task.detached(priority: .userInitiated) {
+                    return try await Task.detached(priority: .userInitiated) {
                         try Self.encodeMP4(
                             frames: frames, size: size,
                             audioURL: withAudio ? audioURL : nil,
@@ -651,23 +652,8 @@ final class RecordPlayerModel: NSObject, ObservableObject,
                             onProgress: onProgress, onDiag: onEncodeDiag)
                     }.value
                 }
-                var hasAudio = false
-                if wantAudio, audioURL != nil {
-                    do {
-                        try await runEncode(withAudio: true)
-                        hasAudio = true
-                    } catch let error as ExportEncodeError
-                        where error.isCancelled {
-                        throw error
-                    } catch {
-                        self.onDiag?("带声音编码失败（\(error.localizedDescription)），自动改无声重试")
-                        self.exportProgress = 0
-                        self.exportText = "正在生成视频（无声）…"
-                        try await runEncode(withAudio: false)
-                    }
-                } else {
-                    try await runEncode(withAudio: false)
-                }
+                let hasAudio = try await runEncode(
+                    withAudio: wantAudio && audioURL != nil)
                 let fileBytes = ((try? FileManager.default.attributesOfItem(
                     atPath: outURL.path))?[.size] as? NSNumber)?.intValue ?? 0
                 self.onDiag?("生成完成：event.mp4 \(fileBytes) 字节，"
@@ -723,12 +709,20 @@ final class RecordPlayerModel: NSObject, ObservableObject,
 
     // MARK: 离线编码（采集帧 JPEG + PCM 声音 -> H.264/AAC MP4）
 
+    // v5.7 修保存倒置+无声：①截帧 JPEG 本身正向，旧版喂帧时对
+    // CGContext 又做了一次 translate+scale(1,-1) 垂直翻转，而位图
+    // 上下文内存首行即画面顶部、正常 draw 已正向，多翻一次就上下
+    // 颠倒——本版像素直写不翻转。②带声改分开编码再合成：先无声
+    // 编码视频（v5.6 已真机证实通）、单独编码 AAC 音频，再
+    // AVMutableComposition 合成导出，避开音画交织喂入时视频输入
+    // 长时间不就绪；音频/合成任一步失败自动用已编码画面降无声。
+    // 返回是否带声音。
     private nonisolated static func encodeMP4(
         frames: [(url: URL, pts: Double)], size: CGSize,
         audioURL: URL?, audioRate: Double, audioOffset: Double,
         output: URL, cancelFlag: ExportCancelFlag,
         onProgress: ((Int, Int) -> Void)? = nil,
-        onDiag: ((String) -> Void)? = nil) throws {
+        onDiag: ((String) -> Void)? = nil) throws -> Bool {
         // 时间戳归一：首帧为 0，单调递增；视频时长为准对齐声音
         let basePTS = frames.first?.pts ?? 0
         var normFrames: [(url: URL, pts: Double)] = []
@@ -739,25 +733,157 @@ final class RecordPlayerModel: NSObject, ObservableObject,
             normFrames.append((url: frame.url, pts: pts))
         }
         let videoDuration = (normFrames.last?.pts ?? 0) + 0.1
-        let wantAudio = audioURL != nil && audioRate > 0
+        var audioChunks: [(data: Data, pts: Double, samples: Int)] = []
+        if let audioURL, audioRate > 0,
+           let pcm = try? Data(contentsOf: audioURL), pcm.count >= 2048 {
+            // 对齐：偏移钳到 [0, 视频时长]，超出截断、不足补静音
+            let startOffset = min(max(audioOffset, 0), videoDuration)
+            let maxSamples = max(0, Int((videoDuration - startOffset) * audioRate))
+            let totalSamples = min(pcm.count / 2, maxSamples)
+            let chunkSamples = 2048
+            var sampleIndex = 0
+            while sampleIndex < totalSamples {
+                let count = min(chunkSamples, totalSamples - sampleIndex)
+                audioChunks.append((
+                    data: pcm.subdata(
+                        in: (sampleIndex * 2)..<((sampleIndex + count) * 2)),
+                    pts: startOffset + Double(sampleIndex) / audioRate,
+                    samples: count))
+                sampleIndex += count
+            }
+            var padIndex = totalSamples
+            while padIndex < maxSamples {
+                let count = min(chunkSamples, maxSamples - padIndex)
+                audioChunks.append((
+                    data: Data(count: count * 2),
+                    pts: startOffset + Double(padIndex) / audioRate,
+                    samples: count))
+                padIndex += count
+            }
+            onDiag?("声音对齐：原始 \(pcm.count / 2) 采样，"
+                + "截断/补静音后 \(maxSamples) 采样"
+                + "（\(String(format: "%.2f", Double(maxSamples) / audioRate)) 秒），"
+                + "共 \(audioChunks.count) 块")
+        }
+        let wantAudio = !audioChunks.isEmpty
         onDiag?("编码开始：\(normFrames.count) 帧 \(Int(size.width))×\(Int(size.height))，"
             + "视频时长 \(String(format: "%.2f", videoDuration)) 秒，"
             + (wantAudio
-               ? "声音偏移 \(String(format: "%.2f", max(0, audioOffset))) 秒 @\(Int(audioRate))Hz"
-               : "无声"))
+               ? "声音偏移 \(String(format: "%.2f", max(0, audioOffset))) 秒 @\(Int(audioRate))Hz，分开编码再合成"
+               : "无声")
+            + "；画面方向：像素直写不翻转（修倒置）")
 
+        guard wantAudio else {
+            try encodeVideoOnly(
+                frames: normFrames, size: size, output: output,
+                cancelFlag: cancelFlag, onProgress: onProgress, onDiag: onDiag)
+            onDiag?("编码完成：文件 \(fileBytes(output)) 字节，无声音")
+            return false
+        }
+
+        let dir = output.deletingLastPathComponent()
+        let videoTemp = dir.appendingPathComponent("event-video.mp4")
+        let audioTemp = dir.appendingPathComponent("event-audio.m4a")
+        defer {
+            try? FileManager.default.removeItem(at: videoTemp)
+            try? FileManager.default.removeItem(at: audioTemp)
+        }
+        try? FileManager.default.removeItem(at: videoTemp)
+        try? FileManager.default.removeItem(at: audioTemp)
+        // 第一步：无声编码视频（单输入，v5.6 已真机证实通）
+        try encodeVideoOnly(
+            frames: normFrames, size: size, output: videoTemp,
+            cancelFlag: cancelFlag, onProgress: onProgress, onDiag: onDiag)
+        do {
+            // 第二步：单独编码 AAC 音频；第三步：合成导出
+            try encodeAudioOnly(
+                chunks: audioChunks, rate: audioRate, output: audioTemp,
+                cancelFlag: cancelFlag, onDiag: onDiag)
+            try muxVideoAudio(
+                video: videoTemp, audio: audioTemp, output: output,
+                cancelFlag: cancelFlag, onDiag: onDiag)
+            onDiag?("编码完成：文件 \(fileBytes(output)) 字节，有声音")
+            return true
+        } catch let error as ExportEncodeError where error.isCancelled {
+            throw error
+        } catch {
+            onDiag?("带声音编码失败（\(error.localizedDescription)），"
+                + "自动改无声（用已编码画面）")
+            try? FileManager.default.removeItem(at: output)
+            try FileManager.default.moveItem(at: videoTemp, to: output)
+            onDiag?("编码完成：文件 \(fileBytes(output)) 字节，无声音")
+            return false
+        }
+    }
+
+    private nonisolated static func fileBytes(_ url: URL) -> Int {
+        ((try? FileManager.default.attributesOfItem(
+            atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
+    }
+
+    private nonisolated static func encodeWriterState(
+        _ writer: AVAssetWriter) -> String {
+        switch writer.status {
+        case .writing: return "writing"
+        case .completed: return "completed"
+        case .failed: return "failed"
+        case .cancelled: return "cancelled"
+        case .unknown: return "unknown"
+        @unknown default: return "other"
+        }
+    }
+
+    private nonisolated static func encodeCheckAlive(
+        writer: AVAssetWriter, deadline: Date,
+        cancelFlag: ExportCancelFlag) throws {
+        if cancelFlag.isCancelled {
+            writer.cancelWriting()
+            throw ExportEncodeError(message: "已取消", isCancelled: true)
+        }
+        if writer.status == .failed {
+            throw ExportEncodeError(
+                message: writer.error?.localizedDescription ?? "编码失败")
+        }
+        if Date() > deadline {
+            writer.cancelWriting()
+            throw ExportEncodeError(message: "生成超时（60 秒），已停止")
+        }
+    }
+
+    private nonisolated static func encodeFinish(
+        writer: AVAssetWriter, output: URL) throws {
+        let semaphore = DispatchSemaphore(value: 0)
+        writer.finishWriting { semaphore.signal() }
+        if semaphore.wait(timeout: .now() + 15) == .timedOut {
+            writer.cancelWriting()
+            throw ExportEncodeError(message: "编码收尾超时（15 秒），已停止")
+        }
+        guard writer.status == .completed else {
+            throw ExportEncodeError(
+                message: writer.error?.localizedDescription ?? "编码收尾失败")
+        }
+        guard fileBytes(output) > 0 else {
+            throw ExportEncodeError(message: "生成文件为空")
+        }
+    }
+
+    private nonisolated static func encodeVideoOnly(
+        frames: [(url: URL, pts: Double)], size: CGSize,
+        output: URL, cancelFlag: ExportCancelFlag,
+        onProgress: ((Int, Int) -> Void)? = nil,
+        onDiag: ((String) -> Void)? = nil) throws {
         let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
-        let videoSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: Int(size.width),
-            AVVideoHeightKey: Int(size.height),
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 1_500_000,
-                AVVideoMaxKeyFrameIntervalKey: 30,
-            ],
-        ]
         let videoInput = AVAssetWriterInput(
-            mediaType: .video, outputSettings: videoSettings)
+            mediaType: .video,
+            outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: Int(size.width),
+                AVVideoHeightKey: Int(size.height),
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: 1_500_000,
+                    AVVideoMaxKeyFrameIntervalKey: 30,
+                ],
+            ])
         videoInput.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: videoInput,
@@ -771,213 +897,219 @@ final class RecordPlayerModel: NSObject, ObservableObject,
             throw ExportEncodeError(message: "视频编码器不可用")
         }
         writer.add(videoInput)
-
-        var audioInput: AVAssetWriterInput? = nil
-        var audioChunks: [(data: Data, pts: Double, samples: Int)] = []
-        if let audioURL, audioRate > 0,
-           let pcm = try? Data(contentsOf: audioURL), pcm.count >= 2048 {
-            let settings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: audioRate,
-                AVNumberOfChannelsKey: 1,
-                AVEncoderBitRateKey: 64_000,
-            ]
-            let input = AVAssetWriterInput(
-                mediaType: .audio, outputSettings: settings,
-                sourceFormatHint: makeAudioFormatDescription(rate: audioRate))
-            input.expectsMediaDataInRealTime = false
-            guard writer.canAdd(input) else {
-                throw ExportEncodeError(message: "声音编码器不可用")
-            }
-            writer.add(input)
-            audioInput = input
-            // 对齐：偏移钳到 [0, 视频时长]，超出视频时长的声音截断，
-            // 不足补静音到视频时长，避免交织等待与音画时长不一致。
-            let startOffset = min(max(audioOffset, 0), videoDuration)
-            let maxSamples = max(0, Int((videoDuration - startOffset) * audioRate))
-            let totalSamples = min(pcm.count / 2, maxSamples)
-            let chunkSamples = 2048
-            var sampleIndex = 0
-            while sampleIndex < totalSamples {
-                let count = min(chunkSamples, totalSamples - sampleIndex)
-                let data = pcm.subdata(
-                    in: (sampleIndex * 2)..<((sampleIndex + count) * 2))
-                audioChunks.append((
-                    data: data,
-                    pts: startOffset + Double(sampleIndex) / audioRate,
-                    samples: count))
-                sampleIndex += count
-            }
-            var padIndex = totalSamples
-            let padTotal = maxSamples
-            while padIndex < padTotal {
-                let count = min(chunkSamples, padTotal - padIndex)
-                audioChunks.append((
-                    data: Data(count: count * 2),
-                    pts: startOffset + Double(padIndex) / audioRate,
-                    samples: count))
-                padIndex += count
-            }
-            onDiag?("声音对齐：原始 \(pcm.count / 2) 采样，"
-                + "截断/补静音后 \(padTotal) 采样"
-                + "（\(String(format: "%.2f", Double(padTotal) / audioRate)) 秒），"
-                + "共 \(audioChunks.count) 块")
-        }
-
         guard writer.startWriting() else {
             throw ExportEncodeError(
                 message: writer.error?.localizedDescription ?? "编码启动失败")
         }
         writer.startSession(atSourceTime: .zero)
-
-        func writerState() -> String {
-            switch writer.status {
-            case .writing: return "writing"
-            case .completed: return "completed"
-            case .failed: return "failed"
-            case .cancelled: return "cancelled"
-            case .unknown: return "unknown"
-            @unknown default: return "other"
-            }
-        }
-        func checkAlive(deadline: Date) throws {
-            if cancelFlag.isCancelled {
-                writer.cancelWriting()
-                throw ExportEncodeError(message: "已取消", isCancelled: true)
-            }
-            if writer.status == .failed {
-                throw ExportEncodeError(
-                    message: writer.error?.localizedDescription ?? "编码失败")
-            }
-            if Date() > deadline {
-                writer.cancelWriting()
-                throw ExportEncodeError(message: "生成超时（60 秒），已停止")
-            }
-        }
-
         let deadline = Date().addingTimeInterval(60)
-        var frameIndex = 0
-        var audioIndex = 0
         var skippedFrames = 0
-        var stallSince: Date? = nil
-        var stallInput = ""
-        onProgress?(0, normFrames.count)
-        while frameIndex < normFrames.count || audioIndex < audioChunks.count {
-            try checkAlive(deadline: deadline)
-            let nextFramePTS = frameIndex < normFrames.count
-                ? normFrames[frameIndex].pts : Double.greatestFiniteMagnitude
-            let nextAudioPTS = audioIndex < audioChunks.count
-                ? audioChunks[audioIndex].pts : Double.greatestFiniteMagnitude
-            let feedVideo = nextFramePTS <= nextAudioPTS
-            guard feedVideo || audioInput != nil else { break }
-            let input = feedVideo ? videoInput : audioInput!
-            let inputName = feedVideo ? "视频" : "声音"
-            guard input.isReadyForMoreMediaData else {
-                // 就绪等待带超时：5 秒不就绪即判卡死抛错（带声时上层降无声）
-                if stallSince == nil || stallInput != inputName {
+        onProgress?(0, frames.count)
+        for (index, frame) in frames.enumerated() {
+            // 就绪等待带超时：5 秒不就绪即判卡死抛错
+            var stallSince: Date? = nil
+            while !videoInput.isReadyForMoreMediaData {
+                try encodeCheckAlive(
+                    writer: writer, deadline: deadline, cancelFlag: cancelFlag)
+                if stallSince == nil {
                     stallSince = Date()
-                    stallInput = inputName
                 } else if Date().timeIntervalSince(stallSince!) > 5 {
                     writer.cancelWriting()
                     throw ExportEncodeError(
-                        message: "编码等待超时（\(inputName)输入 5 秒未就绪，"
-                            + "已喂画面 \(frameIndex)/\(normFrames.count) 帧、"
-                            + "声音 \(audioIndex)/\(audioChunks.count) 块，"
-                            + "writer=\(writerState())）")
+                        message: "画面编码等待超时（视频输入 5 秒未就绪，"
+                            + "已喂 \(index)/\(frames.count) 帧，"
+                            + "writer=\(encodeWriterState(writer))）")
                 }
                 Thread.sleep(forTimeInterval: 0.005)
+            }
+            try encodeCheckAlive(
+                writer: writer, deadline: deadline, cancelFlag: cancelFlag)
+            onProgress?(index + 1, frames.count)
+            if (index + 1) % 30 == 0 || index + 1 == frames.count {
+                onDiag?("编码进度：画面 \(index + 1)/\(frames.count) 帧，"
+                    + "writer=\(encodeWriterState(writer))")
+            }
+            guard let image = UIImage(contentsOfFile: frame.url.path),
+                  let cgImage = image.cgImage,
+                  let pool = adaptor.pixelBufferPool
+            else {
+                skippedFrames += 1
                 continue
             }
-            stallSince = nil
-            if feedVideo {
-                let frame = normFrames[frameIndex]
-                frameIndex += 1
-                onProgress?(frameIndex, normFrames.count)
-                if frameIndex % 30 == 0 || frameIndex == normFrames.count {
-                    onDiag?("编码进度：画面 \(frameIndex)/\(normFrames.count) 帧，"
-                        + "声音 \(audioIndex)/\(audioChunks.count) 块，"
-                        + "writer=\(writerState())")
-                }
-                guard let image = UIImage(contentsOfFile: frame.url.path),
-                      let cgImage = image.cgImage,
-                      let pool = adaptor.pixelBufferPool
-                else {
-                    skippedFrames += 1
-                    continue
-                }
-                var pixelBuffer: CVPixelBuffer? = nil
-                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
-                guard let buffer = pixelBuffer else {
-                    skippedFrames += 1
-                    continue
-                }
-                CVPixelBufferLockBaseAddress(buffer, [])
-                if let context = CGContext(
-                    data: CVPixelBufferGetBaseAddress(buffer),
-                    width: Int(size.width), height: Int(size.height),
-                    bitsPerComponent: 8,
-                    bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-                    space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
-                        | CGBitmapInfo.byteOrder32Little.rawValue) {
-                    context.translateBy(x: 0, y: size.height)
-                    context.scaleBy(x: 1, y: -1)
-                    context.draw(cgImage, in: CGRect(
-                        origin: .zero, size: size))
-                }
-                CVPixelBufferUnlockBaseAddress(buffer, [])
-                let appended = adaptor.append(
-                    buffer,
-                    withPresentationTime: CMTime(
-                        seconds: frame.pts, preferredTimescale: 600))
-                if !appended {
-                    throw ExportEncodeError(
-                        message: "画面帧写入失败（第 \(frameIndex) 帧，"
-                            + "writer=\(writerState())"
-                            + (writer.error.map { "，\($0.localizedDescription)" } ?? "")
-                            + "）")
-                }
-            } else if let audioInput {
-                let chunk = audioChunks[audioIndex]
-                audioIndex += 1
-                guard let sample = makeAudioSampleBuffer(
-                    data: chunk.data, rate: audioRate,
-                    pts: chunk.pts, samples: chunk.samples) else {
-                    throw ExportEncodeError(message: "声音采样缓冲创建失败")
-                }
-                if !audioInput.append(sample) {
-                    throw ExportEncodeError(
-                        message: "声音块写入失败（第 \(audioIndex) 块，"
-                            + "writer=\(writerState())"
-                            + (writer.error.map { "，\($0.localizedDescription)" } ?? "")
-                            + "）")
-                }
+            var pixelBuffer: CVPixelBuffer? = nil
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
+            guard let buffer = pixelBuffer else {
+                skippedFrames += 1
+                continue
+            }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let context = CGContext(
+                data: CVPixelBufferGetBaseAddress(buffer),
+                width: Int(size.width), height: Int(size.height),
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                    | CGBitmapInfo.byteOrder32Little.rawValue) {
+                // 不做垂直翻转：位图内存首行即画面顶部，正常 draw
+                // 已正向；旧版多翻一次导致保存画面上下颠倒。
+                context.draw(cgImage, in: CGRect(origin: .zero, size: size))
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            let appended = adaptor.append(
+                buffer,
+                withPresentationTime: CMTime(
+                    seconds: frame.pts, preferredTimescale: 600))
+            if !appended {
+                throw ExportEncodeError(
+                    message: "画面帧写入失败（第 \(index + 1) 帧，"
+                        + "writer=\(encodeWriterState(writer))"
+                        + (writer.error.map { "，\($0.localizedDescription)" } ?? "")
+                        + "）")
             }
         }
         if skippedFrames > 0 {
             onDiag?("编码跳过 \(skippedFrames) 帧无法解码的画面")
         }
-        try checkAlive(deadline: deadline)
+        try encodeCheckAlive(
+            writer: writer, deadline: deadline, cancelFlag: cancelFlag)
         videoInput.markAsFinished()
-        audioInput?.markAsFinished()
-        let semaphore = DispatchSemaphore(value: 0)
-        writer.finishWriting { semaphore.signal() }
-        if semaphore.wait(timeout: .now() + 15) == .timedOut {
-            writer.cancelWriting()
-            throw ExportEncodeError(message: "编码收尾超时（15 秒），已停止")
-        }
-        guard writer.status == .completed else {
-            throw ExportEncodeError(
-                message: writer.error?.localizedDescription ?? "编码收尾失败")
-        }
-        let bytes = ((try? FileManager.default.attributesOfItem(
-            atPath: output.path))?[.size] as? NSNumber)?.intValue ?? 0
-        onDiag?("编码完成：writer=completed，文件 \(bytes) 字节")
-        guard bytes > 0 else {
-            throw ExportEncodeError(message: "生成文件为空")
-        }
+        try encodeFinish(writer: writer, output: output)
+        onDiag?("画面编码完成：\(frames.count) 帧，文件 \(fileBytes(output)) 字节")
     }
 
+    private nonisolated static func encodeAudioOnly(
+        chunks: [(data: Data, pts: Double, samples: Int)],
+        rate: Double, output: URL, cancelFlag: ExportCancelFlag,
+        onDiag: ((String) -> Void)? = nil) throws {
+        let writer = try AVAssetWriter(outputURL: output, fileType: .m4a)
+        let audioInput = AVAssetWriterInput(
+            mediaType: .audio,
+            outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: rate,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: 64_000,
+            ],
+            sourceFormatHint: makeAudioFormatDescription(rate: rate))
+        audioInput.expectsMediaDataInRealTime = false
+        guard writer.canAdd(audioInput) else {
+            throw ExportEncodeError(message: "声音编码器不可用")
+        }
+        writer.add(audioInput)
+        guard writer.startWriting() else {
+            throw ExportEncodeError(
+                message: writer.error?.localizedDescription ?? "声音编码启动失败")
+        }
+        writer.startSession(atSourceTime: .zero)
+        onDiag?("声音单独编码开始：\(chunks.count) 块 AAC 单声道 @\(Int(rate))Hz")
+        let deadline = Date().addingTimeInterval(60)
+        for (index, chunk) in chunks.enumerated() {
+            var stallSince: Date? = nil
+            while !audioInput.isReadyForMoreMediaData {
+                try encodeCheckAlive(
+                    writer: writer, deadline: deadline, cancelFlag: cancelFlag)
+                if stallSince == nil {
+                    stallSince = Date()
+                } else if Date().timeIntervalSince(stallSince!) > 5 {
+                    writer.cancelWriting()
+                    throw ExportEncodeError(
+                        message: "声音编码等待超时（声音输入 5 秒未就绪，"
+                            + "已喂 \(index)/\(chunks.count) 块，"
+                            + "writer=\(encodeWriterState(writer))）")
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            try encodeCheckAlive(
+                writer: writer, deadline: deadline, cancelFlag: cancelFlag)
+            guard let sample = makeAudioSampleBuffer(
+                data: chunk.data, rate: rate,
+                pts: chunk.pts, samples: chunk.samples) else {
+                throw ExportEncodeError(message: "声音采样缓冲创建失败")
+            }
+            if !audioInput.append(sample) {
+                throw ExportEncodeError(
+                    message: "声音块写入失败（第 \(index + 1) 块，"
+                        + "writer=\(encodeWriterState(writer))"
+                        + (writer.error.map { "，\($0.localizedDescription)" } ?? "")
+                        + "）")
+            }
+        }
+        try encodeCheckAlive(
+            writer: writer, deadline: deadline, cancelFlag: cancelFlag)
+        audioInput.markAsFinished()
+        try encodeFinish(writer: writer, output: output)
+        onDiag?("声音编码完成：\(chunks.count) 块，文件 \(fileBytes(output)) 字节")
+    }
+
+    private nonisolated static func muxVideoAudio(
+        video: URL, audio: URL, output: URL,
+        cancelFlag: ExportCancelFlag,
+        onDiag: ((String) -> Void)? = nil) throws {
+        let videoAsset = AVURLAsset(url: video)
+        let audioAsset = AVURLAsset(url: audio)
+        guard let videoSource = videoAsset.tracks(withMediaType: .video).first,
+              let audioSource = audioAsset.tracks(withMediaType: .audio).first
+        else {
+            throw ExportEncodeError(message: "合成失败：音视频轨缺失")
+        }
+        let composition = AVMutableComposition()
+        guard let videoTrack = composition.addMutableTrack(
+                withMediaType: .video,
+                preferredTrackID: kCMPersistentTrackID_Invalid),
+              let audioTrack = composition.addMutableTrack(
+                withMediaType: .audio,
+                preferredTrackID: kCMPersistentTrackID_Invalid)
+        else {
+            throw ExportEncodeError(message: "合成失败：无法建轨")
+        }
+        let videoDuration = videoAsset.duration
+        try videoTrack.insertTimeRange(
+            CMTimeRange(start: .zero, duration: videoDuration),
+            of: videoSource, at: .zero)
+        videoTrack.preferredTransform = videoSource.preferredTransform
+        let audioDuration = CMTimeMinimum(audioAsset.duration, videoDuration)
+        try audioTrack.insertTimeRange(
+            CMTimeRange(start: .zero, duration: audioDuration),
+            of: audioSource, at: .zero)
+        let presets = AVAssetExportSession.exportPresets(
+            compatibleWith: composition)
+        let preset = presets.contains(AVAssetExportPresetPassthrough)
+            ? AVAssetExportPresetPassthrough
+            : AVAssetExportPresetHighestQuality
+        onDiag?("音画合成导出开始：preset="
+            + (preset == AVAssetExportPresetPassthrough
+               ? "passthrough" : "highestQuality"))
+        guard let export = AVAssetExportSession(
+            asset: composition, presetName: preset) else {
+            throw ExportEncodeError(message: "合成失败：导出会话不可用")
+        }
+        try? FileManager.default.removeItem(at: output)
+        export.outputURL = output
+        export.outputFileType = .mp4
+        export.shouldOptimizeForNetworkUse = false
+        let semaphore = DispatchSemaphore(value: 0)
+        export.exportAsynchronously { semaphore.signal() }
+        let deadline = Date().addingTimeInterval(30)
+        while semaphore.wait(timeout: .now() + 0.2) == .timedOut {
+            if cancelFlag.isCancelled {
+                export.cancelExport()
+                throw ExportEncodeError(message: "已取消", isCancelled: true)
+            }
+            if Date() > deadline {
+                export.cancelExport()
+                throw ExportEncodeError(message: "合成导出超时（30 秒），已停止")
+            }
+        }
+        guard export.status == .completed else {
+            throw ExportEncodeError(
+                message: export.error?.localizedDescription ?? "合成导出失败")
+        }
+        guard fileBytes(output) > 0 else {
+            throw ExportEncodeError(message: "合成文件为空")
+        }
+        onDiag?("音画合成完成：文件 \(fileBytes(output)) 字节")
+    }
     private nonisolated static func makeAudioFormatDescription(
         rate: Double) -> CMAudioFormatDescription? {
         var asbd = AudioStreamBasicDescription(
