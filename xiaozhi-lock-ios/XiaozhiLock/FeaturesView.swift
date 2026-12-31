@@ -1,9 +1,6 @@
 import SwiftUI
 import UIKit
-import AVKit
 import Photos
-import CoreMedia
-import VideoToolbox
 
 // MARK: - 记录页（相册 / 日志 / 通知，对齐智能生活）
 
@@ -270,50 +267,40 @@ struct AlbumCoverView: View {
     }
 }
 
-/// 相册事件详情（第九版）：大图 + 事件视频解密播放。
-/// albums-media 字段（官方文档）：fileUrl/fileKey 封面图，mediaPath/mediaKey
-/// 事件视频，mediaBucket 仓库；影像 AES/CBC 文件头格式同封面解密。
+/// 相册事件详情：大图 + 事件视频官方播放器播放（第三十五版 v5.3）。
+/// albums-media 字段：fileUrl/fileKey 封面图，mediaPath/mediaKey/mediaBucket
+/// 事件视频。播放走涂鸦官方 RecordVideo 组件（RecordPlayerView），
+/// 旧容器解密探针路径已移除。
 struct AlbumDetailView: View {
     @EnvironmentObject var model: AppModel
     let item: AlbumItem
     @State private var image: UIImage? = nil
-    @State private var player: AVPlayer? = nil
     @State private var note = ""
     @State private var loadingVideo = false
-    @State private var videoFile: URL? = nil
     @State private var saving = false
     @State private var diag = ""
-    @State private var mjpegFrames: [UIImage] = []
-    @State private var mjpegIndex = 0
-    @State private var mjpegTask: Task<Void, Never>? = nil
-    @State private var frameFPS = 10
+    @State private var videoData: Data? = nil
+    @State private var videoMediaKey = ""
+    @State private var videoAngle = 90
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if !mjpegFrames.isEmpty {
-                    Image(uiImage: mjpegFrames[mjpegIndex % mjpegFrames.count])
-                        .resizable().scaledToFit()
-                        .aspectRatio(9.0 / 16.0, contentMode: .fit)
-                        .frame(maxWidth: 360).frame(maxWidth: .infinity)
-                        .background(Color.black)
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                        .onDisappear { mjpegTask?.cancel() }
-                } else if let player {
-                    // 原视频横躺：竖屏容器内旋转 90° 完整显示不裁切
-                    GeometryReader { geo in
-                        VideoPlayer(player: player)
-                            .frame(width: geo.size.height, height: geo.size.width)
-                            .rotationEffect(.degrees(Double(item.angle)))
-                            .position(x: geo.size.width / 2, y: geo.size.height / 2)
-                    }
-                    .aspectRatio(9.0 / 16.0, contentMode: .fit)
-                    .frame(maxWidth: 360)
-                    .frame(maxWidth: .infinity)
-                    .background(Color.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .onAppear { player.play() }
-                    .onDisappear { player.pause() }
+                if let videoData {
+                    RecordPlayerView(
+                        data: videoData,
+                        mediaKey: videoMediaKey,
+                        initialAngle: videoAngle,
+                        onDiag: { line in
+                            diag += "\n" + line
+                            if line.contains("播放器状态：playing") {
+                                note = ""
+                            } else if line.contains("播放器状态：fail")
+                                        || line.contains("失败")
+                                        || line.contains("未就绪") {
+                                note = "事件视频播放失败，展开诊断详情截图发我。"
+                            }
+                        })
                 } else if let image {
                     Image(uiImage: image)
                         .resizable()
@@ -336,7 +323,7 @@ struct AlbumDetailView: View {
                     Button {
                         Task { await loadVideo() }
                     } label: {
-                        Label(loadingVideo ? "视频解密中…" : "播放事件视频",
+                        Label(loadingVideo ? "正在获取视频…" : "播放事件视频",
                               systemImage: "play.circle.fill")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -346,27 +333,15 @@ struct AlbumDetailView: View {
                     .tint(.orange)
                     .disabled(loadingVideo)
                 }
-                HStack(spacing: 10) {
-                    if videoFile != nil || !mjpegFrames.isEmpty {
-                        Button {
-                            Task { await saveVideoToPhotos() }
-                        } label: {
-                            Label("保存视频到相册", systemImage: "square.and.arrow.down")
-                                .frame(maxWidth: .infinity).padding(.vertical, 4)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(saving)
+                if image != nil {
+                    Button {
+                        saveImageToPhotos()
+                    } label: {
+                        Label("保存封面图", systemImage: "photo")
+                            .frame(maxWidth: .infinity).padding(.vertical, 4)
                     }
-                    if image != nil {
-                        Button {
-                            saveImageToPhotos()
-                        } label: {
-                            Label("保存封面图", systemImage: "photo")
-                                .frame(maxWidth: .infinity).padding(.vertical, 4)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(saving)
-                    }
+                    .buttonStyle(.bordered)
+                    .disabled(saving)
                 }
                 if !note.isEmpty {
                     Text(note).font(.footnote)
@@ -402,292 +377,41 @@ struct AlbumDetailView: View {
         }
     }
 
-    /// 第二十二版：裸 mediaPath 无签名直下 COS 必 403（已实测）。
-    /// 官方方式：door-lock/media/url 换签名 media_url 再下载解密；
-    /// .mjpeg 解密后逐帧播放，保存时转码 mp4。
+    /// 官方方式：重拉最新条目 → door-lock/media/url 换签名 media_url →
+    /// 原生下载事件文件 → 官方 RecordVideo 播放器同源播放。
     private func loadVideo() async {
         loadingVideo = true; defer { loadingVideo = false }
         note = "正在获取签名视频地址…"; diag = ""
+        videoData = nil
         var cur = item
         if let fresh = await model.refreshAlbumVideo(for: item) { cur = fresh }
-        // 第二十八版：全字段打码诊断 + 未用密钥/localKey 候选
-        let keyDiag = await model.mediaKeyDiagnostics(for: cur)
-        let extraKeys = cur.extraKeys + keyDiag.extraKeys
         let signed = await model.signedAlbumVideoURL(for: cur)
+        diag = signed.diag
         guard let url = signed.url else {
             note = "事件视频暂时播不了：官方签名地址没拿到，封面可正常看和保存。"
-            diag = signed.diag
-            if !cur.fieldDiag.isEmpty { diag += "\n" + cur.fieldDiag }
-            if !keyDiag.diag.isEmpty { diag += "\n" + keyDiag.diag }
             return
         }
-        diag = signed.diag
-        if !cur.fieldDiag.isEmpty { diag += "\n" + cur.fieldDiag }
-        if !keyDiag.diag.isEmpty { diag += "\n" + keyDiag.diag }
+        guard !cur.mediaKey.isEmpty else {
+            note = "事件视频暂时播不了：这条事件没给 mediaKey，封面可正常看和保存。"
+            diag += "\nmediaKey 为空"
+            return
+        }
+        note = "正在下载事件视频…"
         guard let (data, response) = try? await URLSession.shared.data(from: url) else {
             note = "事件视频下载失败（网络错误）。"; return
         }
         let http = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard http == 200, data.count > 1024 else {
             note = "事件视频下载失败（HTTP \(http)）。"
-            diag += "\n下载 \(data.count) 字节：\(Self.maskedSnippet(data))"
+            diag += "\n下载 \(data.count) 字节"
             return
         }
-        // 第三十三版修闪退：全部探针移后台线程（此前主线程同步跑数千组合，
-        // 加上深挖 limit 溢出，点播放即闪退/被系统杀）。诊断照常保留。
-        note = "正在解密事件视频…"
-        let mediaKey = cur.mediaKey, fileKey = cur.fileKey
-        let seeds: [(name: String, value: String)] = [
-            ("file_id", cur.fileID),
-            ("upload_s", String(Int(cur.timestamp))),
-            ("upload_ms", String(Int(cur.timestamp * 1000))),
-            ("device_id", model.deviceID)]
-        let probe = await Task.detached(priority: .userInitiated) {
-            () -> (diag: String, candidates: [(name: String, plain: Data)]) in
-            var d = ""
-            // 第三十四版：子头明文组装先跑（P 帧已见明文 SEI/slice），
-            // 命中就跳过数千组合的重探针。
-            let sub = TuyaClient.mediaSubheaderPlainParse(
-                data: data, mediaKey: mediaKey, fileKey: fileKey,
-                extraKeys: extraKeys)
-            d += "\n" + sub.diag
-            var cands: [(name: String, plain: Data)] = []
-            if let plain = sub.plain {
-                cands.append((name: sub.how, plain: plain))
-                return (d, cands)
-            }
-            let container = TuyaClient.mediaContainerParse(
-                data: data, mediaKey: mediaKey, fileKey: fileKey,
-                extraKeys: extraKeys)
-            d += "\n" + container.diag
-            let chain = TuyaClient.mediaFrameChainParse(
-                data: data, mediaKey: mediaKey, fileKey: fileKey,
-                seeds: seeds, extraKeys: extraKeys)
-            d += "\n" + chain.diag
-            let deep = TuyaClient.mediaPayloadDeepParse(
-                data: data, mediaKey: mediaKey, fileKey: fileKey,
-                extraKeys: extraKeys)
-            d += "\n" + deep.diag
-            if let plain = deep.plain {
-                cands.append((name: deep.how, plain: plain))
-            }
-            if let plain = chain.plain {
-                cands.append((name: "帧链·\(chain.how)", plain: plain))
-            }
-            if let plain = container.plain {
-                cands.append((name: "容器·\(container.how)", plain: plain))
-            }
-            cands += TuyaClient.mediaPlainCandidates(
-                data: data, mediaKey: mediaKey, fileKey: fileKey,
-                extraKeys: extraKeys)
-            return (d, cands)
-        }.value
-        diag += probe.diag
-        let candidates = probe.candidates
-        for (how, rawPlain) in candidates {
-            // 偏移扫描：ftyp 不在标准位置时从 ftyp 前 4 字节截起
-            var plain = rawPlain
-            if !Self.isVideoFile(plain),
-               let range = plain.range(of: Data("ftyp".utf8),
-                                       in: 0..<min(plain.count, 8192)),
-               range.lowerBound >= 4 {
-                plain = plain.subdata(in: (range.lowerBound - 4)..<plain.count)
-            }
-            if Self.isVideoFile(plain) || Self.isTSFile(plain) {
-                let file = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("album-\(Int(cur.timestamp)).mp4")
-                do { try plain.write(to: file, options: .atomic) } catch {
-                    note = "视频落本地失败：\(error.localizedDescription)"; return
-                }
-                mjpegTask?.cancel(); mjpegFrames = []
-                videoFile = file; player = AVPlayer(url: file)
-                note = "视频已就绪（\(how)，\(plain.count / 1024) KB）。"
-                diag += "\n命中变体：\(how)"
-                return
-            }
-            // 第二十七版严格验证：帧 >2KB、真解码、尺寸合理、≥3 帧连续，
-            // 随机 SOI 不算命中（第二十六版假命中教训）。
-            let frames = TuyaClient.strictJPEGFrames(plain)
-            if frames.count >= 3 {
-                player = nil; videoFile = nil
-                mjpegFrames = frames.map { $0.rotatedClockwise(degrees: cur.angle) }
-                frameFPS = 10
-                mjpegIndex = 0
-                mjpegTask?.cancel()
-                mjpegTask = Task { @MainActor in
-                    while !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: UInt64(1_000_000_000 / max(frameFPS, 1)))
-                        if mjpegFrames.isEmpty { break }
-                        mjpegIndex = (mjpegIndex + 1) % mjpegFrames.count
-                    }
-                }
-                note = "视频已就绪（MJPEG \(frames.count) 帧，\(how)）；保存到相册时会转码为 MP4。"
-                return
-            }
-            // 第二十七版 H.264 路线：SPS/PPS/IDR 严格识别后 VT 硬解逐帧。
-            // 第三十一版：AVCC 长度前缀明文先转 Annex B 再识别/解码。
-            var h264Plain = plain
-            if TuyaClient.h264Info(h264Plain) == nil {
-                for bigEndian in [true, false] {
-                    if let annexB = TuyaClient.avccToAnnexB(plain, bigEndian: bigEndian),
-                       TuyaClient.h264Info(annexB) != nil {
-                        h264Plain = annexB; break
-                    }
-                }
-            }
-            if let info = TuyaClient.h264Info(h264Plain) {
-                let decoded = Self.decodeH264Frames(h264Plain, sps: info.sps, pps: info.pps)
-                if decoded.count >= 3 {
-                    player = nil; videoFile = nil
-                    mjpegFrames = decoded.map { $0.rotatedClockwise(degrees: cur.angle) }
-                    frameFPS = 20
-                    mjpegIndex = 0
-                    mjpegTask?.cancel()
-                    mjpegTask = Task { @MainActor in
-                        while !Task.isCancelled {
-                            try? await Task.sleep(nanoseconds: UInt64(1_000_000_000 / max(frameFPS, 1)))
-                            if mjpegFrames.isEmpty { break }
-                            mjpegIndex = (mjpegIndex + 1) % mjpegFrames.count
-                        }
-                    }
-                    note = "视频已就绪（H.264 \(info.width)×\(info.height) \(decoded.count) 帧，\(how)）；保存到相册时会转码为 MP4。"
-                    diag += "\n严格命中 H.264：\(how)"
-                    return
-                }
-            }
-        }
-        note = "事件视频解密后识别不出格式，暂时播不了。"
-        diag += "\n下载 \(data.count) 字节，mediaKey 长 \(cur.mediaKey.count)，\(candidates.count) 个候选严格验证均未命中。"
+        diag += "\n下载 \(data.count) 字节，mediaKey 长 \(cur.mediaKey.count)，angle \(cur.angle)"
+        videoMediaKey = cur.mediaKey
+        videoAngle = cur.angle
+        videoData = data
+        note = "官方播放器加载中…"
     }
-
-    static func isVideoFile(_ d: Data) -> Bool {
-        d.count > 12 && d.subdata(in: 4..<8) == Data("ftyp".utf8)
-    }
-
-    static func isTSFile(_ d: Data) -> Bool {
-        d.count > 376 && d[0] == 0x47 && d[188] == 0x47 && d[376] == 0x47
-    }
-
-    /// 第二十七版：H.264 Annex B → VT 硬解逐帧出图（同步解码）。
-    /// AU 分组：slice NAL 的 first_mb_in_slice=0 且当前 AU 已有 slice 时开新 AU。
-    static func decodeH264Frames(_ d: Data, sps: Data, pps: Data) -> [UIImage] {
-        var desc: CMVideoFormatDescription? = nil
-        let st: OSStatus = sps.withUnsafeBytes { spsRaw in
-            pps.withUnsafeBytes { ppsRaw in
-                let pointers: [UnsafePointer<UInt8>] = [
-                    spsRaw.baseAddress!.assumingMemoryBound(to: UInt8.self),
-                    ppsRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)]
-                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    allocator: kCFAllocatorDefault, parameterSetCount: 2,
-                    parameterSetPointers: pointers,
-                    parameterSetSizes: [sps.count, pps.count],
-                    nalUnitHeaderLength: 4, formatDescriptionOut: &desc)
-            }
-        }
-        guard st == noErr, let desc else { return [] }
-        final class Box: @unchecked Sendable { var images: [UIImage] = [] }
-        let box = Box()
-        var session: VTDecompressionSession? = nil
-        // 新 SDK 的 DecodeFrame 必须带 completionHandler，帧在 handler 里收；
-        // record 回调留空避免重复收帧。
-        let callback: VTDecompressionOutputCallback = { _, _, _, _, _, _, _ in }
-        var record = VTDecompressionOutputCallbackRecord(
-            decompressionOutputCallback: callback,
-            decompressionOutputRefCon: Unmanaged.passUnretained(box).toOpaque())
-        let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-        guard VTDecompressionSessionCreate(
-            allocator: kCFAllocatorDefault, formatDescription: desc,
-            decoderSpecification: nil, imageBufferAttributes: attrs as CFDictionary,
-            outputCallback: &record, decompressionSessionOut: &session) == noErr,
-            let session else { return [] }
-        defer { VTDecompressionSessionInvalidate(session) }
-
-        func firstMbIsZero(_ nal: Data) -> Bool {
-            // slice header 首个 ue(v) first_mb_in_slice：跳过 NAL 头与防竞争字节后读位
-            var bits: [UInt8] = []
-            let b = [UInt8](nal.dropFirst())
-            var i = 0
-            while i < b.count, bits.count < 4 {
-                if i + 2 < b.count, b[i] == 0, b[i + 1] == 0, b[i + 2] == 3 {
-                    bits.append(0); bits.append(0); i += 3
-                } else { bits.append(b[i]); i += 1 }
-            }
-            guard let first = bits.first else { return true }
-            return first & 0x80 != 0 // ue(v) 以 1 开头即值为 0
-        }
-        var aus: [[Data]] = []
-        var current: [Data] = []
-        var currentHasSlice = false
-        for nal in TSDemuxer.splitNALs(d) {
-            guard let first = nal.first, first & 0x80 == 0 else { continue }
-            let type = first & 0x1F
-            if type == 9 { // AUD：新 AU 起点
-                if currentHasSlice { aus.append(current); current = []; currentHasSlice = false }
-                continue
-            }
-            if (type == 1 || type == 5), currentHasSlice, firstMbIsZero(nal) {
-                aus.append(current); current = []; currentHasSlice = false
-            }
-            if type == 1 || type == 5 { currentHasSlice = true }
-            if type != 7, type != 8 { current.append(nal) }
-            if aus.count >= 600 { break }
-        }
-        if currentHasSlice { aus.append(current) }
-
-        for (idx, au) in aus.enumerated() {
-            var avcc = Data()
-            for nal in au {
-                var len = UInt32(nal.count).bigEndian
-                withUnsafeBytes(of: &len) { avcc.append(contentsOf: $0) }
-                avcc.append(nal)
-            }
-            var block: CMBlockBuffer? = nil
-            guard CMBlockBufferCreateWithMemoryBlock(
-                allocator: kCFAllocatorDefault, memoryBlock: nil,
-                blockLength: avcc.count, blockAllocator: kCFAllocatorDefault,
-                customBlockSource: nil, offsetToData: 0, dataLength: avcc.count,
-                flags: 0, blockBufferOut: &block) == noErr, let block,
-                avcc.withUnsafeBytes({ raw in
-                    CMBlockBufferReplaceDataBytes(
-                        with: raw.baseAddress!, blockBuffer: block,
-                        offsetIntoDestination: 0, dataLength: avcc.count)
-                }) == noErr else { continue }
-            var timing = CMSampleTimingInfo(
-                duration: CMTime(value: 1, timescale: 20),
-                presentationTimeStamp: CMTime(value: CMTimeValue(idx), timescale: 20),
-                decodeTimeStamp: .invalid)
-            var sample: CMSampleBuffer? = nil
-            var size = avcc.count
-            guard CMSampleBufferCreateReady(
-                allocator: kCFAllocatorDefault, dataBuffer: block,
-                formatDescription: desc, sampleCount: 1,
-                sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-                sampleSizeEntryCount: 1, sampleSizeArray: &size,
-                sampleBufferOut: &sample) == noErr, let sample else { continue }
-            VTDecompressionSessionDecodeFrame(
-                session, sampleBuffer: sample, flags: [], infoFlagsOut: nil,
-                completionHandler: { status, _, imageBuffer, _, _, _ in
-                    guard status == noErr, let imageBuffer else { return }
-                    let ci = CIImage(cvPixelBuffer: imageBuffer)
-                    if let cg = CIContext().createCGImage(ci, from: ci.extent) {
-                        box.images.append(UIImage(cgImage: cg))
-                    }
-                })
-            if box.images.count >= 600 { break }
-        }
-        VTDecompressionSessionWaitForAsynchronousFrames(session)
-        return box.images
-    }
-
-    static func maskedSnippet(_ data: Data) -> String {
-        guard let text = String(data: data.prefix(600), encoding: .utf8) else { return "" }
-        let masked = text.replacingOccurrences(
-            of: "[A-Za-z0-9+/=_-]{24,}", with: "•••", options: .regularExpression)
-        return String(masked.prefix(200)).replacingOccurrences(of: "\n", with: " ")
-    }
-
-    // MARK: 保存到系统相册（第二十版追加）
 
     private func saveImageToPhotos() {
         guard let image else { return }
@@ -711,143 +435,6 @@ struct AlbumDetailView: View {
             }
         }
     }
-
-    private func saveVideoToPhotos() async {
-        if videoFile == nil, !mjpegFrames.isEmpty {
-            saving = true; defer { saving = false }
-            note = "正在把 MJPEG 转码为 MP4…"
-            guard let mp4 = await Self.transcodeMJPEG(mjpegFrames, fps: frameFPS) else {
-                note = "MJPEG 转码失败，视频没存上。"; return
-            }
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else {
-                note = "相册权限没开，去系统设置里允许"; return
-            }
-            do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: mp4)
-                }
-                note = "视频已保存到相册（MJPEG 已转码 MP4，方向已修正）"
-            } catch { note = "保存失败：\(error.localizedDescription)" }
-            return
-        }
-        guard let videoFile else { return }
-        saving = true
-        defer { saving = false }
-        note = "正在导出方向修正后的视频…"
-        // 先导出顺时针 90° 修正版，失败则存原文件并如实说明
-        var toSave = videoFile
-        var rotated = true
-        if let exported = await Self.exportRotated(videoFile, degrees: item.angle) {
-            toSave = exported
-        } else {
-            rotated = false
-        }
-        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        guard status == .authorized || status == .limited else {
-            note = "相册权限没开，去系统设置里允许"; return
-        }
-        do {
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: toSave)
-            }
-            note = rotated ? "视频已保存到相册（方向已修正）"
-                           : "视频已保存到相册（方向修正导出失败，存的是原方向）"
-        } catch {
-            note = "保存失败：\(error.localizedDescription)"
-        }
-    }
-
-    /// MJPEG 帧序列转 MP4（10fps，与逐帧播放一致）。
-    static func transcodeMJPEG(_ frames: [UIImage], fps: Int = 10) async -> URL? {
-        guard let first = frames.first, let cg = first.cgImage else { return nil }
-        let w = cg.width - cg.width % 2, h = cg.height - cg.height % 2
-        let out = FileManager.default.temporaryDirectory
-            .appendingPathComponent("album-mjpeg-\(Int(Date().timeIntervalSince1970)).mp4")
-        guard let writer = try? AVAssetWriter(outputURL: out, fileType: .mp4) else { return nil }
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: w, AVVideoHeightKey: h])
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: input, sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
-                kCVPixelBufferWidthKey as String: w,
-                kCVPixelBufferHeightKey as String: h])
-        guard writer.canAdd(input) else { return nil }
-        writer.add(input); writer.startWriting(); writer.startSession(atSourceTime: .zero)
-        for (idx, frame) in frames.enumerated() {
-            while !input.isReadyForMoreMediaData {
-                try? await Task.sleep(nanoseconds: 10_000_000)
-            }
-            var pb: CVPixelBuffer?
-            CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32ARGB, nil, &pb)
-            guard let pb else { return nil }
-            CVPixelBufferLockBaseAddress(pb, [])
-            if let ctx = CGContext(data: CVPixelBufferGetBaseAddress(pb),
-                                   width: w, height: h, bitsPerComponent: 8,
-                                   bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
-                                   space: CGColorSpaceCreateDeviceRGB(),
-                                   bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue),
-               let fcg = frame.cgImage {
-                ctx.draw(fcg, in: CGRect(x: 0, y: 0, width: w, height: h))
-            }
-            CVPixelBufferUnlockBaseAddress(pb, [])
-            adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(idx), timescale: CMTimeScale(max(fps, 1))))
-        }
-        input.markAsFinished()
-        await writer.finishWriting()
-        return writer.status == .completed ? out : nil
-    }
-
-    /// 把横躺视频导出为顺时针旋转后的竖屏文件（angle=90 时）。
-    static func exportRotated(_ url: URL, degrees: Int) async -> URL? {
-        let deg = ((degrees % 360) + 360) % 360
-        guard deg == 90 || deg == 270 else { return url }
-        let asset = AVURLAsset(url: url)
-        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
-              let natural = try? await track.load(.naturalSize),
-              let duration = try? await asset.load(.duration)
-        else { return nil }
-        let comp = AVMutableComposition()
-        guard let compTrack = comp.addMutableTrack(
-            withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
-              (try? compTrack.insertTimeRange(
-                CMTimeRange(start: .zero, duration: duration),
-                of: track, at: .zero)) != nil
-        else { return nil }
-        if let audio = try? await asset.loadTracks(withMediaType: .audio).first,
-           let compAudio = comp.addMutableTrack(
-            withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-            try? compAudio.insertTimeRange(
-                CMTimeRange(start: .zero, duration: duration), of: audio, at: .zero)
-        }
-        let instruction = AVMutableVideoCompositionInstruction()
-        instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
-        let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: compTrack)
-        // 顺时针 90°：先平移再旋转（与封面图 rotatedClockwise 同向）
-        let transform = deg == 90
-            ? CGAffineTransform(translationX: natural.height, y: 0)
-                .rotated(by: .pi / 2)
-            : CGAffineTransform(translationX: 0, y: natural.width)
-                .rotated(by: -.pi / 2)
-        layer.setTransform(transform, at: .zero)
-        instruction.layerInstructions = [layer]
-        let videoComp = AVMutableVideoComposition()
-        videoComp.instructions = [instruction]
-        videoComp.renderSize = CGSize(width: natural.height, height: natural.width)
-        videoComp.frameDuration = CMTime(value: 1, timescale: 30)
-        let out = FileManager.default.temporaryDirectory
-            .appendingPathComponent("album-rotated-\(Int(Date().timeIntervalSince1970)).mp4")
-        guard let session = AVAssetExportSession(
-            asset: comp, presetName: AVAssetExportPresetHighestQuality)
-        else { return nil }
-        session.videoComposition = videoComp
-        session.outputURL = out
-        session.outputFileType = .mp4
-        await session.export()
-        return session.status == .completed ? out : nil
-    }
-
 }
 
 // MARK: - 功能页（临时密码 / 成员 / 联动 / 锁设置）
