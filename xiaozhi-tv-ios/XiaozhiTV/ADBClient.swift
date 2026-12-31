@@ -416,7 +416,7 @@ final class CarModel: ObservableObject {
         let phoneDesc = phoneIP.isEmpty ? "手机 WiFi IP 没拿到"
             : "手机 \(phoneIP)（\(subnetBase(phoneIP) ?? "?").0/24）"
         if o[0] == 198, o[1] == 18 || o[1] == 19 {
-            return "\(target) 是 198.18.0.0/15 保留网段，多为车内以太网地址，不是车机连 WiFi 后分到的地址，手机经 WiFi 大概率连不上。\(phoneDesc)；请改填车机 WiFi 的 192.168 / 172.20 / 10 开头地址，或先点扫描。仍可点连接尝试。"
+            return "\(target) 是 198.18.0.0/15 保留网段，多为车内以太网地址，不是车机在当前网络里的地址，手机大概率连不上。\(phoneDesc)；若手机连的是车机热点，车机就是网关，去 iPhone 设置→无线局域网→当前热点，里面的「路由器」地址就是车机 IP，填那个（不要填 \(target)）；若手机车机连同一家里 WiFi，改填车机 WiFi 的 192.168 / 172.20 / 10 开头地址。也可以先点扫描，扫描会优先探网关 .1。仍可点连接尝试。"
         }
         if o[0] == 127 {
             return "\(target) 是回环地址（127.0.0.0/8），指的是设备自己，不是车机在局域网里的地址。\(phoneDesc)；请改填车机 WiFi 地址，或先点扫描。"
@@ -429,7 +429,7 @@ final class CarModel: ObservableObject {
         }
         if let phoneBase = subnetBase(phoneIP), let targetBase = subnetBase(target),
            phoneBase != targetBase {
-            return "目标 \(target) 与\(phoneDesc)不在同一 /24 网段，可能不是同一 WiFi，或中间隔了路由器网段。确认手机与车机连同一个 WiFi（或车机连手机热点）后再连；仍可点连接尝试。"
+            return "目标 \(target) 与\(phoneDesc)不在同一 /24 网段，可能不是同一 WiFi，或中间隔了路由器网段。若手机连的是车机热点，车机是网关，填 iPhone 设置→无线局域网→当前热点里的「路由器」地址；否则确认手机与车机连同一个 WiFi 后再连。仍可点连接尝试。"
         }
         if phoneIP.isEmpty {
             return "没拿到手机 WiFi IP，确认手机连着家里 WiFi 或开着热点、且已允许本地网络权限。目标 \(target)，仍可点连接尝试。"
@@ -602,7 +602,7 @@ final class CarModel: ObservableObject {
                 }
                 setState(.timeout)
                 throw ADBError.connectTimeout(
-                    "连接超时：\(ip):5555 无响应。地址可能不可达（填的不是车机 WiFi 地址、手机车机不在同一 WiFi），或无线 ADB 没对外开放。手机 IP \(myIP.isEmpty ? "未知" : myIP)，先扫描局域网确认车机地址，再去应用管家「实验室」确认已开启无线 ADB")
+                    "连接超时：\(ip):5555 无响应。地址可能不可达，或无线 ADB 没对外开放/没监听当前接口。手机 IP \(myIP.isEmpty ? "未知" : myIP)；若手机连车机热点，车机是网关，改填 iPhone 设置→无线局域网→当前热点里的「路由器」地址；先扫描局域网（优先探网关 .1），再去应用管家「实验室」确认已开启无线 ADB")
             }
             try await Task.sleep(nanoseconds: 80_000_000)
         }
@@ -1017,11 +1017,19 @@ final class CarModel: ObservableObject {
             self.found = []
             self.phoneIP = myIP
         }
-        setStatus("手机 IP \(myIP)，扫描 \(base).0/24 的 5555 端口…")
-        log("扫描开始：手机 IP \(myIP)，网段 \(base).0/24")
+        setStatus("手机 IP \(myIP)，扫描 \(base).0/24 的 5555 端口（先探网关 \(base).1）…")
+        log("扫描开始：手机 IP \(myIP)，网段 \(base).0/24，先探网关 \(base).1")
         Task {
             var hits: [String] = []
-            let ips = (1...254).map { "\(base).\($0)" }.filter { $0 != myIP }
+            // 手机连车机热点时车机就是网关，先单独探 .1，命中立刻显示
+            let gateway = "\(base).1"
+            if gateway != myIP, await Self.probe5555(gateway) {
+                hits.append(gateway)
+                await MainActor.run { self.found = [FoundCar(ip: gateway)] }
+                self.setStatus("网关 \(gateway) 的 5555 开放（手机连车机热点时这就是车机），点选连接；继续扫其余地址…")
+                self.log("扫描命中网关 \(gateway):5555")
+            }
+            let ips = (2...254).map { "\(base).\($0)" }.filter { $0 != myIP }
             for batchStart in stride(from: 0, to: ips.count, by: 32) {
                 let batch = Array(ips[batchStart..<min(batchStart + 32, ips.count)])
                 let batchHits = await withTaskGroup(of: String?.self) { group in
@@ -1033,13 +1041,19 @@ final class CarModel: ObservableObject {
                     return r
                 }
                 hits.append(contentsOf: batchHits)
-                let sorted = hits.sorted { (Int($0.split(separator: ".").last ?? "0") ?? 0)
-                    < (Int($1.split(separator: ".").last ?? "0") ?? 0) }
+                // 网关 .1 排最前，其余按末段数字
+                let sorted = hits.sorted {
+                    let a = Int($0.split(separator: ".").last ?? "0") ?? 0
+                    let b = Int($1.split(separator: ".").last ?? "0") ?? 0
+                    if a == 1 { return true }
+                    if b == 1 { return false }
+                    return a < b
+                }
                 await MainActor.run { self.found = sorted.map { FoundCar(ip: $0) } }
             }
             await MainActor.run { self.scanning = false }
             if hits.isEmpty {
-                setStatus("没扫到开放 5555 的设备（手机 \(myIP)，网段 \(base).0/24）：去车机应用管家「实验室」确认已点临时/永久开启无线 ADB——只显示「ADB 已连接」不够，那是车机本机通道；再确认手机与车机连同一 WiFi（或车机连手机热点）后重扫")
+                setStatus("没扫到开放 5555 的设备（手机 \(myIP)，网段 \(base).0/24，网关 \(base).1 也没响应）：两种可能——无线 ADB 没对外开放（去应用管家「实验室」确认已点临时/永久开启，只显示「ADB 已连接」不够），或 adbd 只监听车机 WiFi 接口、没监听热点接口（手机连车机热点时会出现）。可改让手机与车机连同一家里 WiFi 再扫；连热点时车机 IP 看 iPhone 设置→无线局域网→当前热点里的「路由器」地址，手动填它连接试一次")
             } else {
                 setStatus("扫到 \(hits.count) 台开放 5555 的设备，点选连接（未验证是否为车机）")
             }
