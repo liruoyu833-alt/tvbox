@@ -8,4 +8,4 @@ v1.5 新增车机模式（同一 IPA 顶部切换，记住上次模式）：iPho
 
 v1.5.1 修复车机首测连接诊断：IP 输入自动剥离 :5555/全角冒号并校验 IPv4，显示手机 WiFi IP 与网段，198.18 保留网段/回环/链路本地/跨网段明确警告，非法地址/连接被拒/超时无响应/等待授权分开提示，扫描优先探网关 .1（手机连车机热点时车机即网关，如 192.168.15.1，IP 看 iPhone 无线局域网当前热点的「路由器」地址；填网关仍超时指向无线 ADB 未对外开放/热点接口未监听，引导应用管家实验室临时开启后重连），无结果区分无线 ADB 未对外开放与热点接口未监听并提示去应用管家「实验室」开启；车机页底部留白加大、状态不重复显示。
 
-v1.5.2 修复车机 ADB 握手：实测 TCP 连上 198.18.34.15:5555、CNXN 后约 3 秒被车机关闭且未收到 AUTH；一次连接内自动依次试 A legacy version+features banner、B 当前 version+空 banner、C legacy 小 maxdata 三种 CNXN 策略，收到 AUTH/CNXN 立即锁定，等待授权给足 75 秒；诊断日志记录每种策略的 version/maxdata/banner、TCP ready 与关闭耗时、收到字节、首帧与未知帧头 hex，状态区分 CNXN 后被关闭（未收到 AUTH）。车机已永久开启 ADB 时该现象更可能是 adbd 协议兼容或过滤，文案不再以未开启无线 ADB 为首要原因。
+v1.5.2 修复车机 ADB 握手：实测 TCP 连上 198.18.34.15:5555、CNXN 后约 3 秒被车机关闭且未收到 AUTH；一次连接内自动依次试 A dadb 式 legacy version+1MiB maxdata+features 分号 banner（甲壳虫已实测连通该车机）、B 当前 version+空 banner、C legacy 小 maxdata 三种 CNXN 策略，收到 AUTH/CNXN 立即锁定，等待授权给足 75 秒；诊断日志记录每种策略的 version/maxdata/banner、TCP ready 与关闭耗时、收到字节、首帧与未知帧头 hex，状态区分 CNXN 后被关闭（未收到 AUTH）。车机已永久开启 ADB 时该现象更可能是 adbd 协议兼容或过滤，文案不再以未开启无线 ADB 为首要原因。

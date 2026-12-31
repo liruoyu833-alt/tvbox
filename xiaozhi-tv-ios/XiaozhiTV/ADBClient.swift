@@ -257,7 +257,7 @@ private enum ADBCmd {
 
 /// CNXN 握手策略：一次点连接内按 A→B→C 依次试，收到 AUTH/CNXN 立即锁定不再切换。
 /// 领克 OSN Android 9 改版 adbd 在新版 version/空 banner 下可能直接关闭连接（实测约 3 秒、未收到 AUTH），
-/// 故先试 legacy version + features banner，再试当前写法，最后试 legacy 小包。
+/// 故先试 dadb 式 legacy version + 1MiB + features 分号 banner，再试当前写法，最后试 legacy 小包。
 private struct HandshakeStrategy {
     let name: String
     let version: UInt32
@@ -266,11 +266,13 @@ private struct HandshakeStrategy {
     var versionText: String { String(format: "0x%08x", version) }
     var bannerText: String { banner.replacingOccurrences(of: "\0", with: "\\0") }
     static let ordered: [HandshakeStrategy] = [
+        // dadb 式（甲壳虫类客户端常用库，已实测能连通该车机 adbd）：
+        // legacy version、1MiB maxdata、features 后带分号再 NUL，旧 Android 对分号敏感
         HandshakeStrategy(
-            name: "A legacy-features",
+            name: "A dadb-legacy-features",
             version: 0x0100_0000,
-            maxData: 256 * 1024,
-            banner: "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,abb,abb_exec,remount_shell,sendrecv_v2\0"),
+            maxData: 1024 * 1024,
+            banner: "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,abb,abb_exec,remount_shell,sendrecv_v2;\0"),
         HandshakeStrategy(
             name: "B current",
             version: 0x0100_0001,
