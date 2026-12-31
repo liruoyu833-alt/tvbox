@@ -279,6 +279,14 @@ final class TVModel: ObservableObject {
     private var installSentAt: Date?
     private var installReplied = false
     private var pendingOpen: (label: String, package: String, at: Date)?
+    private var openFallbacks: [String] = []          // OPEN 无回复时逐个试的候选包名
+    private var pendingShortcut: (label: String, keywords: [String], candidates: [String])?
+    private var appsSilent = false                    // 连接后自动拉列表不刷状态行
+    private var lastReceived = Date.distantPast
+    private var userDisconnected = false              // 用户手动断开：回前台不自动重连
+    private var backgroundedAt: Date?
+    private var reconnecting = false
+    private var probeToken = 0
 
     var clientId: String {
         if let v = UserDefaults.standard.string(forKey: "tvClientId") { return v }
@@ -320,6 +328,7 @@ final class TVModel: ObservableObject {
     func connect(ip: String) {
         let ip = ip.trimmingCharacters(in: .whitespaces)
         guard !ip.isEmpty else { setStatus("IP 为空"); return }
+        userDisconnected = false
         disconnect(silent: true)
         connecting = true
         tvIP = ip
@@ -336,10 +345,12 @@ final class TVModel: ObservableObject {
                     self.sendRaw("159>>小智多屏>>1>>\(self.clientId)>>1", forcePlain: true)
                     self.receiveLoop(c)
                 case .failed(let e):
-                    self.connecting = false; self.connected = false
-                    self.setStatus("连接失败：\(e)（确认电视开机、同一 WiFi）")
+                    self.connecting = false; self.connected = false; self.handshaked = false
+                    self.heartbeat?.invalidate(); self.heartbeat = nil
+                    self.setStatus("连接失败：\(e)（确认电视开机、同一 WiFi，可点设备卡手动重试）")
                 case .cancelled:
-                    self.connecting = false
+                    self.connecting = false; self.handshaked = false
+                    self.heartbeat?.invalidate(); self.heartbeat = nil
                     if self.connected { self.setStatus("连接已断开") }
                     self.connected = false
                 default: break
@@ -359,7 +370,53 @@ final class TVModel: ObservableObject {
         heartbeat?.invalidate(); heartbeat = nil
         conn?.cancel(); conn = nil
         connected = false; connecting = false; handshaked = false
-        if !silent { setStatus("已断开") }
+        pendingOpen = nil; openFallbacks = []; pendingShortcut = nil
+        if !silent {
+            userDisconnected = true   // 手动断开：回前台不要自动重连
+            setStatus("已断开")
+        }
+    }
+
+    // MARK: 前后台与自动重连
+    func appDidEnterBackground() {
+        backgroundedAt = Date()
+        log("App 进后台（不断开连接，回前台探活/重连）")
+    }
+
+    func appDidBecomeActive() {
+        guard !userDisconnected else { return }
+        let ip = !tvIP.isEmpty ? tvIP : lastIP
+        guard !ip.isEmpty, !connecting else { return }
+        let bgSecs = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundedAt = nil
+        if connected, conn != nil, bgSecs < 10,
+           Date().timeIntervalSince(lastReceived) < 15 {
+            // 短暂切后台：先探活，3秒没回音再重建连接
+            startHeartbeat()
+            probeToken += 1
+            let token = probeToken
+            let probeAt = Date()
+            log("回前台探活：发 136 查音量")
+            sendRaw("136>>"); sendRaw("140>>")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.probeToken == token, !self.userDisconnected,
+                      !self.connecting else { return }
+                if self.lastReceived < probeAt {
+                    self.log("探活无回复，连接已失效，重建 socket 重连")
+                    self.reconnect(ip: ip)
+                }
+            }
+        } else {
+            // 长时间后台/心跳超时/已断：直接重建 socket、重走 159 握手
+            reconnect(ip: ip)
+        }
+    }
+
+    private func reconnect(ip: String) {
+        guard !connecting else { return }
+        reconnecting = true
+        setStatus("回到前台，正在重新连接电视 \(ip)…")
+        connect(ip: ip)   // 内部先静默断旧连接，再新建 socket 发 159 握手
     }
 
     private func receiveLoop(_ c: NWConnection) {
@@ -372,7 +429,7 @@ final class TVModel: ObservableObject {
                 }
                 if isComplete || error != nil {
                     if self.connected { self.setStatus("电视断开了连接\(error.map { "：\($0)" } ?? "")") }
-                    self.connected = false; self.connecting = false
+                    self.connected = false; self.connecting = false; self.handshaked = false
                     self.heartbeat?.invalidate(); self.heartbeat = nil
                     return
                 }
@@ -451,6 +508,7 @@ final class TVModel: ObservableObject {
     }
 
     private func handleMessage(_ msg: String) {
+        lastReceived = Date()
         let fields = msg.components(separatedBy: ">>")
         let cmd = fields.first ?? ""
         if cmd != "150" { log("← \(String(msg.prefix(160)))") }
@@ -465,9 +523,11 @@ final class TVModel: ObservableObject {
             handshaked = true; connected = true; connecting = false
             UserDefaults.standard.set(tvIP, forKey: "tvLastIP")
             if !macFull.isEmpty { UserDefaults.standard.set(macFull, forKey: "tvMAC") }
-            setStatus("已连接 \(model.isEmpty ? tvIP : model)（算法\(algo)\(encrypted ? " AES" : " 明文")）")
+            setStatus("\(reconnecting ? "已重新连接" : "已连接") \(model.isEmpty ? tvIP : model)（算法\(algo)\(encrypted ? " AES" : " 明文")）")
+            reconnecting = false
             startHeartbeat()
             sendRaw("136>>"); sendRaw("140>>"); sendRaw("239>>1")
+            loadApps(silent: true)   // 缓存应用列表，网络/设置/U盘等按钮按名匹配包名
         case "130":
             if fields.count > 1, let v = Double(fields[1]) { volume = v }
         case "131":
@@ -548,7 +608,12 @@ final class TVModel: ObservableObject {
                                   isSystem: flag == "0"))
             }
             apps = list.sorted { ($0.isSystem ? 1 : 0, $0.name) < ($1.isSystem ? 1 : 0, $1.name) }
-            setStatus("应用列表 \(apps.count) 个")
+            if !appsSilent { setStatus("应用列表 \(apps.count) 个") }
+            appsSilent = false
+            if let sc = pendingShortcut {
+                pendingShortcut = nil
+                matchAndOpen(label: sc.label, keywords: sc.keywords, candidates: sc.candidates)
+            }
         case "INSTALL":
             installReplied = true
             installReply = msg
@@ -568,7 +633,7 @@ final class TVModel: ObservableObject {
         case "OPEN":
             if let p = pendingOpen {
                 setStatus("电视已回复，正在打开\(p.label)")
-                pendingOpen = nil
+                pendingOpen = nil; openFallbacks = []
             } else {
                 setStatus("已请求启动应用")
             }
@@ -580,29 +645,90 @@ final class TVModel: ObservableObject {
         }
     }
 
-    func loadApps() {
+    func loadApps(silent: Bool = false) {
         guard require() else { return }
         appsLoading = true
+        appsSilent = silent
         sendRaw("223>>GET")
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-            if self?.appsLoading == true {
-                self?.appsLoading = false
-                self?.setStatus("应用列表没回应（8秒超时），看诊断")
+            guard let self, self.appsLoading else { return }
+            self.appsLoading = false
+            if let sc = self.pendingShortcut {
+                // 列表没拉到：不盲发一串 OPEN，只试第一个候选并明说
+                self.pendingShortcut = nil
+                self.log("应用列表超时未回，\(sc.label) 只试第一个候选包名")
+                if let first = sc.candidates.first {
+                    self.setStatus("应用列表没拉到，只试候选包名打开\(sc.label)：\(first)")
+                    self.openApp(package: first, label: sc.label)
+                } else {
+                    self.setStatus("应用列表没拉到，无法匹配\(sc.label)，稍后再试")
+                }
+            } else if !silent {
+                self.setStatus("应用列表没回应（8秒超时），看诊断")
             }
+            self.appsSilent = false
         }
     }
 
-    /// 打开电视应用（223 OPEN）；4秒无回复明说，不假装成功
-    func openApp(package: String, label: String) {
+    /// 网络/设置/U盘/用户中心：先按应用名在电视应用列表里匹配真实包名再 OPEN，
+    /// 匹配不到才逐个试候选包名（等回复/超时再试下一个，不盲发）
+    func openShortcut(label: String, keywords: [String], candidates: [String]) {
+        guard require() else { return }
+        if apps.isEmpty {
+            pendingShortcut = (label, keywords, candidates)
+            setStatus("正在拉电视应用列表，匹配「\(label)」…")
+            loadApps(silent: true)
+        } else {
+            matchAndOpen(label: label, keywords: keywords, candidates: candidates)
+        }
+    }
+
+    private func matchAndOpen(label: String, keywords: [String], candidates: [String]) {
+        // 优先名称完全相等，其次包含关键词（同关键词内取名称最短的，系统/用户应用都算）
+        for kw in keywords {
+            if let hit = apps.first(where: { $0.name.caseInsensitiveCompare(kw) == .orderedSame }) {
+                log("匹配「\(label)」→ 应用「\(hit.name)」包名 \(hit.package)")
+                openApp(package: hit.package, label: "\(label)（\(hit.name)）")
+                return
+            }
+        }
+        for kw in keywords {
+            let hits = apps.filter { $0.name.range(of: kw, options: .caseInsensitive) != nil }
+                .sorted { $0.name.count < $1.name.count }
+            if let hit = hits.first {
+                log("匹配「\(label)」→ 应用「\(hit.name)」包名 \(hit.package)（关键词 \(kw)）")
+                openApp(package: hit.package, label: "\(label)（\(hit.name)）")
+                return
+            }
+        }
+        log("应用列表 \(apps.count) 个里没匹配到「\(label)」（关键词 \(keywords.joined(separator: "/"))），逐个试候选包名：\(candidates.joined(separator: ", "))")
+        guard let first = candidates.first else {
+            setStatus("电视应用列表里没找到「\(label)」，在电视应用管理里核对")
+            return
+        }
+        setStatus("列表里没找到「\(label)」，试候选包名 \(first)…")
+        openApp(package: first, label: label, fallbacks: Array(candidates.dropFirst()))
+    }
+
+    /// 打开电视应用（223 OPEN）；4秒无回复明说，不假装成功；有候选则间隔逐个试
+    func openApp(package: String, label: String, fallbacks: [String] = []) {
         guard require() else { return }
         pendingOpen = (label, package, Date())
+        openFallbacks = fallbacks
         log("打开应用 \(label)：223>>OPEN>>\(package)")
         sendRaw("223>>OPEN>>\(package)")
         setStatus("已发送打开\(label)（\(package)），等电视回复…")
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
             guard let self, let p = self.pendingOpen, p.package == package else { return }
             self.pendingOpen = nil
-            self.setStatus("电视未回复打开\(p.label)（包名 \(p.package) 可能不对，在电视应用管理里核对包名）")
+            if let next = self.openFallbacks.first {
+                let rest = Array(self.openFallbacks.dropFirst())
+                self.log("\(p.package) 无回复，试下一个候选 \(next)")
+                self.setStatus("\(p.package) 没回复，试下一个候选包名 \(next)…")
+                self.openApp(package: next, label: p.label, fallbacks: rest)
+            } else {
+                self.setStatus("电视未回复打开\(p.label)（包名 \(p.package) 可能不对，在电视应用管理里核对包名）")
+            }
         }
     }
 

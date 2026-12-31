@@ -117,6 +117,12 @@ extension View {
     }
 }
 
+/// 音量胶囊在遥控器页坐标系中的位置，展开条底边与胶囊底边对齐、向上生长
+struct VolFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
+
 struct NoctraCard<Content: View>: View {
     @Environment(\.colorScheme) var scheme
     var radius: CGFloat = 28
@@ -294,6 +300,7 @@ enum ActiveSheet: Identifiable {
 struct ContentView: View {
     @EnvironmentObject var tv: TVModel
     @Environment(\.colorScheme) var scheme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
     @State private var sheet: ActiveSheet?
     @State private var showPhotoPicker = false
@@ -346,6 +353,13 @@ struct ContentView: View {
                 tv.castLocalFile(url, kind: importerKind)
             case .failure(let e):
                 tv.setStatus("选文件失败：\(e.localizedDescription)")
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background: tv.appDidEnterBackground()
+            case .active: tv.appDidBecomeActive()
+            default: break
             }
         }
         .onChange(of: tv.screenshotTick) { _, _ in sheet = .screenshot }
@@ -608,11 +622,13 @@ struct ContentView: View {
     @State private var volDragging = false
     @State private var volHideTimer: Timer?
     @State private var volLastSent = Date.distantPast
+    @State private var volCapsuleFrame: CGRect = .zero
+    @State private var kbScrollTick = 0
 
     private var remotePage: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .bottomTrailing) {
-                PresetBackground()
+        ZStack {
+            PresetBackground()
+            ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 16) {
                         pageHeader("遥控器")
@@ -625,31 +641,31 @@ struct ContentView: View {
                         }
                         keyGroup
                         if showNumbers { numberPad }
-                        keyboardCard
+                        keyboardCard.id("kbCard")
                         statusLine
                     }
-                    .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 32)
+                    // 底部留足原生底栏高+安全区+余量，键盘卡/状态行不被底栏压住
+                    .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 110)
                 }
-                if volExpanded {
-                    Color.clear.contentShape(Rectangle())
-                        .onTapGesture { collapseVolume() }
+                .onChange(of: kbScrollTick) { _, _ in
+                    withAnimation { proxy.scrollTo("kbCard", anchor: .bottom) }
+                }
+            }
+            if volExpanded {
+                Color.clear.contentShape(Rectangle())
+                    .onTapGesture { collapseVolume() }
+                if volCapsuleFrame != .zero {
+                    // 展开条底边与音量胶囊底边对齐、向上生长，不再向下垂盖键盘卡/底栏
                     verticalVolumeBar
-                        // 按键组总宽328居中，音量胶囊在右端；竖条右缘与胶囊右缘对齐
-                        .padding(.trailing, max(14, (geo.size.width - 328) / 2 - 6))
-                        .padding(.bottom, 24)
-                        .transition(.scale(scale: 0.6, anchor: .bottom).combined(with: .opacity))
+                        .position(x: volCapsuleFrame.maxX - 38,
+                                  y: volCapsuleFrame.maxY - 140)
+                        .transition(.scale(scale: 0.55, anchor: .bottom).combined(with: .opacity))
                 }
             }
         }
+        .coordinateSpace(.named("remoteSpace"))
+        .onPreferenceChange(VolFrameKey.self) { volCapsuleFrame = $0 }
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: volExpanded)
-        .confirmationDialog("确认按电源键？电视会待机/唤醒", isPresented: $confirmPower, titleVisibility: .visible) {
-            Button("电源", role: .destructive) { tv.key(20) }
-            Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog("确认深度清理电视？", isPresented: $confirmClean, titleVisibility: .visible) {
-            Button("清理", role: .destructive) { tv.send("247>>1") }
-            Button("取消", role: .cancel) {}
-        }
         .onAppear { if tv.connected { tv.sendRaw("136>>"); tv.sendRaw("140>>") } }
         .onChange(of: tv.volume) { _, v in
             if !volDragging { volValue = v }
@@ -682,19 +698,35 @@ struct ContentView: View {
         VStack(spacing: 8) {
             TabView(selection: $topPage) {
                 HStack(spacing: 0) {
-                    topBtn("power", "电源", .red) { if tv.require() { confirmPower = true } }
+                    topConfirmBtn("power", "电源", .red, isPresented: $confirmPower,
+                                  title: "确认按电源键？电视会待机/唤醒", confirmLabel: "电源") { tv.key(20) }
                     topBtn("camera.viewfinder", "屏幕截图", .blue) { if tv.require() { tv.send("225>>") } }
                     topBtn("clock.arrow.circlepath", "历史记录", .purple) { if tv.require() { tv.send("246>>") } }
-                    topBtn("keyboard", "键盘输入", .teal) { tv.setStatus("键盘输入框在遥控器页下方") }
-                    topBtn("trash", "深度清理", .orange) { if tv.require() { confirmClean = true } }
+                    topBtn("keyboard", "键盘输入", .teal) { kbScrollTick += 1 }
+                    topConfirmBtn("trash", "深度清理", .orange, isPresented: $confirmClean,
+                                  title: "确认深度清理电视？", confirmLabel: "清理") { tv.send("247>>1") }
                 }
                 .tag(0)
                 HStack(spacing: 0) {
                     topBtn("arrow.right.to.line", "信源", .blue) { tv.key(29) }
-                    topBtn("wifi", "网络", .teal) { tv.openApp(package: "com.tcl.network", label: "网络") }
-                    topBtn("person.crop.circle", "用户中心", .purple) { tv.openApp(package: "com.tcl.usercenter", label: "用户中心") }
-                    topBtn("gearshape", "设置", .orange) { tv.openApp(package: "com.android.settings", label: "设置") }
-                    topBtn("externaldrive", "U盘", .green) { tv.openApp(package: "com.tcl.filemanager", label: "U盘") }
+                    topBtn("wifi", "网络", .teal) {
+                        tv.openShortcut(label: "网络", keywords: ["网络", "WiFi", "WIFI"],
+                                        candidates: ["com.tcl.networksettings", "com.tcl.wifi", "com.tcl.network"])
+                    }
+                    topBtn("person.crop.circle", "用户中心", .purple) {
+                        tv.openShortcut(label: "用户中心", keywords: ["用户中心", "个人中心"],
+                                        candidates: ["com.tcl.usercenter"])
+                    }
+                    topBtn("gearshape", "设置", .orange) {
+                        tv.openShortcut(label: "设置", keywords: ["设置"],
+                                        candidates: ["com.tcl.settings", "com.android.tv.settings",
+                                                     "com.tcl.tv.settings", "com.android.settings"])
+                    }
+                    topBtn("externaldrive", "U盘", .green) {
+                        tv.openShortcut(label: "U盘", keywords: ["U盘", "文件", "媒体"],
+                                        candidates: ["com.tcl.mediacenter", "com.tcl.fileexplorer",
+                                                     "com.android.documentsui", "com.tcl.filemanager"])
+                    }
                 }
                 .tag(1)
             }
@@ -710,20 +742,56 @@ struct ContentView: View {
             .animation(.easeInOut(duration: 0.2), value: topPage)
         }
     }
-    private func topBtn(_ icon: String, _ title: String, _ color: Color, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 7) {
-                ZStack {
-                    Image(systemName: icon).foregroundStyle(color).font(.system(size: 21, weight: .medium))
-                }
-                .frame(width: 56, height: 56)
-                .glass(in: Circle(), scheme: scheme)
-                Text(title).font(.system(size: 12)).foregroundStyle(.primary).lineLimit(1)
+    private func topBtnLabel(_ icon: String, _ title: String, _ color: Color) -> some View {
+        VStack(spacing: 7) {
+            ZStack {
+                Image(systemName: icon).foregroundStyle(color).font(.system(size: 21, weight: .medium))
             }
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
+            .frame(width: 56, height: 56)
+            .glass(in: Circle(), scheme: scheme)
+            Text(title).font(.system(size: 12)).foregroundStyle(.primary).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+    }
+    private func topBtn(_ icon: String, _ title: String, _ color: Color, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { topBtnLabel(icon, title, color) }
+            .buttonStyle(.plain)
+    }
+    /// 二次确认从按钮处展开：锚定按钮的 popover，箭头指向按钮，不再跑屏幕底部
+    private func topConfirmBtn(_ icon: String, _ title: String, _ color: Color,
+                               isPresented: Binding<Bool>, title confirmTitle: String,
+                               confirmLabel: String, action: @escaping () -> Void) -> some View {
+        Button { if tv.require() { isPresented.wrappedValue = true } } label: {
+            topBtnLabel(icon, title, color)
         }
         .buttonStyle(.plain)
+        .popover(isPresented: isPresented, attachmentAnchor: .point(.bottom), arrowEdge: .top) {
+            VStack(spacing: 14) {
+                Text(confirmTitle)
+                    .font(.system(size: 15, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 12) {
+                    Button("取消") { isPresented.wrappedValue = false }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity).frame(height: 44)
+                        .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
+                    Button(confirmLabel) {
+                        isPresented.wrappedValue = false
+                        action()
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity).frame(height: 44)
+                    .background(Color.red, in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(18)
+            .frame(width: 270)
+            .presentationCompactAdaptation(.popover)
+        }
     }
 
     // 方向圆盘：直径330居中，OK 125同心(38%)，箭头距圆心114
@@ -820,16 +888,20 @@ struct ContentView: View {
         .foregroundStyle(.primary)
         .frame(width: 64, height: 160)
         .glass(in: Capsule(style: .continuous), scheme: scheme)
+        .background(GeometryReader { g in
+            Color.clear.preference(key: VolFrameKey.self,
+                                   value: g.frame(in: .named("remoteSpace")))
+        })
     }
 
-    // 竖向音量条：高320宽76，填充高度=音量，上下滑动调音
+    // 竖向音量条：高280宽76，底边对齐音量胶囊底边向上展开，填充高度=音量，上下滑动调音
     private var verticalVolumeBar: some View {
-        let barH: CGFloat = 320
+        let barH: CGFloat = 280
         return ZStack(alignment: .bottom) {
             Capsule(style: .continuous)
                 .fill(LinearGradient(colors: [NT.spark, .blue],
                                      startPoint: .bottom, endPoint: .top))
-                .frame(width: 76, height: max(76, barH * CGFloat(min(max(volValue, 0), 100)) / 100))
+                .frame(width: 76, height: max(70, barH * CGFloat(min(max(volValue, 0), 100)) / 100))
             VStack(spacing: 0) {
                 Image(systemName: volValue <= 0 ? "speaker.slash.fill" : "speaker.wave.3.fill")
                     .font(.system(size: 20, weight: .semibold))
