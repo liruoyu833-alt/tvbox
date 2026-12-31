@@ -504,21 +504,22 @@ struct CarCastPage: View {
 
     private var playbackCard: some View {
         NoctraCard {
-            HStack(spacing: 10) {
-                playBtn("gobackward.10", "快退") { car.key(89, "快退") }
-                playBtn("backward.fill", "上一曲") { car.key(88, "上一曲") }
-                playBtn("playpause.fill", "播放/暂停") { car.key(85, "播放暂停") }
-                playBtn("forward.fill", "下一曲") { car.key(87, "下一曲") }
-                playBtn("goforward.10", "快进") { car.key(90, "快进") }
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    playBtn("gobackward.10", "快退") { car.key(89, "快退") }
+                    playBtn("backward.fill", "上一曲") { car.key(88, "上一曲") }
+                    playBtn("playpause.fill", "播放/暂停") { car.key(85, "播放暂停") }
+                    playBtn("forward.fill", "下一曲") { car.key(87, "下一曲") }
+                    playBtn("goforward.10", "快进") { car.key(90, "快进") }
+                }
+                HStack(spacing: 10) {
+                    playBtn("stop.fill", "停止") { car.key(86, "停止") }
+                    playBtn("arrow.uturn.backward", "返回") { car.key(4, "返回") }
+                    playBtn("speaker.wave.1.fill", "音量−") { car.key(25, "音量减小") }
+                    playBtn("speaker.wave.3.fill", "音量+") { car.key(24, "音量增大") }
+                }
             }
             .padding(16)
-            HStack(spacing: 10) {
-                playBtn("stop.fill", "停止") { car.key(86, "停止") }
-                playBtn("arrow.uturn.backward", "返回") { car.key(4, "返回") }
-                playBtn("speaker.wave.1.fill", "音量−") { car.key(25, "音量减小") }
-                playBtn("speaker.wave.3.fill", "音量+") { car.key(24, "音量增大") }
-            }
-            .padding(.horizontal, 16).padding(.bottom, 16)
         }
     }
     private func playBtn(_ icon: String, _ title: String,
