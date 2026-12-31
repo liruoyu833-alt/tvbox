@@ -78,25 +78,13 @@ struct CarRootView: View {
     }
 }
 
-// MARK: - 车机通用头
+// MARK: - 车机通用头：只放标题。短状态在顶部模式栏、原因在状态卡，避免同一状态重复三处
 struct CarHeader: View {
-    @EnvironmentObject var car: CarModel
-    @Environment(\.colorScheme) var scheme
     let title: String
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             ArtTitle(text: title)
             Spacer(minLength: 0)
-            HStack(spacing: 7) {
-                Circle().fill(car.connected ? Color.green
-                              : (car.state == .waitingAuth ? Color.orange : Color.gray))
-                    .frame(width: 8, height: 8)
-                Text(car.state.label)
-                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(.primary)
-            }
-            .padding(.horizontal, 16)
-            .frame(height: 42)
-            .glass(in: Capsule(style: .continuous), scheme: scheme)
         }
         .frame(height: 56)
     }
@@ -137,7 +125,9 @@ struct CarStateCard: View {
         switch car.state {
         case .connected: return "checkmark.circle.fill"
         case .waitingAuth: return "hand.raised.fill"
+        case .invalidAddress: return "textformat.abc"
         case .portClosed: return "wifi.exclamationmark"
+        case .timeout: return "clock.badge.exclamationmark"
         case .authRejected: return "xmark.octagon.fill"
         case .connecting: return "arrow.triangle.2.circlepath"
         case .failed: return "exclamationmark.triangle.fill"
@@ -147,7 +137,7 @@ struct CarStateCard: View {
     private var color: Color {
         switch car.state {
         case .connected: return .green
-        case .waitingAuth, .connecting: return .orange
+        case .waitingAuth, .connecting, .invalidAddress, .timeout: return .orange
         case .portClosed, .authRejected, .failed: return .red
         case .disconnected: return .gray
         }
@@ -156,7 +146,9 @@ struct CarStateCard: View {
         switch car.state {
         case .connected: return car.model.isEmpty ? "车机已连接" : car.model
         case .waitingAuth: return "等待车机授权"
-        case .portClosed: return "5555 端口未对外开放"
+        case .invalidAddress: return "车机地址格式不对"
+        case .portClosed: return "连接被拒：5555 没人监听"
+        case .timeout: return "连接超时：5555 无响应"
         case .authRejected: return "授权被拒"
         case .connecting: return "正在连接车机…"
         case .failed: return "连接失败"
@@ -169,8 +161,12 @@ struct CarStateCard: View {
             return "\(car.carIP):5555 · Android \(car.androidVersion) · \(car.resolution)"
         case .waitingAuth:
             return "请看车机屏幕，授权弹窗出现时点「允许」。这一步只在首次连接时需要。"
+        case .invalidAddress:
+            return "填车机连 WiFi 后分到的 IPv4 地址，如 192.168.1.30（带 :5555 也行，会自动去掉）。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")，车机地址应在同一网段，或先扫描。"
         case .portClosed:
-            return "应用管家显示「ADB 已连接」只是车机本机通道通，不等于局域网 5555 已开放。确认无线 ADB 已开启、手机与车机同一 WiFi、IP 正确后重连。"
+            return "地址能到达，但车机 5555 没对外监听。应用管家显示「ADB 已连接」只是车机本机通道通；去应用管家「实验室」确认已点临时/永久开启无线 ADB 后重连。"
+        case .timeout:
+            return "目标地址无响应，多半填的不是车机 WiFi 地址，或手机与车机不在同一 WiFi。手机 IP \(car.phoneIP.isEmpty ? "未知" : car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : "，网段 \(car.phoneSubnet)")；先扫描局域网，或改填车机 WiFi 的 192.168 / 172.20 / 10 开头地址。"
         case .authRejected:
             return "车机没接受这台 iPhone 的授权。重新连接，弹窗出现时在车机屏幕点允许。"
         case .connecting:
@@ -198,13 +194,34 @@ struct CarConnectCard: View {
                                     in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .keyboardType(.numbersAndPunctuation)
                         .autocorrectionDisabled()
-                    Button { car.connect(ip: manualIP) } label: {
+                    Button {
+                        if let normalized = car.connect(ip: manualIP) {
+                            manualIP = normalized
+                        }
+                    } label: {
                         Text("连接").font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 68, height: 48)
                             .background(Color.blue, in: Capsule(style: .continuous))
                     }
                     .buttonStyle(.plain)
+                }
+                Text(car.phoneIP.isEmpty
+                     ? "手机 WiFi IP：未知（确认连着 WiFi 并允许本地网络）"
+                     : "手机 IP \(car.phoneIP)\(car.phoneSubnet.isEmpty ? "" : " · 网段 \(car.phoneSubnet)")，车机地址应在同一网段")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !car.connectWarning.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(car.connectWarning)
+                            .font(.footnote).foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .background(NT.insetBG(scheme),
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
                 HStack(spacing: 10) {
                     Button {
@@ -248,8 +265,10 @@ struct CarConnectCard: View {
             .padding(18)
         }
         .onAppear {
+            car.refreshPhoneIP()
             if manualIP.isEmpty {
-                manualIP = car.carIP.isEmpty ? car.lastIP : car.carIP
+                let saved = car.carIP.isEmpty ? car.lastIP : car.carIP
+                manualIP = CarModel.normalizeIPv4(saved) ?? saved
             }
         }
     }
@@ -354,7 +373,7 @@ struct CarHomePage: View {
                         .padding(.horizontal, 18).padding(.vertical, 8)
                     }
                 }
-                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 28)
+                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 120)
             }
         }
     }
@@ -387,7 +406,7 @@ struct CarCastPage: View {
                     }
                     CarStatusLine()
                 }
-                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 28)
+                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 120)
             }
         }
         .onAppear {
@@ -601,7 +620,7 @@ struct CarRemotePage: View {
                     keyboardCard
                     CarStatusLine()
                 }
-                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 110)
+                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 120)
             }
         }
         .onReceive(previewTimer) { _ in
@@ -975,7 +994,7 @@ struct CarAppsPage: View {
                         }
                     }
                 }
-                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 28)
+                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 120)
             }
         }
         .onAppear {
@@ -1193,7 +1212,7 @@ struct CarMyPage: View {
                     Text("小智多屏 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")（\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")）· 车机走局域网无线 ADB · 授权密钥只存 iPhone Keychain")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 28)
+                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 120)
             }
         }
     }

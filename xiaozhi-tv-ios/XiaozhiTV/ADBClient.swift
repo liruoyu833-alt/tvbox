@@ -12,13 +12,16 @@ import UIKit
 enum ADBError: LocalizedError {
     case message(String)
     case timeout(String)
-    case portClosed(String)
+    case invalidAddress(String)
+    case portClosed(String)      // 连接被拒：目标可达但 5555 没人监听
+    case connectTimeout(String)  // 超时无响应：地址不可达或被防火墙丢弃
     case authRejected(String)
     case disconnected(String)
     case notConnected
     var errorDescription: String? {
         switch self {
-        case .message(let s), .timeout(let s), .portClosed(let s),
+        case .message(let s), .timeout(let s), .invalidAddress(let s),
+             .portClosed(let s), .connectTimeout(let s),
              .authRejected(let s), .disconnected(let s):
             return s
         case .notConnected:
@@ -27,13 +30,16 @@ enum ADBError: LocalizedError {
     }
 }
 
-/// 连接状态：明确区分端口未开 / 等待授权 / 授权被拒 / 已连接，不把车机本机 ADB 已连接当手机端已验证
+/// 连接状态：明确区分地址非法 / 连接被拒 / 超时无响应 / 等待授权 / 授权被拒 / 已连接，
+/// 不把车机本机 ADB 已连接当手机端已验证
 enum CarConnState: Equatable {
     case disconnected
     case connecting
     case waitingAuth
     case connected
+    case invalidAddress
     case portClosed
+    case timeout
     case authRejected
     case failed(String)
 
@@ -43,7 +49,9 @@ enum CarConnState: Equatable {
         case .connecting: return "连接中…"
         case .waitingAuth: return "等待车机授权"
         case .connected: return "已连接"
-        case .portClosed: return "5555 未开放"
+        case .invalidAddress: return "地址不对"
+        case .portClosed: return "连接被拒"
+        case .timeout: return "连接超时"
         case .authRejected: return "授权被拒"
         case .failed: return "连接失败"
         }
@@ -266,6 +274,8 @@ final class CarModel: ObservableObject {
     @Published var status = ""
     @Published var diag: [String] = []
     @Published var carIP = ""
+    @Published var phoneIP = ""
+    @Published var connectWarning = ""
     @Published var scanning = false
     @Published var found: [FoundCar] = []
     @Published var model = ""
@@ -311,8 +321,120 @@ final class CarModel: ObservableObject {
     private var opChain: Task<Void, Never> = Task {}
 
     init() {
-        carIP = lastIP
+        // 旧版可能存了带 :5555 的写法，读出来先规范化再回填/保存
+        if let normalized = Self.normalizeIPv4(lastIP) {
+            carIP = normalized
+            if normalized != lastIP {
+                UserDefaults.standard.set(normalized, forKey: "carLastIP")
+            }
+        }
+        phoneIP = localWiFiIP() ?? ""
         castHistory = UserDefaults.standard.stringArray(forKey: "carCastHistory") ?? []
+    }
+
+    /// 手机当前 WiFi 网段（/24），拿不到返回空
+    var phoneSubnet: String {
+        guard let base = Self.subnetBase(phoneIP) else { return "" }
+        return "\(base).0/24"
+    }
+
+    func refreshPhoneIP() {
+        let ip = localWiFiIP() ?? ""
+        DispatchQueue.main.async { self.phoneIP = ip }
+    }
+
+    // MARK: IP 规范化与网段诊断
+
+    /// 接受 192.168.1.30、192.168.1.30:5555、带空格/全角冒号/全角数字等写法，
+    /// 自动剥离端口并返回规范 IPv4；非法返回 nil（不误报端口未开放）
+    static func normalizeIPv4(_ raw: String) -> String? {
+        var s = raw
+        // 全角数字/点/冒号/空格转半角
+        let fullwidth: [(String, String)] = [
+            ("０", "0"), ("１", "1"), ("２", "2"), ("３", "3"), ("４", "4"),
+            ("５", "5"), ("６", "6"), ("７", "7"), ("８", "8"), ("９", "9"),
+            ("．", "."), ("。", "."), ("：", ":"), ("　", " ")
+        ]
+        for (from, to) in fullwidth {
+            s = s.replacingOccurrences(of: from, with: to)
+        }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 容忍粘贴成 "adb connect 192.168.1.30:5555" 或带协议头
+        for prefix in ["adb connect ", "http://", "https://"] {
+            if s.lowercased().hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        // 去掉路径尾巴与方括号
+        if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        // 剥离端口：只认最后一个冒号后的纯数字段
+        if let colon = s.lastIndex(of: ":") {
+            let portPart = String(s[s.index(after: colon)...])
+                .trimmingCharacters(in: .whitespaces)
+            guard !portPart.isEmpty, portPart.allSatisfy({ $0.isNumber }) else {
+                return nil
+            }
+            s = String(s[..<colon]).trimmingCharacters(in: .whitespaces)
+        }
+        // 段内空格去掉（如 192.168. 1 .30）
+        s = s.replacingOccurrences(of: " ", with: "")
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var nums: [Int] = []
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3,
+                  part.allSatisfy({ $0.isNumber }),
+                  let v = Int(part), (0...255).contains(v) else { return nil }
+            nums.append(v)
+        }
+        guard nums != [0, 0, 0, 0], nums != [255, 255, 255, 255] else { return nil }
+        return nums.map { String($0) }.joined(separator: ".")
+    }
+
+    private static func octets(_ ip: String) -> [Int]? {
+        guard let normalized = normalizeIPv4(ip) else { return nil }
+        return normalized.split(separator: ".").compactMap { Int($0) }
+    }
+
+    static func subnetBase(_ ip: String) -> String? {
+        guard let o = octets(ip) else { return nil }
+        return "\(o[0]).\(o[1]).\(o[2])"
+    }
+
+    private static func isPrivateLAN(_ o: [Int]) -> Bool {
+        if o[0] == 10 { return true }
+        if o[0] == 172, (16...31).contains(o[1]) { return true }
+        if o[0] == 192, o[1] == 168 { return true }
+        return false
+    }
+
+    /// 连接前诊断警告（不硬拦截）：保留网段/回环/链路本地/跨网段都明说
+    static func targetWarning(target: String, phoneIP: String) -> String? {
+        guard let o = octets(target) else { return nil }
+        let phoneDesc = phoneIP.isEmpty ? "手机 WiFi IP 没拿到"
+            : "手机 \(phoneIP)（\(subnetBase(phoneIP) ?? "?").0/24）"
+        if o[0] == 198, o[1] == 18 || o[1] == 19 {
+            return "\(target) 是 198.18.0.0/15 保留网段，多为车内以太网地址，不是车机连 WiFi 后分到的地址，手机经 WiFi 大概率连不上。\(phoneDesc)；请改填车机 WiFi 的 192.168 / 172.20 / 10 开头地址，或先点扫描。仍可点连接尝试。"
+        }
+        if o[0] == 127 {
+            return "\(target) 是回环地址（127.0.0.0/8），指的是设备自己，不是车机在局域网里的地址。\(phoneDesc)；请改填车机 WiFi 地址，或先点扫描。"
+        }
+        if o[0] == 169, o[1] == 254 {
+            return "\(target) 是链路本地地址（169.254.0.0/16），通常是没拿到正常 DHCP 地址时自动生成的，手机多半连不上。\(phoneDesc)；确认车机已连上 WiFi 后改填它的 WiFi 地址，或先点扫描。"
+        }
+        if !isPrivateLAN(o) {
+            return "\(target) 不是局域网私有地址，车机无线 ADB 只在同一局域网内可达。\(phoneDesc)；请改填车机 WiFi 的 192.168 / 172.20 / 10 开头地址，或先点扫描。"
+        }
+        if let phoneBase = subnetBase(phoneIP), let targetBase = subnetBase(target),
+           phoneBase != targetBase {
+            return "目标 \(target) 与\(phoneDesc)不在同一 /24 网段，可能不是同一 WiFi，或中间隔了路由器网段。确认手机与车机连同一个 WiFi（或车机连手机热点）后再连；仍可点连接尝试。"
+        }
+        if phoneIP.isEmpty {
+            return "没拿到手机 WiFi IP，确认手机连着家里 WiFi 或开着热点、且已允许本地网络权限。目标 \(target)，仍可点连接尝试。"
+        }
+        return nil
     }
 
     // MARK: 日志/状态
@@ -353,14 +475,28 @@ final class CarModel: ObservableObject {
     }
 
     // MARK: 连接
-    func connect(ip rawIP: String) {
-        let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !ip.isEmpty else { setStatus("先填车机 IP，或扫描局域网"); return }
+    /// 返回规范化后的 IP 供输入框回填；非法返回 nil 并明确提示格式
+    @discardableResult
+    func connect(ip rawIP: String) -> String? {
+        refreshPhoneIP()
+        guard let ip = Self.normalizeIPv4(rawIP) else {
+            setState(.invalidAddress)
+            DispatchQueue.main.async { self.connectWarning = "" }
+            setStatus("车机地址格式不对：「\(rawIP.trimmingCharacters(in: .whitespacesAndNewlines))」。填车机 WiFi 的 IPv4 地址，如 192.168.1.30（带 :5555 也行，会自动去掉），或先扫描局域网")
+            return nil
+        }
+        let warning = Self.targetWarning(target: ip, phoneIP: localWiFiIP() ?? "")
+        DispatchQueue.main.async {
+            self.carIP = ip
+            self.connectWarning = warning ?? ""
+        }
+        if let warning { log("连接前诊断：\(warning)") }
         perform("连接车机") { [weak self] in
             guard let self else { return }
             try await self.connectInternal(ip: ip)
             await self.refreshInfoInternal()
         }
+        return ip
     }
 
     func disconnect() {
@@ -376,7 +512,12 @@ final class CarModel: ObservableObject {
         setStatus("已断开车机连接")
     }
 
-    private func connectInternal(ip: String) async throws {
+    private func connectInternal(ip rawIP: String) async throws {
+        guard let ip = Self.normalizeIPv4(rawIP) else {
+            setState(.invalidAddress)
+            throw ADBError.invalidAddress(
+                "车机地址格式不对：「\(rawIP)」。填车机 WiFi 的 IPv4 地址，如 192.168.1.30")
+        }
         if connected, carIP == ip { return }
         // 关旧连接
         let gen: Int = q.sync {
@@ -392,10 +533,18 @@ final class CarModel: ObservableObject {
             connectingIP = ip
             return generation
         }
-        DispatchQueue.main.async { self.carIP = ip }
+        let myIP = localWiFiIP() ?? ""
+        let warning = Self.targetWarning(target: ip, phoneIP: myIP)
+        DispatchQueue.main.async {
+            self.carIP = ip
+            self.phoneIP = myIP
+            self.connectWarning = warning ?? ""
+        }
         setState(.connecting)
-        setStatus("连接车机 \(ip):5555 …（手机与车机需同一局域网）")
-        log("ADB 连接 \(ip):5555")
+        setStatus("连接车机 \(ip):5555 …（手机 \(myIP.isEmpty ? "IP 未知" : myIP)，同一局域网）")
+        log("ADB 连接 目标 \(ip):5555，手机 IP \(myIP.isEmpty ? "未知" : myIP)"
+            + (Self.subnetBase(myIP).map { "，网段 \($0).0/24" } ?? ""))
+        if let warning { log("连接前诊断：\(warning)") }
         // 预生成密钥，失败早暴露
         _ = try ADBKey.privateKey()
 
@@ -413,14 +562,14 @@ final class CarModel: ObservableObject {
             case .waiting(let e):
                 if self.isRefused(e) {
                     self.failHandshake(ADBError.portClosed(
-                        "5555 端口未对外开放（连接被拒）。应用管家显示本机 ADB 已连接，不等于局域网 5555 已开放；确认车机无线 ADB 已开启、IP 没填错、手机与车机同一 WiFi"))
+                        "连接被拒：\(ip):5555 没人监听。地址能到达但无线 ADB 没对外开放；去应用管家「实验室」确认已点临时/永久开启无线 ADB（只显示 ADB 已连接不够），再重连"))
                 } else {
                     self.log("连接等待中：\(e.localizedDescription)")
                 }
             case .failed(let e):
                 if self.isRefused(e) {
                     self.failHandshake(ADBError.portClosed(
-                        "5555 端口未对外开放（连接被拒）。确认车机无线 ADB 已开启、IP 没填错、手机与车机同一 WiFi"))
+                        "连接被拒：\(ip):5555 没人监听。去应用管家「实验室」确认已点临时/永久开启无线 ADB（只显示 ADB 已连接不够），再重连"))
                 } else {
                     self.failHandshake(ADBError.disconnected("连接失败：\(e.localizedDescription)"))
                 }
@@ -451,12 +600,14 @@ final class CarModel: ObservableObject {
                     setState(.authRejected)
                     throw ADBError.authRejected("等待车机授权超时：车机屏幕没点允许，或授权弹窗没出现。重新连接再试，连接时盯着车机屏幕")
                 }
-                setState(.portClosed)
-                throw ADBError.portClosed("连接超时：5555 没响应。确认车机无线 ADB 已开启、手机与车机同一局域网（家里 WiFi 或手机热点）、IP 正确")
+                setState(.timeout)
+                throw ADBError.connectTimeout(
+                    "连接超时：\(ip):5555 无响应。地址可能不可达（填的不是车机 WiFi 地址、手机车机不在同一 WiFi），或无线 ADB 没对外开放。手机 IP \(myIP.isEmpty ? "未知" : myIP)，先扫描局域网确认车机地址，再去应用管家「实验室」确认已开启无线 ADB")
             }
             try await Task.sleep(nanoseconds: 80_000_000)
         }
         UserDefaults.standard.set(ip, forKey: "carLastIP")
+        DispatchQueue.main.async { self.connectWarning = "" }
         setState(.connected)
         setStatus("已连接车机 \(ip)（ADB 授权通过）")
     }
@@ -472,7 +623,9 @@ final class CarModel: ObservableObject {
             self.handshakeError = error
             if let adb = error as? ADBError {
                 switch adb {
+                case .invalidAddress: self.setState(.invalidAddress)
                 case .portClosed: self.setState(.portClosed)
+                case .connectTimeout: self.setState(.timeout)
                 case .authRejected: self.setState(.authRejected)
                 default: self.setState(.failed(error.localizedDescription))
                 }
@@ -506,7 +659,9 @@ final class CarModel: ObservableObject {
         handshakeError = error
         if let adb = error as? ADBError {
             switch adb {
+            case .invalidAddress: setState(.invalidAddress)
             case .portClosed: setState(.portClosed)
+            case .connectTimeout: setState(.timeout)
             case .authRejected: setState(.authRejected)
             default: setState(.failed(error.localizedDescription))
             }
@@ -736,8 +891,13 @@ final class CarModel: ObservableObject {
     // MARK: 命令执行
     private func ensureConnected() async throws {
         if connected { return }
-        let ip = carIP.isEmpty ? lastIP : carIP
-        guard !ip.isEmpty else { throw ADBError.notConnected }
+        let raw = carIP.isEmpty ? lastIP : carIP
+        guard !raw.isEmpty else { throw ADBError.notConnected }
+        guard let ip = Self.normalizeIPv4(raw) else {
+            setState(.invalidAddress)
+            throw ADBError.invalidAddress(
+                "车机地址格式不对：「\(raw)」。填车机 WiFi 的 IPv4 地址，如 192.168.1.30")
+        }
         try await connectInternal(ip: ip)
     }
 
@@ -847,13 +1007,18 @@ final class CarModel: ObservableObject {
     // MARK: 扫描 5555
     func scan() {
         guard !scanning else { return }
-        guard let myIP = localWiFiIP() else {
-            setStatus("拿不到手机 WiFi IP，确认手机连着家里 WiFi 或开着热点")
+        refreshPhoneIP()
+        guard let myIP = localWiFiIP(), let base = Self.subnetBase(myIP) else {
+            setStatus("拿不到手机 WiFi IP，确认手机连着家里 WiFi 或开着热点、且已允许本地网络权限，再扫描")
             return
         }
-        let base = myIP.split(separator: ".").dropLast().joined(separator: ".")
-        DispatchQueue.main.async { self.scanning = true; self.found = [] }
-        setStatus("扫描 \(base).0/24 的 5555 端口…")
+        DispatchQueue.main.async {
+            self.scanning = true
+            self.found = []
+            self.phoneIP = myIP
+        }
+        setStatus("手机 IP \(myIP)，扫描 \(base).0/24 的 5555 端口…")
+        log("扫描开始：手机 IP \(myIP)，网段 \(base).0/24")
         Task {
             var hits: [String] = []
             let ips = (1...254).map { "\(base).\($0)" }.filter { $0 != myIP }
@@ -874,7 +1039,7 @@ final class CarModel: ObservableObject {
             }
             await MainActor.run { self.scanning = false }
             if hits.isEmpty {
-                setStatus("没扫到开放 5555 的设备：确认车机无线 ADB 已开启、手机与车机同一局域网")
+                setStatus("没扫到开放 5555 的设备（手机 \(myIP)，网段 \(base).0/24）：去车机应用管家「实验室」确认已点临时/永久开启无线 ADB——只显示「ADB 已连接」不够，那是车机本机通道；再确认手机与车机连同一 WiFi（或车机连手机热点）后重扫")
             } else {
                 setStatus("扫到 \(hits.count) 台开放 5555 的设备，点选连接（未验证是否为车机）")
             }
@@ -1340,6 +1505,7 @@ final class CarModel: ObservableObject {
 
     // MARK: 生命周期
     func appDidBecomeActive() {
+        refreshPhoneIP()
         guard connected else { return }
         perform("连接探活") { [weak self] in
             guard let self else { return }
@@ -1348,8 +1514,8 @@ final class CarModel: ObservableObject {
             } catch {
                 self.log("回前台探活失败：\(error.localizedDescription)，尝试重连")
                 self.setState(.disconnected)
-                let ip = self.carIP.isEmpty ? self.lastIP : self.carIP
-                if !ip.isEmpty {
+                let raw = self.carIP.isEmpty ? self.lastIP : self.carIP
+                if let ip = Self.normalizeIPv4(raw) {
                     try await self.connectInternal(ip: ip)
                     await self.refreshInfoInternal()
                 }
