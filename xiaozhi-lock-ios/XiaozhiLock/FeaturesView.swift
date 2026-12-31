@@ -350,7 +350,7 @@ struct AlbumDetailView: View {
                         if videoData != nil {
                             exportToken += 1
                         } else {
-                            Task { await loadVideo(autoExport: true) }
+                            Task { await loadVideo(exportAfterLoad: true) }
                         }
                     } label: {
                         Label(exportingVideo ? "正在保存视频…" : "保存视频到相册",
@@ -406,9 +406,9 @@ struct AlbumDetailView: View {
 
     /// 官方方式：重拉最新条目 → door-lock/media/url 换签名 media_url →
     /// 原生下载事件文件 → 官方 RecordVideo 播放器同源播放。
-    private func loadVideo(autoExport: Bool = false) async {
+    private func loadVideo(exportAfterLoad: Bool = false) async {
         loadingVideo = true; defer { loadingVideo = false }
-        self.autoExport = autoExport
+        self.autoExport = exportAfterLoad
         note = "正在获取签名视频地址…"; diag = ""
         videoData = nil
         var cur = item
@@ -416,24 +416,24 @@ struct AlbumDetailView: View {
         let signed = await model.signedAlbumVideoURL(for: cur)
         diag = signed.diag
         guard let url = signed.url else {
-            autoExport = false
+            self.autoExport = false
             note = "事件视频暂时播不了：官方签名地址没拿到，封面可正常看和保存。"
             return
         }
         guard !cur.mediaKey.isEmpty else {
-            autoExport = false
+            self.autoExport = false
             note = "事件视频暂时播不了：这条事件没给 mediaKey，封面可正常看和保存。"
             diag += "\nmediaKey 为空"
             return
         }
         note = "正在下载事件视频…"
         guard let (data, response) = try? await URLSession.shared.data(from: url) else {
-            autoExport = false
+            self.autoExport = false
             note = "事件视频下载失败（网络错误）。"; return
         }
         let http = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard http == 200, data.count > 1024 else {
-            autoExport = false
+            self.autoExport = false
             note = "事件视频下载失败（HTTP \(http)）。"
             diag += "\n下载 \(data.count) 字节"
             return
