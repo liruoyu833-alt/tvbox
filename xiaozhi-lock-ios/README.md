@@ -141,3 +141,4 @@ GitHub Actions workflow `build-xiaozhi-lock.yml`（macos-26），推 `xiaozhi-lo
 
 ## 第三十五版 v5.3
 相册事件视频改走涂鸦官方 RecordVideo 播放器（WKWebView + 本机回环同源喂文件），移除容器解密探针播放路径。
+触发 2
