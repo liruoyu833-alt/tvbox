@@ -4,7 +4,7 @@ import WebKit
 import Network
 import AVFoundation
 
-// MARK: - 相册事件视频：涂鸦官方 RecordVideo 播放器（第三十五版 v5.3）
+// MARK: - 相册事件视频：涂鸦官方 RecordVideo 播放器（第三十六版 v5.4）
 // 官方 SDK（@ray-js/video-streams-sdk RecordVideo 子树，MIT）打包在
 // RecordPlayer/ 离线资源里，WKWebView 嵌播放页。事件文件由原生先下载，
 // 再经本机回环 HTTP 同源喂给播放页（绕开签名 COS 地址跨域），
@@ -63,6 +63,7 @@ final class LoopbackPlayerServer {
             var body = Data()
             var type = "text/plain; charset=utf-8"
             var status = "200 OK"
+            var extraHeaders = ""
             if path.contains("/\(token)/player.html") {
                 body = Self.resource("player", "html") ?? Data()
                 type = "text/html; charset=utf-8"
@@ -72,17 +73,52 @@ final class LoopbackPlayerServer {
             } else if path.contains("/\(token)/video") {
                 body = videoData
                 type = "application/octet-stream"
+                // Range 支持：fetch/解码器若分段拉取也能拿到正确字节段
+                if let range = Self.parseRange(head, total: body.count) {
+                    let slice = body.subdata(in: range.lowerBound..<(range.upperBound + 1))
+                    extraHeaders = "Content-Range: bytes \(range.lowerBound)-\(range.upperBound)/\(body.count)\r\n"
+                    body = slice
+                    status = "206 Partial Content"
+                }
             } else {
                 status = "404 Not Found"
             }
             if body.isEmpty, status == "200 OK" { status = "404 Not Found" }
             var response = Data(
-                "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n".utf8)
+                ("HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\n"
+                 + "Content-Length: \(body.count)\r\n\(extraHeaders)"
+                 + "Accept-Ranges: bytes\r\n"
+                 + "Access-Control-Allow-Origin: *\r\n"
+                 + "Cross-Origin-Opener-Policy: same-origin\r\n"
+                 + "Cross-Origin-Embedder-Policy: require-corp\r\n"
+                 + "Cross-Origin-Resource-Policy: same-origin\r\n"
+                 + "Connection: close\r\nCache-Control: no-store\r\n\r\n").utf8)
             response.append(body)
             conn.send(content: response, completion: .contentProcessed { _ in
                 conn.cancel()
             })
         }
+    }
+
+    /// 解析 "Range: bytes=start-end"（含开放端），越界返回 nil 走整文件。
+    private static func parseRange(_ head: String, total: Int) -> ClosedRange<Int>? {
+        guard total > 0 else { return nil }
+        for line in head.split(separator: "\r\n") {
+            let lower = line.lowercased()
+            guard lower.hasPrefix("range:") else { continue }
+            let spec = lower.dropFirst("range:".count)
+                .trimmingCharacters(in: .whitespaces)
+            guard spec.hasPrefix("bytes=") else { return nil }
+            let parts = spec.dropFirst("bytes=".count)
+                .split(separator: "-", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let start = Int(parts[0].trimmingCharacters(in: .whitespaces)),
+                  start >= 0, start < total else { return nil }
+            let endText = parts[1].trimmingCharacters(in: .whitespaces)
+            let end = endText.isEmpty ? total - 1 : (Int(endText) ?? total - 1)
+            return start...min(max(end, start), total - 1)
+        }
+        return nil
     }
 
     private static func resource(_ name: String, _ ext: String) -> Data? {
@@ -105,7 +141,8 @@ final class RecordPlayerModel: NSObject, ObservableObject,
     let webView: WKWebView
     private let server = LoopbackPlayerServer()
     private var mediaKey = ""
-    private var videoURL = ""
+    private var loopbackBase = ""
+    private var signedURL = ""
     private var pageLoaded = false
     private var started = false
 
@@ -138,10 +175,11 @@ final class RecordPlayerModel: NSObject, ObservableObject,
         }
     }
 
-    func start(data: Data, mediaKey: String, angle: Int) {
+    func start(data: Data, signedURL: String, mediaKey: String, angle: Int) {
         guard !started else { return }
         started = true
         self.mediaKey = mediaKey
+        self.signedURL = signedURL
         self.angle = ((angle % 360) + 360) % 360
         try? AVAudioSession.sharedInstance().setCategory(
             .playback, mode: .moviePlayback)
@@ -156,8 +194,12 @@ final class RecordPlayerModel: NSObject, ObservableObject,
                     return
                 }
                 let base = "http://127.0.0.1:\(port)/\(server.token)"
-                videoURL = "\(base)/video?sign=local"
-                onDiag?("同源喂文件：本机回环 HTTP（127.0.0.1，事件文件 \(data.count) 字节）")
+                loopbackBase = base
+                // 签名 query 只记参数名，不记值
+                let queryKeys = URL(string: signedURL)
+                    .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?
+                    .queryItems?.map(\.name).joined(separator: ",") ?? "无"
+                onDiag?("同源喂文件：本机回环 HTTP（127.0.0.1，事件文件 \(data.count) 字节）；签名 query 参数名=\(queryKeys)")
                 if let url = URL(string: "\(base)/player.html") {
                     webView.load(URLRequest(url: url))
                 }
@@ -178,6 +220,12 @@ final class RecordPlayerModel: NSObject, ObservableObject,
     func togglePlay() {
         if status == "playing" {
             webView.evaluateJavaScript("window.__pause && window.__pause()")
+        } else if status == "fail" {
+            // 全招失败后点播放：重跑兜底链
+            status = "unPlayed"
+            currentSeconds = 0
+            durationSeconds = 0
+            initPlayer()
         } else {
             webView.evaluateJavaScript("window.__play && window.__play()")
         }
@@ -193,13 +241,37 @@ final class RecordPlayerModel: NSObject, ObservableObject,
     }
 
     private func initPlayer() {
-        guard pageLoaded, !videoURL.isEmpty else { return }
+        guard pageLoaded, !loopbackBase.isEmpty else { return }
+        // 自动兜底链（JS 侧逐招试，playing 且时长/进度有值即锁定）：
+        // 1 回环同源（文件已下载，不受 CORS/签名过期影响）
+        // 2 官方签名地址直喂（官方 H5 预期用法）
+        // 3 回环保留原始签名 query
+        // 4 回环同源但宽高互换（防 deviceWidth/Height 预期相反）
+        var attempts: [[String: Any]] = [[
+            "name": "回环同源", "url": "\(loopbackBase)/video?sign=local",
+            "deviceWidth": 864, "deviceHeight": 480, "angle": angle,
+        ]]
+        if !signedURL.isEmpty {
+            attempts.append([
+                "name": "官方签名直喂", "url": signedURL,
+                "deviceWidth": 864, "deviceHeight": 480, "angle": angle,
+            ])
+            if let query = URL(string: signedURL)?.query, !query.isEmpty,
+               query != "sign=local" {
+                attempts.append([
+                    "name": "回环原始query",
+                    "url": "\(loopbackBase)/video?\(query)",
+                    "deviceWidth": 864, "deviceHeight": 480, "angle": angle,
+                ])
+            }
+        }
+        attempts.append([
+            "name": "回环宽高互换", "url": "\(loopbackBase)/video?sign=local",
+            "deviceWidth": 480, "deviceHeight": 864, "angle": angle,
+        ])
         let cfg: [String: Any] = [
-            "url": videoURL,
+            "attempts": attempts,
             "mediaKey": mediaKey,
-            "angle": angle,
-            "deviceWidth": 864,
-            "deviceHeight": 480,
             "canvasWidth": 360,
             "canvasHeight": 640,
         ]
@@ -248,12 +320,11 @@ final class RecordPlayerModel: NSObject, ObservableObject,
             case "durations":
                 let raw = (value as? NSNumber)?.doubleValue ?? 0
                 durationSeconds = raw > 1000 ? raw / 1000 : raw
-                onDiag?("总时长原始值：\(raw)")
             case "currentDuration":
                 let raw = (value as? NSNumber)?.doubleValue ?? 0
                 currentSeconds = raw / 1000
             case "canvasSize":
-                onDiag?("画布尺寸：\(value as? String ?? "")")
+                break
             case "error":
                 status = "fail"
                 onDiag?((value as? String) ?? "播放器错误")
@@ -277,6 +348,7 @@ final class ScriptHandlerProxy: NSObject, WKScriptMessageHandler {
 
 struct RecordPlayerView: View {
     let data: Data
+    let signedURL: String
     let mediaKey: String
     let initialAngle: Int
     var onDiag: (String) -> Void
@@ -298,7 +370,7 @@ struct RecordPlayerView: View {
                           ? "pause.circle.fill" : "play.circle.fill")
                         .font(.title2)
                 }
-                .disabled(model.status == "unPlayed" || model.status == "fail")
+                .disabled(model.status == "unPlayed")
                 VStack(alignment: .leading, spacing: 3) {
                     ProgressView(
                         value: model.durationSeconds > 0
@@ -318,7 +390,8 @@ struct RecordPlayerView: View {
         }
         .onAppear {
             model.onDiag = onDiag
-            model.start(data: data, mediaKey: mediaKey, angle: initialAngle)
+            model.start(data: data, signedURL: signedURL,
+                        mediaKey: mediaKey, angle: initialAngle)
         }
         .onDisappear { model.stop() }
     }

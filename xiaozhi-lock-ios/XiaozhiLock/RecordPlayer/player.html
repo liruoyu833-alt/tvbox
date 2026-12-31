@@ -15,60 +15,190 @@
 <script src="record-bundle.js"></script>
 <script>
 (function(){
-  var player=null, watchdog=null, ready=false;
+  // 第三十六版 v5.4：修复 ready 后同步 startVideo 必 fail。
+  // 官方组件 fetchVideo 里先 emit('ready') 再赋值 this.ModuleData，
+  // ready 回调里同步 startVideo 会解构 undefined 抛错 -> status fail
+  // （v5.3 真机 ready->fail、时长 0:00 即此）。改延迟启动，并加
+  // 自动兜底链：逐招尝试，playing 且时长/进度有值即锁定，绝不换走。
+  var player=null, cfg=null, attemptIdx=-1, attemptSeq=0;
+  var locked=false, finished=false, sawReady=false, sawPlaying=false;
+  var durationsVal=0, currentVal=0;
+  var timers=[];
+  function later(fn,ms){ var t=setTimeout(fn,ms); timers.push(t); return t; }
+  function clearTimers(){ timers.forEach(clearTimeout); timers=[]; }
   function post(type,value){
     try{ window.webkit.messageHandlers.player.postMessage({type:type,value:value}); }catch(e){}
   }
-  window.addEventListener('error',function(e){ post('error','JS错误：'+(e.message||'未知')); });
-  window.addEventListener('unhandledrejection',function(e){
-    var r=e.reason; post('error','加载失败：'+((r&&r.message)||r||'未知'));
-  });
-  window.__stop=function(){
-    if(watchdog){clearTimeout(watchdog);watchdog=null;}
-    if(player){ try{player.pauseVideo();}catch(e){} try{player.stopVideo();}catch(e){} player=null; }
-    ready=false;
+  function clean(s){
+    return String(s==null?'':s).replace(/\?[^\s'")]+/g,'?…').slice(0,240);
+  }
+  function diag(s){ post('log',clean(s)); }
+  function attemptName(){
+    if(!cfg||attemptIdx<0||attemptIdx>=cfg.attempts.length) return '招?';
+    return '招'+(attemptIdx+1)+'「'+cfg.attempts[attemptIdx].name+'」';
+  }
+  // fetch 诊断：只记 host/末段/状态/字节，不记 query（签名不进日志）
+  var rawFetch=window.fetch.bind(window);
+  window.fetch=function(input,init){
+    var url=(typeof input==='string')?input:((input&&input.url)||'');
+    var label=url;
+    try{ var u=new URL(url,location.href);
+      label=u.hostname+'/'+(u.pathname.split('/').pop()||''); }catch(e){}
+    var seq=attemptSeq;
+    return rawFetch(input,init).then(function(resp){
+      var len=resp.headers.get('content-length')||'?';
+      diag('fetch '+label+' HTTP '+resp.status+' Content-Length='+len);
+      try{
+        resp.clone().arrayBuffer().then(function(buf){
+          diag('fetch '+label+' 实收 '+buf.byteLength+' 字节');
+        }).catch(function(e){ diag('fetch 读字节失败：'+clean(e&&e.message||e)); });
+      }catch(e){}
+      return resp;
+    }).catch(function(e){
+      diag('fetch '+label+' 失败：'+clean(e&&e.message||e));
+      throw e;
+    });
   };
-  window.__init=function(cfg){
-    window.__stop();
+  var rawError=console.error.bind(console);
+  console.error=function(){
+    try{ diag('console.error：'+clean(Array.prototype.join.call(arguments,' '))); }catch(e){}
+    rawError.apply(null,arguments);
+  };
+  window.addEventListener('error',function(e){
+    if(locked||finished){ diag('JS错误（已锁定，忽略换招）：'+clean(e.message||'未知')); return; }
+    failAttempt('JS错误：'+clean(e.message||'未知'));
+  });
+  window.addEventListener('unhandledrejection',function(e){
+    var r=e.reason, msg=clean((r&&r.message)||r||'未知');
+    if(locked||finished){ diag('未处理拒绝（已锁定，忽略换招）：'+msg); return; }
+    failAttempt('加载失败：'+msg);
+  });
+  function resumeAudio(tag){
+    try{
+      var ctx=player&&player.voicePlayer&&player.voicePlayer.audioCtx;
+      if(ctx){
+        diag('音频状态（'+tag+'）：'+ctx.state);
+        if(ctx.state==='suspended'&&ctx.resume){
+          ctx.resume().then(function(){ diag('音频已恢复：'+ctx.state); })
+            .catch(function(e){ diag('音频恢复失败：'+clean(e&&e.message||e)); });
+        }
+      }
+    }catch(e){}
+  }
+  ['touchstart','click','pointerdown'].forEach(function(ev){
+    document.body.addEventListener(ev,function(){ resumeAudio('手势'); },{passive:true});
+  });
+  function teardownPlayer(){
+    if(player){
+      try{player.pauseVideo();}catch(e){}
+      try{player.stopVideo();}catch(e){}
+      player=null;
+    }
+  }
+  window.__stop=function(){
+    clearTimers(); locked=false; finished=false;
+    teardownPlayer(); attemptIdx=-1;
+  };
+  function failAttempt(reason){
+    if(locked||finished) return;
+    diag(attemptName()+' 失败：'+reason);
+    clearTimers(); teardownPlayer();
+    if(cfg&&attemptIdx+1<cfg.attempts.length){
+      startAttempt(attemptIdx+1);
+    }else{
+      finished=true;
+      post('status','fail');
+      post('error','全部招式播放失败，展开诊断详情截图发我。');
+    }
+  }
+  function checkProgress(){
+    if(locked||finished) return;
+    if(sawPlaying&&(durationsVal>0||currentVal>0)){
+      locked=true; clearTimers();
+      diag(attemptName()+' 已锁定（playing，时长='+durationsVal+'，进度='+currentVal+'）');
+      return;
+    }
+    later(checkProgress,500);
+  }
+  function startAttempt(idx){
+    attemptIdx=idx; attemptSeq++;
+    var seq=attemptSeq;
+    sawReady=false; sawPlaying=false; durationsVal=0; currentVal=0;
+    clearTimers(); teardownPlayer();
+    var a=cfg.attempts[idx];
     var canvas=document.getElementById('canvas');
+    diag('尝试'+attemptName()+' '+a.deviceWidth+'×'+a.deviceHeight+' angle='+a.angle);
+    post('status','unPlayed');
     try{
       player=new window.RecordVideo({
-        url: cfg.url,
-        canvas: canvas,
-        deviceWidth: cfg.deviceWidth,
-        deviceHeight: cfg.deviceHeight,
-        mediaKey: cfg.mediaKey,
-        angle: cfg.angle,
-        canvasWidth: cfg.canvasWidth,
-        canvasHeight: cfg.canvasHeight
+        url:a.url, canvas:canvas,
+        deviceWidth:a.deviceWidth, deviceHeight:a.deviceHeight,
+        mediaKey:cfg.mediaKey, angle:a.angle,
+        canvasWidth:cfg.canvasWidth, canvasHeight:cfg.canvasHeight
       });
-    }catch(e){ post('error','播放器初始化失败：'+((e&&e.message)||e)); return; }
+    }catch(e){ failAttempt('初始化失败：'+clean(e&&e.message||e)); return; }
     player.onStatusChange(function(message,data){
+      if(seq!==attemptSeq) return;
       if(message==='status'){
-        post('status',String(data));
-        if(data==='ready' && !ready){
-          ready=true;
-          if(watchdog){clearTimeout(watchdog);watchdog=null;}
-          try{ player.startVideo(); }catch(e){ post('error','开始播放失败：'+((e&&e.message)||e)); }
+        diag(attemptName()+' 状态：'+data);
+        if(data==='ready'&&!sawReady){
+          sawReady=true;
+          // 关键修复：延迟到 ModuleData 赋值完成后再 startVideo
+          later(function(){
+            if(seq!==attemptSeq||locked||finished||!player) return;
+            resumeAudio('开始播放前');
+            diag(attemptName()+' 延迟启动 startVideo');
+            try{ player.startVideo(); }
+            catch(e){ failAttempt('startVideo 抛错：'+clean(e&&e.message||e)); }
+          },120);
+          later(function(){
+            if(seq===attemptSeq&&!sawPlaying) failAttempt('ready 后 10 秒未进入 playing');
+          },10000);
+        }else if(data==='playing'){
+          sawPlaying=true; post('status','playing'); checkProgress();
+          later(function(){
+            if(seq===attemptSeq&&!locked) failAttempt('playing 但 8 秒内时长/进度均为 0');
+          },8000);
+        }else if(data==='fail'){
+          if(!locked) failAttempt('status fail');
+          else post('status','fail');
+        }else if(data==='pause'||data==='end'){
+          post('status',String(data));
         }
-      }else if(message==='durations'){ post('durations',Number(data)||0); }
-      else if(message==='currentDuration'){ post('currentDuration',Number(data)||0); }
-      else if(message==='canvasSize'){
-        if(data && data.canvasWidth && data.canvasHeight){
+      }else if(message==='durations'){
+        durationsVal=Number(data)||0; post('durations',durationsVal);
+        diag(attemptName()+' durations='+durationsVal);
+      }else if(message==='currentDuration'){
+        currentVal=Number(data)||0; post('currentDuration',currentVal);
+      }else if(message==='canvasSize'){
+        if(data&&data.canvasWidth&&data.canvasHeight){
           canvas.width=data.canvasWidth; canvas.height=data.canvasHeight;
-          canvas.style.width=data.canvasWidth+'px'; canvas.style.height=data.canvasHeight+'px';
+          canvas.style.width=data.canvasWidth+'px';
+          canvas.style.height=data.canvasHeight+'px';
         }
-        post('canvasSize',JSON.stringify(data||{}));
+        diag(attemptName()+' 画布尺寸：'+JSON.stringify(data||{}));
       }
     });
-    watchdog=setTimeout(function(){
-      if(!ready) post('error','官方播放器 25 秒未就绪（fetch/解码未完成）');
+    later(function(){
+      if(seq===attemptSeq&&!sawReady) failAttempt('25 秒未 ready（fetch/解码未完成）');
     },25000);
-    post('log','官方播放器已初始化，angle='+cfg.angle);
+  }
+  window.__init=function(c){
+    cfg=c; locked=false; finished=false;
+    diag('兜底链共 '+cfg.attempts.length+' 招，mediaKey 长 '+String(cfg.mediaKey||'').length);
+    startAttempt(0);
   };
-  window.__play=function(){ if(player){ try{player.startVideo();}catch(e){post('error','播放失败：'+((e&&e.message)||e));} } };
+  window.__play=function(){
+    if(finished&&cfg){ locked=false; finished=false; diag('手动重试兜底链'); startAttempt(0); return; }
+    if(player){
+      resumeAudio('点播放');
+      later(function(){
+        try{ player.startVideo(); }catch(e){ diag('播放抛错：'+clean(e&&e.message||e)); }
+      },60);
+    }
+  };
   window.__pause=function(){ if(player){ try{player.pauseVideo();}catch(e){} } };
-  post('log','播放页已加载');
+  diag('播放页已加载');
 })();
 </script>
 </body>

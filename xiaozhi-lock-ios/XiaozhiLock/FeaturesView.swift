@@ -267,7 +267,7 @@ struct AlbumCoverView: View {
     }
 }
 
-/// 相册事件详情：大图 + 事件视频官方播放器播放（第三十五版 v5.3）。
+/// 相册事件详情：大图 + 事件视频官方播放器播放（第三十六版 v5.4）。
 /// albums-media 字段：fileUrl/fileKey 封面图，mediaPath/mediaKey/mediaBucket
 /// 事件视频。播放走涂鸦官方 RecordVideo 组件（RecordPlayerView），
 /// 旧容器解密探针路径已移除。
@@ -280,6 +280,7 @@ struct AlbumDetailView: View {
     @State private var saving = false
     @State private var diag = ""
     @State private var videoData: Data? = nil
+    @State private var videoSignedURL = ""
     @State private var videoMediaKey = ""
     @State private var videoAngle = 90
 
@@ -289,6 +290,7 @@ struct AlbumDetailView: View {
                 if let videoData {
                     RecordPlayerView(
                         data: videoData,
+                        signedURL: videoSignedURL,
                         mediaKey: videoMediaKey,
                         initialAngle: videoAngle,
                         onDiag: { line in
@@ -407,6 +409,7 @@ struct AlbumDetailView: View {
             return
         }
         diag += "\n下载 \(data.count) 字节，mediaKey 长 \(cur.mediaKey.count)，angle \(cur.angle)"
+        videoSignedURL = url.absoluteString
         videoMediaKey = cur.mediaKey
         videoAngle = cur.angle
         videoData = data
