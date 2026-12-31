@@ -160,7 +160,13 @@ final class MediaServer {
     private func respond(_ conn: NWConnection, request: Data) {
         let text = String(data: request, encoding: .utf8) ?? ""
         let lines = text.components(separatedBy: "\r\n")
-        let path = lines.first?.components(separatedBy: " ").dropFirst().first ?? ""
+        let parts = lines.first?.components(separatedBy: " ") ?? []
+        let method = parts.first ?? "?"
+        let path = parts.dropFirst().first ?? ""
+        let rangeLine = lines.first { $0.lowercased().hasPrefix("range:") } ?? ""
+        DispatchQueue.main.async { [weak self] in
+            self?.onLog?("HTTP 请求 \(method) \(path)\(rangeLine.isEmpty ? "" : " \(rangeLine)")")
+        }
         let name = (path as NSString).lastPathComponent
         guard let file = files[name],
               let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
@@ -193,6 +199,13 @@ final class MediaServer {
             return
         }
         let length = end - start + 1
+        if method == "HEAD" {
+            var h = "HTTP/1.1 200 OK\r\n"
+            h += "Content-Type: \(contentType(file.pathExtension))\r\n"
+            h += "Content-Length: \(size)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(h.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
         var head = isRange ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
         head += "Content-Type: \(contentType(file.pathExtension))\r\n"
         head += "Content-Length: \(length)\r\n"
@@ -244,6 +257,7 @@ final class TVModel: ObservableObject {
     @Published var historyText = ""
     @Published var historyTick = 0
     @Published var installStatus = ""
+    @Published var installReply = ""   // 电视 223 INSTALL/PROGRESS 回复原文
     @Published var playDuration: Double = 0   // 秒
     @Published var playPosition: Double = 0   // 秒
     @Published var playState = ""
@@ -262,6 +276,9 @@ final class TVModel: ObservableObject {
     private var scanQueue: [String] = []
     private var scanActive = 0
     private var scanConns: [String: NWConnection] = [:]
+    private var installSentAt: Date?
+    private var installReplied = false
+    private var pendingOpen: (label: String, package: String, at: Date)?
 
     var clientId: String {
         if let v = UserDefaults.standard.string(forKey: "tvClientId") { return v }
@@ -533,19 +550,28 @@ final class TVModel: ObservableObject {
             apps = list.sorted { ($0.isSystem ? 1 : 0, $0.name) < ($1.isSystem ? 1 : 0, $1.name) }
             setStatus("应用列表 \(apps.count) 个")
         case "INSTALL":
+            installReplied = true
+            installReply = msg
             let state = fields.last ?? ""
             let map = ["installed": "安装完成", "installing": "电视正在安装…", "confirm_pending": "等你在电视上点「同意」", "denied": "电视上拒绝了安装"]
             installStatus = map[state] ?? "安装状态：\(state)"
             setStatus(installStatus)
             if state == "installed" { loadApps() }
         case "PROGRESS":
+            installReplied = true
+            installReply = msg
             // 223>>PROGRESS>>..>>..>>phase[>>progress]
             let phase = fields.count > 4 ? fields[4] : ""
             let prog = fields.count > 5 ? fields[5] : ""
-            let name = ["1": "下载中", "3": "安装中", "5": "完成"][phase] ?? "阶段\(phase)"
+            let name = ["1": "电视下载中", "3": "电视安装中", "5": "安装完成"][phase] ?? "阶段\(phase)"
             installStatus = "\(name)\(prog.isEmpty ? "" : " \(prog)%")"
         case "OPEN":
-            setStatus("已请求启动应用")
+            if let p = pendingOpen {
+                setStatus("电视已回复，正在打开\(p.label)")
+                pendingOpen = nil
+            } else {
+                setStatus("已请求启动应用")
+            }
         case "UNINSTALL":
             setStatus("已请求卸载，稍后刷新列表")
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.loadApps() }
@@ -563,6 +589,20 @@ final class TVModel: ObservableObject {
                 self?.appsLoading = false
                 self?.setStatus("应用列表没回应（8秒超时），看诊断")
             }
+        }
+    }
+
+    /// 打开电视应用（223 OPEN）；4秒无回复明说，不假装成功
+    func openApp(package: String, label: String) {
+        guard require() else { return }
+        pendingOpen = (label, package, Date())
+        log("打开应用 \(label)：223>>OPEN>>\(package)")
+        sendRaw("223>>OPEN>>\(package)")
+        setStatus("已发送打开\(label)（\(package)），等电视回复…")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, let p = self.pendingOpen, p.package == package else { return }
+            self.pendingOpen = nil
+            self.setStatus("电视未回复打开\(p.label)（包名 \(p.package) 可能不对，在电视应用管理里核对包名）")
         }
     }
 
@@ -743,10 +783,25 @@ final class TVModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.media.serve(file: tmp) { url in
-                    guard let url else { self.setStatus("投屏服务没起来，APK 推不了"); return }
+                    guard let url else {
+                        self.installStatus = "投屏服务没起来，APK 推不了（确认手机连着 WiFi）"
+                        self.setStatus(self.installStatus)
+                        return
+                    }
                     let vc = versionCode.isEmpty ? "1" : versionCode
-                    self.installStatus = "已发出，看电视点「同意」"
+                    self.installReply = ""
+                    self.installReplied = false
+                    self.installSentAt = Date()
+                    self.installStatus = "已发送，等待电视确认…（电视屏幕应弹「同意」）"
+                    self.log("INSTALL 包名=\(package) 应用名=\(name) versionCode=\(vc) 大小=\(size) MD5=\(md5)")
+                    self.log("INSTALL URL=\(url)（appMd5/filePathMd5 暂填文件 MD5）")
                     self.sendRaw("223>>INSTALL>>\(package)>>\(name)>>\(url)>>2>>\(vc)>>\(size)>>\(md5)>>\(md5)>>null>>\(md5)")
+                    let sentAt = self.installSentAt
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                        guard let self, self.installSentAt == sentAt, !self.installReplied else { return }
+                        self.installStatus = "电视未回复（10秒）：可能没弹确认或命令被拒，看「我的」诊断日志里有没有 HTTP 请求"
+                        self.setStatus(self.installStatus)
+                    }
                 }
             }
         }

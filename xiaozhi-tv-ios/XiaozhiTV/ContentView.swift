@@ -5,30 +5,116 @@ import AVKit
 import UniformTypeIdentifiers
 import UIKit
 
-// MARK: - NOCTRA 风主题
-enum NT {
-    static func pageBG(_ s: ColorScheme) -> Color {
-        s == .dark ? .black : Color(red: 0.949, green: 0.949, blue: 0.965)
-    }
-    static func cardGradient(_ s: ColorScheme) -> LinearGradient {
-        if s == .dark {
-            return LinearGradient(colors: [Color(red: 0.145, green: 0.145, blue: 0.173),
-                                           Color(red: 0.090, green: 0.090, blue: 0.110)],
-                                  startPoint: .topLeading, endPoint: .bottomTrailing)
+// MARK: - 背景预设
+enum BgPreset: String, CaseIterable, Identifiable {
+    case black, nebula, violet, aurora, sunset, cloud
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .black: return "纯黑"
+        case .nebula: return "深蓝星云"
+        case .violet: return "紫夜"
+        case .aurora: return "青绿极光"
+        case .sunset: return "暖橙落日"
+        case .cloud: return "浅色云雾"
         }
-        return LinearGradient(colors: [.white, Color(red: 0.969, green: 0.969, blue: 0.980)],
-                              startPoint: .topLeading, endPoint: .bottomTrailing)
     }
-    static func cardStroke(_ s: ColorScheme) -> Color {
-        s == .dark ? .white.opacity(0.09) : .black.opacity(0.06)
+    var isLight: Bool { self == .cloud }
+    var base: Color {
+        switch self {
+        case .black: return .black
+        case .nebula: return Color(red: 0.02, green: 0.04, blue: 0.12)
+        case .violet: return Color(red: 0.07, green: 0.02, blue: 0.14)
+        case .aurora: return Color(red: 0.01, green: 0.08, blue: 0.09)
+        case .sunset: return Color(red: 0.12, green: 0.04, blue: 0.03)
+        case .cloud: return Color(red: 0.93, green: 0.95, blue: 0.98)
+        }
+    }
+    var glows: [Color] {
+        switch self {
+        case .black: return [.indigo, .purple, .blue]
+        case .nebula: return [.blue, .cyan, .indigo]
+        case .violet: return [.purple, .pink, .indigo]
+        case .aurora: return [.teal, .green, .cyan]
+        case .sunset: return [.orange, .pink, .red]
+        case .cloud: return [.cyan, .pink, .indigo]
+        }
+    }
+    var preview: LinearGradient {
+        LinearGradient(colors: [base] + glows.map { $0.opacity(0.75) },
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+}
+
+/// 预设背景：底色 + 大半径模糊光晕，玻璃卡透出光晕
+struct PresetBackground: View {
+    @AppStorage("bgPreset") private var presetRaw = BgPreset.black.rawValue
+    var body: some View {
+        let p = BgPreset(rawValue: presetRaw) ?? .black
+        GeometryReader { geo in
+            ZStack {
+                p.base
+                Circle().fill(p.glows[0].opacity(p.isLight ? 0.40 : 0.55))
+                    .frame(width: 430, height: 430).blur(radius: 95)
+                    .position(x: geo.size.width * 0.12, y: geo.size.height * 0.10)
+                Circle().fill(p.glows[1].opacity(p.isLight ? 0.35 : 0.45))
+                    .frame(width: 380, height: 380).blur(radius: 95)
+                    .position(x: geo.size.width * 0.92, y: geo.size.height * 0.42)
+                Circle().fill(p.glows[2].opacity(p.isLight ? 0.30 : 0.40))
+                    .frame(width: 400, height: 400).blur(radius: 100)
+                    .position(x: geo.size.width * 0.25, y: geo.size.height * 0.92)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+        .ignoresSafeArea()
+    }
+}
+
+/// 预设自带明暗：浅色云雾切浅色方案，其余深色，不和系统深浅打架
+struct PresetScheme: ViewModifier {
+    @AppStorage("bgPreset") private var presetRaw = BgPreset.black.rawValue
+    func body(content: Content) -> some View {
+        let p = BgPreset(rawValue: presetRaw) ?? .black
+        return content.preferredColorScheme(p.isLight ? .light : .dark)
+    }
+}
+extension View {
+    func presetScheme() -> some View { modifier(PresetScheme()) }
+}
+
+// MARK: - 液态玻璃
+enum NT {
+    static let spark = Color(red: 0.10, green: 0.85, blue: 0.75)
+    static func chipBG(_ s: ColorScheme) -> Color {
+        s == .dark ? .white.opacity(0.10) : .white.opacity(0.45)
     }
     static func insetBG(_ s: ColorScheme) -> Color {
-        s == .dark ? .black.opacity(0.45) : .black.opacity(0.05)
+        s == .dark ? .black.opacity(0.35) : .white.opacity(0.50)
     }
-    static func chipBG(_ s: ColorScheme) -> Color {
-        s == .dark ? .white.opacity(0.08) : .black.opacity(0.05)
+    static func strokeGradient(_ s: ColorScheme) -> LinearGradient {
+        LinearGradient(colors: [.white.opacity(s == .dark ? 0.38 : 0.75),
+                                .white.opacity(s == .dark ? 0.06 : 0.25)],
+                       startPoint: .top, endPoint: .bottom)
     }
-    static let spark = Color(red: 0.10, green: 0.85, blue: 0.75)
+}
+
+extension View {
+    /// 半透明材质 + 高光渐变 + 顶部亮描边 + 柔影，背景光晕透得出来
+    func glass<S: Shape>(in shape: S, scheme: ColorScheme) -> some View {
+        self
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(LinearGradient(
+                        colors: [.white.opacity(scheme == .dark ? 0.12 : 0.38),
+                                 .white.opacity(scheme == .dark ? 0.02 : 0.12)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+            }
+            .overlay(shape.strokeBorder(NT.strokeGradient(scheme), lineWidth: 1))
+            .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 16, y: 6)
+    }
 }
 
 struct NoctraCard<Content: View>: View {
@@ -36,11 +122,7 @@ struct NoctraCard<Content: View>: View {
     var radius: CGFloat = 28
     @ViewBuilder var content: Content
     var body: some View {
-        content
-            .background(NT.cardGradient(scheme),
-                        in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(NT.cardStroke(scheme), lineWidth: 1))
+        content.glass(in: RoundedRectangle(cornerRadius: radius, style: .continuous), scheme: scheme)
     }
 }
 
@@ -73,6 +155,7 @@ struct ArtTitle: View {
 }
 
 struct FeatureButton: View {
+    @Environment(\.colorScheme) var scheme
     let icon: String
     let title: String
     let colors: [Color]
@@ -93,9 +176,10 @@ struct FeatureButton: View {
             .padding(.horizontal, 14)
             .frame(height: 88)
             .frame(maxWidth: .infinity)
+            .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
         }
         .buttonStyle(.plain)
-        .background(NoctraCard { Color.clear })
+        .glass(in: RoundedRectangle(cornerRadius: 28, style: .continuous), scheme: scheme)
     }
 }
 
@@ -143,7 +227,7 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
-/// 触屏板：滑动=方向+鼠标位移，点按=OK，双指点按=返回（背景透明，外层卡负责底色）
+/// 触屏板：滑动=方向+鼠标位移，点按=OK，双指点按=返回
 struct TouchPad: UIViewRepresentable {
     var onSwipe: (Int, Int) -> Void
     var onTap: () -> Void
@@ -206,7 +290,7 @@ enum ActiveSheet: Identifiable {
     var id: Int { hashValue }
 }
 
-// MARK: - 主界面
+// MARK: - 主界面（原生 TabView，iOS27 原生液态玻璃底栏）
 struct ContentView: View {
     @EnvironmentObject var tv: TVModel
     @Environment(\.colorScheme) var scheme
@@ -216,20 +300,21 @@ struct ContentView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var importerKind = ""
     @State private var showImporter = false
+    @AppStorage("bgPreset") private var presetRaw = BgPreset.black.rawValue
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            TabView(selection: $tab) {
-                homePage.tag(0).toolbar(.hidden, for: .tabBar)
-                castPage.tag(1).toolbar(.hidden, for: .tabBar)
-                remotePage.tag(2).toolbar(.hidden, for: .tabBar)
-                myPage.tag(3).toolbar(.hidden, for: .tabBar)
-            }
-            tabBar
-                .padding(.horizontal, 20)
-                .padding(.bottom, 8)
+        TabView(selection: $tab) {
+            homePage
+                .tabItem { Label("首页", systemImage: "house.fill") }.tag(0)
+            castPage
+                .tabItem { Label("影视投屏", systemImage: "play.rectangle.fill") }.tag(1)
+            remotePage
+                .tabItem { Label("遥控器", systemImage: "dot.radiowaves.left.and.right") }.tag(2)
+            myPage
+                .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }.tag(3)
         }
-        .background(NT.pageBG(scheme).ignoresSafeArea())
+        .tint(NT.spark)
+        .presetScheme()
         .sheet(item: $sheet) { s in
             switch s {
             case .devices: DeviceSheet()
@@ -274,34 +359,6 @@ struct ContentView: View {
         }
     }
 
-    // 悬浮胶囊 Tab：高68，四等分，选中胶囊底
-    private var tabBar: some View {
-        HStack(spacing: 0) {
-            tabItem(0, "house.fill", "首页")
-            tabItem(1, "play.rectangle.fill", "影视投屏")
-            tabItem(2, "dot.radiowaves.left.and.right", "遥控器")
-            tabItem(3, "person.crop.circle.fill", "我的")
-        }
-        .padding(6)
-        .background(NT.cardGradient(scheme), in: Capsule(style: .continuous))
-        .overlay(Capsule(style: .continuous).strokeBorder(NT.cardStroke(scheme), lineWidth: 1))
-        .shadow(color: .black.opacity(scheme == .dark ? 0.5 : 0.15), radius: 18, y: 6)
-    }
-    private func tabItem(_ idx: Int, _ icon: String, _ title: String) -> some View {
-        Button { withAnimation(.easeInOut(duration: 0.2)) { tab = idx } } label: {
-            VStack(spacing: 3) {
-                Image(systemName: icon).font(.system(size: 20, weight: .semibold))
-                Text(title).font(.system(size: 11, weight: .medium))
-            }
-            .foregroundStyle(tab == idx ? Color.primary : Color.secondary)
-            .frame(maxWidth: .infinity)
-            .frame(height: 56)
-            .background(tab == idx ? NT.chipBG(scheme) : Color.clear,
-                        in: Capsule(style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
-
     /// 每栏顶部：艺术字标题 + 连接状态玻璃胶囊
     private func pageHeader(_ title: String) -> some View {
         HStack(alignment: .center, spacing: 12) {
@@ -315,10 +372,10 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 42)
-                .background(NT.cardGradient(scheme), in: Capsule(style: .continuous))
-                .overlay(Capsule(style: .continuous).strokeBorder(NT.cardStroke(scheme), lineWidth: 1))
+                .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(.plain)
+            .glass(in: Capsule(style: .continuous), scheme: scheme)
         }
         .frame(height: 56)
     }
@@ -334,44 +391,45 @@ struct ContentView: View {
 
     // MARK: 首页
     private var homePage: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                pageHeader("小智多屏")
-                deviceCard
-                statusLine
-                SectionLabel(text: "常用功能")
-                // 两列等宽：(400-12)/2=194，卡高88
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                    mirrorButton
-                    FeatureButton(icon: "photo.on.rectangle.angled", title: "图片视频投屏", colors: [.blue, .cyan]) {
-                        if tv.require() { showPhotoPicker = true }
-                    }
-                    FeatureButton(icon: "link", title: "链接投屏", colors: [.indigo, .blue]) {
-                        if tv.require() { sheet = .linkCast }
-                    }
-                    FeatureButton(icon: "music.note", title: "音乐投屏", colors: [.pink, .purple]) {
-                        if tv.require() { importerKind = "audio"; showImporter = true }
-                    }
-                    FeatureButton(icon: "doc.fill", title: "文档投屏", colors: [.orange, .yellow]) {
-                        if tv.require() { importerKind = "doc"; showImporter = true }
-                    }
-                    FeatureButton(icon: "hand.point.up.left.fill", title: "远程控制", colors: [.purple, .indigo]) {
-                        if tv.require() { sheet = .touchpad }
-                    }
-                    FeatureButton(icon: "camera.viewfinder", title: "截屏分享", colors: [.green, .teal]) {
-                        if tv.require() { tv.send("225>>"); tv.setStatus("截屏中…") }
-                    }
-                    FeatureButton(icon: "tray.and.arrow.up.fill", title: "应用推送", colors: [.blue, .purple]) {
-                        if tv.require() { sheet = .install }
-                    }
-                    FeatureButton(icon: "square.grid.2x2.fill", title: "电视应用管理", colors: [.teal, .green]) {
-                        if tv.require() { sheet = .apps }
+        ZStack {
+            PresetBackground()
+            ScrollView {
+                VStack(spacing: 14) {
+                    pageHeader("小智多屏")
+                    deviceCard
+                    statusLine
+                    SectionLabel(text: "常用功能")
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                        mirrorButton
+                        FeatureButton(icon: "photo.on.rectangle.angled", title: "图片视频投屏", colors: [.blue, .cyan]) {
+                            if tv.require() { showPhotoPicker = true }
+                        }
+                        FeatureButton(icon: "link", title: "链接投屏", colors: [.indigo, .blue]) {
+                            if tv.require() { sheet = .linkCast }
+                        }
+                        FeatureButton(icon: "music.note", title: "音乐投屏", colors: [.pink, .purple]) {
+                            if tv.require() { importerKind = "audio"; showImporter = true }
+                        }
+                        FeatureButton(icon: "doc.fill", title: "文档投屏", colors: [.orange, .yellow]) {
+                            if tv.require() { importerKind = "doc"; showImporter = true }
+                        }
+                        FeatureButton(icon: "hand.point.up.left.fill", title: "远程控制", colors: [.purple, .indigo]) {
+                            if tv.require() { sheet = .touchpad }
+                        }
+                        FeatureButton(icon: "camera.viewfinder", title: "截屏分享", colors: [.green, .teal]) {
+                            if tv.require() { tv.send("225>>"); tv.setStatus("截屏中…") }
+                        }
+                        FeatureButton(icon: "tray.and.arrow.up.fill", title: "应用推送", colors: [.blue, .purple]) {
+                            if tv.require() { sheet = .install }
+                        }
+                        FeatureButton(icon: "square.grid.2x2.fill", title: "电视应用管理", colors: [.teal, .green]) {
+                            if tv.require() { sheet = .apps }
+                        }
                     }
                 }
+                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 28)
             }
-            .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 110)
         }
-        .background(NT.pageBG(scheme))
     }
 
     private var mirrorButton: some View {
@@ -391,7 +449,7 @@ struct ContentView: View {
         .padding(.horizontal, 14)
         .frame(height: 88)
         .frame(maxWidth: .infinity)
-        .background(NoctraCard { Color.clear })
+        .glass(in: RoundedRectangle(cornerRadius: 28, style: .continuous), scheme: scheme)
     }
 
     private var deviceCard: some View {
@@ -417,6 +475,7 @@ struct ContentView: View {
                     Image(systemName: "chevron.right").font(.system(size: 14, weight: .semibold)).foregroundStyle(.secondary)
                 }
                 .padding(18)
+                .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
             }
         }
         .buttonStyle(.plain)
@@ -440,76 +499,78 @@ struct ContentView: View {
     }
 
     private var castPage: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                pageHeader("影视投屏")
-                deviceCard
-                SectionLabel(text: "链接投屏")
-                NoctraCard {
-                    VStack(spacing: 12) {
-                        TextField("粘贴视频直链 https://…", text: $castLink, axis: .vertical)
-                            .lineLimit(2...4)
-                            .padding(14)
-                            .background(NT.insetBG(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                        Button {
-                            let u = castLink.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard u.hasPrefix("http") else { tv.setStatus("链接要以 http 开头"); return }
-                            let title = URL(string: u)?.lastPathComponent ?? "视频"
-                            tv.castVideo(url: u, title: title)
-                        } label: {
-                            Label("投到电视", systemImage: "play.tv.fill")
-                                .font(.system(size: 16, weight: .semibold))
-                                .frame(maxWidth: .infinity).frame(height: 52)
-                                .background(Color.blue, in: Capsule(style: .continuous))
-                                .foregroundStyle(.white)
-                        }
-                        .buttonStyle(.plain)
-                        Button {
-                            if tv.require() { showPhotoPicker = true }
-                        } label: {
-                            Label("选手机里的视频/图片", systemImage: "photo.on.rectangle")
-                                .font(.system(size: 16, weight: .medium))
-                                .frame(maxWidth: .infinity).frame(height: 52)
-                                .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(18)
-                }
-                SectionLabel(text: "播放控制")
-                NoctraCard {
-                    VStack(spacing: 16) {
-                        Text(playStateCN.isEmpty ? "未投屏" : playStateCN)
-                            .font(.system(size: 17, weight: .semibold))
-                        HStack(spacing: 10) {
-                            Text(fmtTime(seeking ? seekValue : tv.playPosition))
-                                .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
-                            Slider(value: Binding(get: { seeking ? seekValue : tv.playPosition },
-                                                  set: { seekValue = $0 }),
-                                   in: 0...max(tv.playDuration, 1)) { editing in
-                                seeking = editing
-                                if !editing, tv.require() {
-                                    tv.send("132>>\(Int(seekValue * 1000))")
-                                }
+        ZStack {
+            PresetBackground()
+            ScrollView {
+                VStack(spacing: 14) {
+                    pageHeader("影视投屏")
+                    deviceCard
+                    SectionLabel(text: "链接投屏")
+                    NoctraCard {
+                        VStack(spacing: 12) {
+                            TextField("粘贴视频直链 https://…", text: $castLink, axis: .vertical)
+                                .lineLimit(2...4)
+                                .padding(14)
+                                .background(NT.insetBG(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            Button {
+                                let u = castLink.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard u.hasPrefix("http") else { tv.setStatus("链接要以 http 开头"); return }
+                                let title = URL(string: u)?.lastPathComponent ?? "视频"
+                                tv.castVideo(url: u, title: title)
+                            } label: {
+                                Label("投到电视", systemImage: "play.tv.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .frame(maxWidth: .infinity).frame(height: 52)
+                                    .background(Color.blue, in: Capsule(style: .continuous))
+                                    .foregroundStyle(.white)
                             }
-                            Text(fmtTime(tv.playDuration))
-                                .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                            .buttonStyle(.plain)
+                            Button {
+                                if tv.require() { showPhotoPicker = true }
+                            } label: {
+                                Label("选手机里的视频/图片", systemImage: "photo.on.rectangle")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .frame(maxWidth: .infinity).frame(height: 52)
+                                    .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
+                            }
+                            .buttonStyle(.plain)
                         }
-                        HStack(spacing: 16) {
-                            controlBtn("pause.fill", "暂停") { tv.send("135>>") }
-                            controlBtn("play.fill", "恢复") { tv.send("134>>") }
-                            controlBtn("stop.fill", "停止") { tv.send("129>>"); tv.hasCast = false }
-                        }
+                        .padding(18)
                     }
-                    .padding(18)
+                    SectionLabel(text: "播放控制")
+                    NoctraCard {
+                        VStack(spacing: 16) {
+                            Text(playStateCN.isEmpty ? "未投屏" : playStateCN)
+                                .font(.system(size: 17, weight: .semibold))
+                            HStack(spacing: 10) {
+                                Text(fmtTime(seeking ? seekValue : tv.playPosition))
+                                    .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                                Slider(value: Binding(get: { seeking ? seekValue : tv.playPosition },
+                                                      set: { seekValue = $0 }),
+                                       in: 0...max(tv.playDuration, 1)) { editing in
+                                    seeking = editing
+                                    if !editing, tv.require() {
+                                        tv.send("132>>\(Int(seekValue * 1000))")
+                                    }
+                                }
+                                Text(fmtTime(tv.playDuration))
+                                    .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 16) {
+                                controlBtn("pause.fill", "暂停") { tv.send("135>>") }
+                                controlBtn("play.fill", "恢复") { tv.send("134>>") }
+                                controlBtn("stop.fill", "停止") { tv.send("129>>"); tv.hasCast = false }
+                            }
+                        }
+                        .padding(18)
+                    }
+                    statusLine
                 }
-                statusLine
+                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 28)
             }
-            .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 110)
         }
-        .background(NT.pageBG(scheme))
         .onReceive(pollTimer) { _ in
             guard tv.connected, tv.hasCast, tab == 1 else { return }
             tv.sendRaw("141>>"); tv.sendRaw("142>>"); tv.sendRaw("139>>")
@@ -536,47 +597,51 @@ struct ContentView: View {
 
     // MARK: 遥控器
     @State private var remoteMode = 0  // 0按键 1触屏
+    @State private var topPage = 0     // 顶部功能分页
     @State private var confirmPower = false
     @State private var confirmClean = false
     @State private var keyboardText = ""
     @State private var voiceText = ""
     @State private var showNumbers = false
-    @State private var showVolumeBar = false
+    @State private var volExpanded = false
     @State private var volValue: Double = 20
-    @State private var volEditing = false
+    @State private var volDragging = false
     @State private var volHideTimer: Timer?
     @State private var volLastSent = Date.distantPast
 
     private var remotePage: some View {
-        ZStack(alignment: .bottom) {
-            ScrollView {
-                VStack(spacing: 18) {
-                    pageHeader("遥控器")
-                    modeSegment
-                    topFive
-                    if remoteMode == 0 {
-                        dpad
-                    } else {
-                        touchArea(height: 330)
+        GeometryReader { geo in
+            ZStack(alignment: .bottomTrailing) {
+                PresetBackground()
+                ScrollView {
+                    VStack(spacing: 16) {
+                        pageHeader("遥控器")
+                        modeSegment
+                        topFunctions
+                        if remoteMode == 0 {
+                            dpad
+                        } else {
+                            touchArea(height: 330)
+                        }
+                        keyGroup
+                        if showNumbers { numberPad }
+                        keyboardCard
+                        statusLine
                     }
-                    keyGroup
-                    if showNumbers { numberPad }
-                    keyboardCard
-                    statusLine
+                    .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 32)
                 }
-                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 110)
-            }
-            if showVolumeBar {
-                Color.clear.contentShape(Rectangle())
-                    .onTapGesture { hideVolumeBar() }
-                volumeBar
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 104)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                if volExpanded {
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture { collapseVolume() }
+                    verticalVolumeBar
+                        // 按键组总宽328居中，音量胶囊在右端；竖条右缘与胶囊右缘对齐
+                        .padding(.trailing, max(14, (geo.size.width - 328) / 2 - 6))
+                        .padding(.bottom, 24)
+                        .transition(.scale(scale: 0.6, anchor: .bottom).combined(with: .opacity))
+                }
             }
         }
-        .background(NT.pageBG(scheme))
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showVolumeBar)
+        .animation(.spring(response: 0.35, dampingFraction: 0.82), value: volExpanded)
         .confirmationDialog("确认按电源键？电视会待机/唤醒", isPresented: $confirmPower, titleVisibility: .visible) {
             Button("电源", role: .destructive) { tv.key(20) }
             Button("取消", role: .cancel) {}
@@ -587,7 +652,7 @@ struct ContentView: View {
         }
         .onAppear { if tv.connected { tv.sendRaw("136>>"); tv.sendRaw("140>>") } }
         .onChange(of: tv.volume) { _, v in
-            if !volEditing { volValue = v }
+            if !volDragging { volValue = v }
         }
     }
 
@@ -598,8 +663,7 @@ struct ContentView: View {
             segmentBtn(1, "触屏遥控")
         }
         .padding(4)
-        .background(NT.cardGradient(scheme), in: Capsule(style: .continuous))
-        .overlay(Capsule(style: .continuous).strokeBorder(NT.cardStroke(scheme), lineWidth: 1))
+        .glass(in: Capsule(style: .continuous), scheme: scheme)
     }
     private func segmentBtn(_ idx: Int, _ title: String) -> some View {
         Button { withAnimation(.easeInOut(duration: 0.2)) { remoteMode = idx } } label: {
@@ -608,31 +672,56 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity).frame(height: 40)
                 .background(remoteMode == idx ? NT.chipBG(scheme) : Color.clear,
                             in: Capsule(style: .continuous))
+                .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
     }
 
-    // 五功能：内容宽400，每格80，圆钮56居中
-    private var topFive: some View {
-        HStack(spacing: 0) {
-            topBtn("power", "电源", .red) { if tv.require() { confirmPower = true } }
-            topBtn("camera.viewfinder", "屏幕截图", .blue) { if tv.require() { tv.send("225>>") } }
-            topBtn("clock.arrow.circlepath", "历史记录", .purple) { if tv.require() { tv.send("246>>") } }
-            topBtn("keyboard", "键盘输入", .teal) { tv.setStatus("键盘输入框在遥控器页下方") }
-            topBtn("trash", "深度清理", .orange) { if tv.require() { confirmClean = true } }
+    // 顶部功能左右滑动分页：两页各五等分 + 圆点指示
+    private var topFunctions: some View {
+        VStack(spacing: 8) {
+            TabView(selection: $topPage) {
+                HStack(spacing: 0) {
+                    topBtn("power", "电源", .red) { if tv.require() { confirmPower = true } }
+                    topBtn("camera.viewfinder", "屏幕截图", .blue) { if tv.require() { tv.send("225>>") } }
+                    topBtn("clock.arrow.circlepath", "历史记录", .purple) { if tv.require() { tv.send("246>>") } }
+                    topBtn("keyboard", "键盘输入", .teal) { tv.setStatus("键盘输入框在遥控器页下方") }
+                    topBtn("trash", "深度清理", .orange) { if tv.require() { confirmClean = true } }
+                }
+                .tag(0)
+                HStack(spacing: 0) {
+                    topBtn("arrow.right.to.line", "信源", .blue) { tv.key(29) }
+                    topBtn("wifi", "网络", .teal) { tv.openApp(package: "com.tcl.network", label: "网络") }
+                    topBtn("person.crop.circle", "用户中心", .purple) { tv.openApp(package: "com.tcl.usercenter", label: "用户中心") }
+                    topBtn("gearshape", "设置", .orange) { tv.openApp(package: "com.android.settings", label: "设置") }
+                    topBtn("externaldrive", "U盘", .green) { tv.openApp(package: "com.tcl.filemanager", label: "U盘") }
+                }
+                .tag(1)
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .frame(height: 86)
+            HStack(spacing: 6) {
+                ForEach(0..<2, id: \.self) { i in
+                    Capsule()
+                        .fill(topPage == i ? Color.primary.opacity(0.85) : Color.secondary.opacity(0.4))
+                        .frame(width: topPage == i ? 16 : 6, height: 6)
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: topPage)
         }
     }
     private func topBtn(_ icon: String, _ title: String, _ color: Color, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 7) {
                 ZStack {
-                    Circle().fill(NT.cardGradient(scheme)).frame(width: 56, height: 56)
-                    Circle().strokeBorder(NT.cardStroke(scheme), lineWidth: 1).frame(width: 56, height: 56)
                     Image(systemName: icon).foregroundStyle(color).font(.system(size: 21, weight: .medium))
                 }
+                .frame(width: 56, height: 56)
+                .glass(in: Circle(), scheme: scheme)
                 Text(title).font(.system(size: 12)).foregroundStyle(.primary).lineLimit(1)
             }
             .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -644,11 +733,10 @@ struct ContentView: View {
             let ok = d * 0.38
             let r = (d / 2 + ok / 2) / 2
             ZStack {
-                Circle().fill(NT.cardGradient(scheme))
+                Color.clear
                     .frame(width: d, height: d)
-                Circle().strokeBorder(NT.cardStroke(scheme), lineWidth: 1)
-                    .frame(width: d, height: d)
-                Circle().strokeBorder(NT.cardStroke(scheme), lineWidth: 1)
+                    .glass(in: Circle(), scheme: scheme)
+                Circle().strokeBorder(NT.strokeGradient(scheme), lineWidth: 1)
                     .frame(width: ok + 18, height: ok + 18)
                 dpadArrow("chevron.up", 11).offset(y: -r)
                 dpadArrow("chevron.down", 12).offset(y: r)
@@ -658,10 +746,10 @@ struct ContentView: View {
                     Text("OK").font(.system(size: 22, weight: .bold))
                         .foregroundStyle(.primary)
                         .frame(width: ok, height: ok)
-                        .background(NT.chipBG(scheme), in: Circle())
-                        .overlay(Circle().strokeBorder(NT.cardStroke(scheme), lineWidth: 1))
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .glass(in: Circle(), scheme: scheme)
             }
             .frame(width: geo.size.width, height: d)
         }
@@ -675,30 +763,9 @@ struct ContentView: View {
         }
     }
 
-    // 按键组：音量胶囊64 + 间隔16 + 右3列(72*3+16*2=248) = 328，内容宽400内左右各36
+    // 按键组：左3列圆钮(72*3+16*2=248) + 间隔16 + 右音量胶囊64 = 328，内容宽400内左右各36居中
     private var keyGroup: some View {
         HStack(spacing: 16) {
-            VStack(spacing: 0) {
-                RepeatButton(interval: 0.2) { tv.key(21) } label: {
-                    Image(systemName: "speaker.wave.3.fill").font(.system(size: 19))
-                        .frame(width: 64, height: 56)
-                }
-                Button { toggleVolumeBar() } label: {
-                    Image(systemName: "speaker.wave.2.fill").font(.system(size: 15))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 64, height: 40)
-                }
-                .buttonStyle(.plain)
-                RepeatButton(interval: 0.2) { tv.key(22) } label: {
-                    Image(systemName: "speaker.wave.1.fill").font(.system(size: 19))
-                        .frame(width: 64, height: 56)
-                }
-            }
-            .foregroundStyle(.primary)
-            .frame(width: 64, height: 152)
-            .background(NT.cardGradient(scheme), in: Capsule(style: .continuous))
-            .overlay(Capsule(style: .continuous).strokeBorder(NT.cardStroke(scheme), lineWidth: 1))
-
             VStack(spacing: 16) {
                 HStack(spacing: 16) {
                     circleBtn("house.fill") { tv.key(19) }
@@ -713,6 +780,7 @@ struct ContentView: View {
                     circleBtn("number") { withAnimation { showNumbers.toggle() } }
                 }
             }
+            volumeCapsule
         }
         .frame(maxWidth: .infinity)
     }
@@ -721,62 +789,99 @@ struct ContentView: View {
             Image(systemName: icon).font(.system(size: 21, weight: .medium))
                 .foregroundStyle(.primary)
                 .frame(width: 72, height: 72)
-                .background(NT.cardGradient(scheme), in: Circle())
-                .overlay(Circle().strokeBorder(NT.cardStroke(scheme), lineWidth: 1))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .glass(in: Circle(), scheme: scheme)
     }
 
-    // 浮动音量条：点喇叭弹出，滑动调音，3秒无操作收起
-    private var volumeBar: some View {
-        HStack(spacing: 14) {
-            Image(systemName: volValue <= 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                .font(.system(size: 19)).frame(width: 26)
-            Slider(value: $volValue, in: 0...100) { editing in
-                volEditing = editing
-                if editing {
-                    volHideTimer?.invalidate()
-                } else {
-                    tv.send("130>>\(Int(volValue))")
-                    scheduleVolumeHide()
-                }
+    // 音量胶囊（右侧）：上下端步进+/−长按连发，中间点按展开竖向音量条
+    private var volumeCapsule: some View {
+        VStack(spacing: 0) {
+            RepeatButton(interval: 0.2) { tv.key(21) } label: {
+                Image(systemName: "speaker.wave.3.fill").font(.system(size: 19))
+                    .frame(width: 64, height: 56)
             }
-            .onChange(of: volValue) { _, v in
-                guard volEditing else { return }
+            Button { expandVolume() } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "speaker.wave.2.fill").font(.system(size: 15))
+                    Text("\(Int(tv.volume))").font(.system(size: 12, weight: .semibold).monospacedDigit())
+                }
+                .foregroundStyle(.secondary)
+                .frame(width: 64, height: 48)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            RepeatButton(interval: 0.2) { tv.key(22) } label: {
+                Image(systemName: "speaker.wave.1.fill").font(.system(size: 19))
+                    .frame(width: 64, height: 56)
+            }
+        }
+        .foregroundStyle(.primary)
+        .frame(width: 64, height: 160)
+        .glass(in: Capsule(style: .continuous), scheme: scheme)
+    }
+
+    // 竖向音量条：高320宽76，填充高度=音量，上下滑动调音
+    private var verticalVolumeBar: some View {
+        let barH: CGFloat = 320
+        return ZStack(alignment: .bottom) {
+            Capsule(style: .continuous)
+                .fill(LinearGradient(colors: [NT.spark, .blue],
+                                     startPoint: .bottom, endPoint: .top))
+                .frame(width: 76, height: max(76, barH * CGFloat(min(max(volValue, 0), 100)) / 100))
+            VStack(spacing: 0) {
+                Image(systemName: volValue <= 0 ? "speaker.slash.fill" : "speaker.wave.3.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .padding(.top, 22)
+                Spacer()
+                Text("\(Int(volValue))")
+                    .font(.system(size: 20, weight: .bold).monospacedDigit())
+                    .padding(.bottom, 20)
+            }
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
+        }
+        .frame(width: 76, height: barH)
+        .clipShape(Capsule(style: .continuous))
+        .glass(in: Capsule(style: .continuous), scheme: scheme)
+        .contentShape(Capsule(style: .continuous))
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { g in
+                if !volDragging {
+                    volDragging = true
+                    volHideTimer?.invalidate()
+                }
+                let frac = min(max(1 - g.location.y / barH, 0), 1)
+                volValue = Double(frac * 100)
                 let now = Date()
                 if now.timeIntervalSince(volLastSent) > 0.15 {
                     volLastSent = now
-                    tv.sendRaw("130>>\(Int(v))")
+                    tv.sendRaw("130>>\(Int(volValue))")
                 }
             }
-            Text("\(Int(volValue))")
-                .font(.system(size: 17, weight: .semibold).monospacedDigit())
-                .frame(width: 40, alignment: .trailing)
-        }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 22)
-        .frame(height: 68)
-        .background(NT.cardGradient(scheme), in: Capsule(style: .continuous))
-        .overlay(Capsule(style: .continuous).strokeBorder(NT.cardStroke(scheme), lineWidth: 1))
-        .shadow(color: .black.opacity(scheme == .dark ? 0.55 : 0.18), radius: 20, y: 8)
+            .onEnded { _ in
+                volDragging = false
+                tv.send("130>>\(Int(volValue))")
+                scheduleVolumeHide()
+            })
     }
-    private func toggleVolumeBar() {
-        if showVolumeBar { hideVolumeBar(); return }
+    private func expandVolume() {
         guard tv.require() else { return }
         volValue = tv.volume
         tv.sendRaw("136>>")
-        withAnimation { showVolumeBar = true }
+        withAnimation { volExpanded = true }
         scheduleVolumeHide()
     }
     private func scheduleVolumeHide() {
         volHideTimer?.invalidate()
         volHideTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { _ in
-            Task { @MainActor in hideVolumeBar() }
+            Task { @MainActor in collapseVolume() }
         }
     }
-    private func hideVolumeBar() {
+    private func collapseVolume() {
         volHideTimer?.invalidate(); volHideTimer = nil
-        withAnimation { showVolumeBar = false }
+        withAnimation { volExpanded = false }
     }
 
     private var numberPad: some View {
@@ -865,7 +970,6 @@ struct ContentView: View {
         tv.version.split(separator: ":").last.map(String.init) ?? tv.version
     }
     private var storageDisplay: String {
-        // storageText 形如「总 64000 · 可用 48902」，数值是 MB 量级
         let nums = tv.storageText.split(whereSeparator: { !$0.isNumber && $0 != "." })
             .compactMap { Double($0) }
         guard nums.count >= 2 else { return tv.storageText }
@@ -876,98 +980,140 @@ struct ContentView: View {
     }
 
     private var myPage: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                pageHeader("我的")
-                deviceCard
-                SectionLabel(text: "设备信息")
-                NoctraCard {
-                    VStack(spacing: 0) {
-                        infoRow("型号", tv.model)
-                        rowDivider
-                        infoRow("固件", tv.firmware)
-                        rowDivider
-                        infoRow("版本", versionDisplay)
-                        rowDivider
-                        infoRow("IP", tv.tvIP)
-                        rowDivider
-                        infoRow("MAC", tv.macMasked)
-                        if !tv.serialMasked.isEmpty {
+        ZStack {
+            PresetBackground()
+            ScrollView {
+                VStack(spacing: 14) {
+                    pageHeader("我的")
+                    deviceCard
+                    SectionLabel(text: "背景")
+                    backgroundPicker
+                    SectionLabel(text: "设备信息")
+                    NoctraCard {
+                        VStack(spacing: 0) {
+                            infoRow("型号", tv.model)
                             rowDivider
-                            infoRow("序列号", tv.serialMasked)
-                        }
-                        rowDivider
-                        infoRow("存储", storageDisplay)
-                        HStack(spacing: 10) {
-                            Button { tv.wakeOnLAN() } label: {
-                                Label("WOL 开机", systemImage: "power.circle.fill")
-                                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-                                    .padding(.horizontal, 18).frame(height: 46)
-                                    .background(Color.blue, in: Capsule(style: .continuous))
+                            infoRow("固件", tv.firmware)
+                            rowDivider
+                            infoRow("版本", versionDisplay)
+                            rowDivider
+                            infoRow("IP", tv.tvIP)
+                            rowDivider
+                            infoRow("MAC", tv.macMasked)
+                            if !tv.serialMasked.isEmpty {
+                                rowDivider
+                                infoRow("序列号", tv.serialMasked)
                             }
-                            .buttonStyle(.plain)
-                            chipBtn("刷新存储") { tv.send("239>>1") }
-                            if tv.connected {
-                                chipBtn("断开", color: .red) { tv.disconnect() }
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.top, 14)
-                    }
-                    .padding(.horizontal, 18).padding(.vertical, 8)
-                }
-                SectionLabel(text: "手动连接")
-                NoctraCard {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 10) {
-                            TextField("电视 IP，如 192.168.1.20", text: $manualIP)
-                                .padding(.horizontal, 14).frame(height: 48)
-                                .background(NT.insetBG(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                .keyboardType(.numbersAndPunctuation)
-                                .autocorrectionDisabled()
-                            Button { tv.connect(ip: manualIP) } label: {
-                                Text("连接").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-                                    .frame(width: 68, height: 48)
-                                    .background(Color.blue, in: Capsule(style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        chipBtn(tv.scanning ? "扫描中…" : "搜索局域网电视") {
-                            if !tv.scanning { tv.scan() }
-                        }
-                        ForEach(tv.found) { f in
-                            Button { tv.connect(ip: f.ip) } label: {
-                                HStack {
-                                    Image(systemName: "tv")
-                                    Text(f.model); Spacer(); Text(f.ip).foregroundStyle(.secondary)
+                            rowDivider
+                            infoRow("存储", storageDisplay)
+                            HStack(spacing: 10) {
+                                Button { tv.wakeOnLAN() } label: {
+                                    Label("WOL 开机", systemImage: "power.circle.fill")
+                                        .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                                        .padding(.horizontal, 18).frame(height: 46)
+                                        .background(Color.blue, in: Capsule(style: .continuous))
                                 }
-                                .foregroundStyle(.primary)
+                                .buttonStyle(.plain)
+                                chipBtn("刷新存储") { tv.send("239>>1") }
+                                if tv.connected {
+                                    chipBtn("断开", color: .red) { tv.disconnect() }
+                                }
+                                Spacer(minLength: 0)
                             }
-                            .buttonStyle(.plain)
+                            .padding(.top, 14)
                         }
+                        .padding(.horizontal, 18).padding(.vertical, 8)
                     }
-                    .padding(18)
-                }
-                NoctraCard {
-                    DisclosureGroup(isExpanded: $showDiag) {
-                        ScrollView {
-                            Text(tv.diag.isEmpty ? "暂无日志" : tv.diag.joined(separator: "\n"))
-                                .font(.system(size: 11, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
+                    SectionLabel(text: "手动连接")
+                    NoctraCard {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 10) {
+                                TextField("电视 IP，如 192.168.1.20", text: $manualIP)
+                                    .padding(.horizontal, 14).frame(height: 48)
+                                    .background(NT.insetBG(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                    .keyboardType(.numbersAndPunctuation)
+                                    .autocorrectionDisabled()
+                                Button { tv.connect(ip: manualIP) } label: {
+                                    Text("连接").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                                        .frame(width: 68, height: 48)
+                                        .background(Color.blue, in: Capsule(style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            chipBtn(tv.scanning ? "扫描中…" : "搜索局域网电视") {
+                                if !tv.scanning { tv.scan() }
+                            }
+                            ForEach(tv.found) { f in
+                                Button { tv.connect(ip: f.ip) } label: {
+                                    HStack {
+                                        Image(systemName: "tv")
+                                        Text(f.model); Spacer(); Text(f.ip).foregroundStyle(.secondary)
+                                    }
+                                    .foregroundStyle(.primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .frame(height: 260)
-                    } label: {
-                        Text("诊断日志").font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary)
+                        .padding(18)
                     }
-                    .padding(18)
+                    NoctraCard {
+                        DisclosureGroup(isExpanded: $showDiag) {
+                            ScrollView {
+                                Text(tv.diag.isEmpty ? "暂无日志" : tv.diag.joined(separator: "\n"))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(height: 260)
+                        } label: {
+                            Text("诊断日志").font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary)
+                        }
+                        .padding(18)
+                    }
+                    Text("小智多屏 1.2（3）· 无广告 · 只连局域网电视")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
-                Text("小智多屏 1.1（2）· 无广告 · 只连局域网电视")
-                    .font(.footnote).foregroundStyle(.secondary)
+                .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 28)
             }
-            .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 110)
         }
-        .background(NT.pageBG(scheme))
+    }
+
+    // 背景预设选择：横向预览卡，点选立即全 App 生效并保存
+    private var backgroundPicker: some View {
+        NoctraCard {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    ForEach(BgPreset.allCases) { p in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.25)) { presetRaw = p.rawValue }
+                        } label: {
+                            VStack(spacing: 8) {
+                                ZStack(alignment: .topTrailing) {
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .fill(p.preview)
+                                        .frame(width: 68, height: 92)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                                .strokeBorder(presetRaw == p.rawValue ? NT.spark : Color.white.opacity(0.18),
+                                                              lineWidth: presetRaw == p.rawValue ? 2.5 : 1))
+                                    if presetRaw == p.rawValue {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 18))
+                                            .foregroundStyle(NT.spark)
+                                            .padding(6)
+                                    }
+                                }
+                                Text(p.title)
+                                    .font(.system(size: 12, weight: presetRaw == p.rawValue ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+            }
+        }
     }
 
     private var rowDivider: some View {
@@ -1014,59 +1160,67 @@ struct DeviceSheet: View {
     @State private var manualIP = ""
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    SheetHeader(title: "选择电视")
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                }
-                if tv.connected {
-                    Section("当前") {
-                        HStack {
-                            Circle().fill(Color.green).frame(width: 9, height: 9)
-                            VStack(alignment: .leading) {
-                                Text(tv.model.isEmpty ? "电视" : tv.model)
-                                Text(tv.tvIP).font(.footnote).foregroundStyle(.secondary)
+            ZStack {
+                PresetBackground()
+                List {
+                    Section {
+                        SheetHeader(title: "选择电视")
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    }
+                    if tv.connected {
+                        Section("当前") {
+                            HStack {
+                                Circle().fill(Color.green).frame(width: 9, height: 9)
+                                VStack(alignment: .leading) {
+                                    Text(tv.model.isEmpty ? "电视" : tv.model)
+                                    Text(tv.tvIP).font(.footnote).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("断开", role: .destructive) { tv.disconnect() }
                             }
-                            Spacer()
-                            Button("断开", role: .destructive) { tv.disconnect() }
+                            .listRowBackground(NT.chipBG(scheme))
                         }
                     }
-                }
-                Section("局域网搜索") {
-                    Button(tv.scanning ? "扫描中…（约5秒）" : "开始搜索") { tv.scan() }
-                        .disabled(tv.scanning)
-                    ForEach(tv.found) { f in
-                        Button {
-                            tv.connect(ip: f.ip); dismiss()
-                        } label: {
-                            HStack {
-                                Image(systemName: "tv.fill").foregroundStyle(.blue)
-                                VStack(alignment: .leading) {
-                                    Text(f.model).foregroundStyle(.primary)
-                                    Text(f.ip).font(.footnote).foregroundStyle(.secondary)
+                    Section("局域网搜索") {
+                        Button(tv.scanning ? "扫描中…（约5秒）" : "开始搜索") { tv.scan() }
+                            .disabled(tv.scanning)
+                            .listRowBackground(NT.chipBG(scheme))
+                        ForEach(tv.found) { f in
+                            Button {
+                                tv.connect(ip: f.ip); dismiss()
+                            } label: {
+                                HStack {
+                                    Image(systemName: "tv.fill").foregroundStyle(.blue)
+                                    VStack(alignment: .leading) {
+                                        Text(f.model).foregroundStyle(.primary)
+                                        Text(f.ip).font(.footnote).foregroundStyle(.secondary)
+                                    }
                                 }
                             }
+                            .listRowBackground(NT.chipBG(scheme))
                         }
                     }
-                }
-                Section("手动填 IP") {
-                    HStack {
-                        TextField("192.168.1.20", text: $manualIP)
-                            .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
-                        Button("连接") { tv.connect(ip: manualIP); dismiss() }
+                    Section("手动填 IP") {
+                        HStack {
+                            TextField("192.168.1.20", text: $manualIP)
+                                .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
+                            Button("连接") { tv.connect(ip: manualIP); dismiss() }
+                        }
+                        .listRowBackground(NT.chipBG(scheme))
+                        Text("电视 IP 在电视 设置 → 网络 里看。手机和电视要连同一 WiFi。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .listRowBackground(NT.chipBG(scheme))
                     }
-                    Text("电视 IP 在电视 设置 → 网络 里看。手机和电视要连同一 WiFi。")
-                        .font(.footnote).foregroundStyle(.secondary)
                 }
+                .scrollContentBackground(.hidden)
             }
-            .scrollContentBackground(.hidden)
-            .background(NT.pageBG(scheme))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
             .onAppear { if !tv.connected, !tv.scanning { tv.scan() } }
             .onDisappear { tv.stopScan() }
         }
+        .presetScheme()
     }
 }
 
@@ -1080,42 +1234,44 @@ struct ScreenshotSheet: View {
     @State private var note = "加载中…"
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                SheetHeader(title: "电视截屏")
-                if let image {
-                    Image(uiImage: image).resizable().scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                } else {
-                    NoctraCard {
-                        ProgressView(note).frame(maxWidth: .infinity, minHeight: 220)
-                    }
-                }
-                HStack(spacing: 12) {
-                    Button {
-                        if let image {
-                            UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
-                            note = "已保存到相册"
+            ZStack {
+                PresetBackground()
+                VStack(spacing: 16) {
+                    SheetHeader(title: "电视截屏")
+                    if let image {
+                        Image(uiImage: image).resizable().scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    } else {
+                        NoctraCard {
+                            ProgressView(note).frame(maxWidth: .infinity, minHeight: 220)
                         }
-                    } label: {
-                        Label("保存相册", systemImage: "square.and.arrow.down")
-                            .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-                            .padding(.horizontal, 20).frame(height: 48)
-                            .background(Color.blue, in: Capsule(style: .continuous))
                     }
-                    .buttonStyle(.plain).disabled(image == nil)
-                    Button { showShare = true } label: {
-                        Label("分享", systemImage: "square.and.arrow.up")
-                            .font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
-                            .padding(.horizontal, 20).frame(height: 48)
-                            .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
+                    HStack(spacing: 12) {
+                        Button {
+                            if let image {
+                                UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+                                note = "已保存到相册"
+                            }
+                        } label: {
+                            Label("保存相册", systemImage: "square.and.arrow.down")
+                                .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                                .padding(.horizontal, 20).frame(height: 48)
+                                .background(Color.blue, in: Capsule(style: .continuous))
+                        }
+                        .buttonStyle(.plain).disabled(image == nil)
+                        Button { showShare = true } label: {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                                .font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
+                                .padding(.horizontal, 20).frame(height: 48)
+                                .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
+                        }
+                        .buttonStyle(.plain).disabled(image == nil)
                     }
-                    .buttonStyle(.plain).disabled(image == nil)
+                    if image != nil, note != "加载中…" { Text(note).font(.footnote).foregroundStyle(.secondary) }
+                    Spacer()
                 }
-                if image != nil, note != "加载中…" { Text(note).font(.footnote).foregroundStyle(.secondary) }
-                Spacer()
+                .padding(.horizontal, 20).padding(.top, 8)
             }
-            .padding(.horizontal, 20).padding(.top, 8)
-            .background(NT.pageBG(scheme))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
             .sheet(isPresented: $showShare) {
@@ -1132,10 +1288,11 @@ struct ScreenshotSheet: View {
                 }
             }
         }
+        .presetScheme()
     }
 }
 
-// MARK: - 应用管理
+// MARK: - 应用管理（包名小字显示，方便核对遥控器第二页包名）
 struct AppsSheet: View {
     @EnvironmentObject var tv: TVModel
     @Environment(\.dismiss) var dismiss
@@ -1156,47 +1313,60 @@ struct AppsSheet: View {
     }
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    SheetHeader(title: "电视应用")
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                }
-                if !tv.storageText.isEmpty {
-                    Section { Text("存储：\(storageDisplay)").font(.footnote).foregroundStyle(.secondary) }
-                }
-                Section {
-                    if tv.appsLoading {
-                        HStack { ProgressView(); Text("加载应用列表…") }
-                    } else if tv.apps.isEmpty {
-                        Text("暂无应用，点右上角刷新").foregroundStyle(.secondary)
+            ZStack {
+                PresetBackground()
+                List {
+                    Section {
+                        SheetHeader(title: "电视应用")
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     }
-                    ForEach(filtered) { app in
-                        HStack(spacing: 12) {
-                            AsyncImage(url: URL(string: app.iconURL)) { phase in
-                                if let img = phase.image { img.resizable().scaledToFit() }
-                                else { Image(systemName: "app.fill").foregroundStyle(.secondary) }
+                    if !tv.storageText.isEmpty {
+                        Section {
+                            Text("存储：\(storageDisplay)").font(.footnote).foregroundStyle(.secondary)
+                                .listRowBackground(NT.chipBG(scheme))
+                        }
+                    }
+                    Section {
+                        if tv.appsLoading {
+                            HStack { ProgressView(); Text("加载应用列表…") }
+                                .listRowBackground(NT.chipBG(scheme))
+                        } else if tv.apps.isEmpty {
+                            Text("暂无应用，点右上角刷新").foregroundStyle(.secondary)
+                                .listRowBackground(NT.chipBG(scheme))
+                        }
+                        ForEach(filtered) { app in
+                            HStack(spacing: 12) {
+                                AsyncImage(url: URL(string: app.iconURL)) { phase in
+                                    if let img = phase.image { img.resizable().scaledToFit() }
+                                    else { Image(systemName: "app.fill").foregroundStyle(.secondary) }
+                                }
+                                .frame(width: 42, height: 42)
+                                .clipShape(RoundedRectangle(cornerRadius: 9))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(app.name)
+                                    Text(app.package)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary).lineLimit(1)
+                                    if !app.versionName.isEmpty || app.isSystem {
+                                        Text("\(app.versionName)\(app.isSystem ? " · 系统" : "")")
+                                            .font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Button("启动") { tv.openApp(package: app.package, label: app.name) }
+                                    .buttonStyle(.bordered).font(.footnote)
+                                Button(role: .destructive) { uninstallTarget = app } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
                             }
-                            .frame(width: 42, height: 42)
-                            .clipShape(RoundedRectangle(cornerRadius: 9))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(app.name)
-                                Text("\(app.package)\(app.versionName.isEmpty ? "" : " · \(app.versionName)")\(app.isSystem ? " · 系统" : "")")
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer()
-                            Button("启动") { tv.send("223>>OPEN>>\(app.package)") }
-                                .buttonStyle(.bordered).font(.footnote)
-                            Button(role: .destructive) { uninstallTarget = app } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
+                            .listRowBackground(NT.chipBG(scheme))
                         }
                     }
                 }
+                .scrollContentBackground(.hidden)
             }
-            .scrollContentBackground(.hidden)
-            .background(NT.pageBG(scheme))
             .searchable(text: $search, prompt: "搜应用")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1217,62 +1387,215 @@ struct AppsSheet: View {
             }
             .onAppear { if tv.apps.isEmpty { tv.loadApps() }; tv.send("239>>1") }
         }
+        .presetScheme()
     }
 }
 
-// MARK: - 应用推送
+// MARK: - 应用推送（选 APK 自动解析包名/版本，大按钮，实时状态）
 struct InstallSheet: View {
     @EnvironmentObject var tv: TVModel
     @Environment(\.dismiss) var dismiss
     @Environment(\.colorScheme) var scheme
     @State private var showImporter = false
     @State private var apkURL: URL?
+    @State private var parseNote = ""
+    @State private var parseOK = false
+    @State private var versionName = ""
+    @State private var localMsg = ""
     @AppStorage("pushPackage") private var package = ""
     @AppStorage("pushName") private var name = ""
-    @AppStorage("pushVersionCode") private var versionCode = "1"
+    @AppStorage("pushVersionCode") private var versionCode = ""
+
+    private var missing: [String] {
+        var m: [String] = []
+        if apkURL == nil { m.append("APK 文件") }
+        if package.trimmingCharacters(in: .whitespaces).isEmpty { m.append("包名") }
+        if name.trimmingCharacters(in: .whitespaces).isEmpty { m.append("应用名") }
+        if Int(versionCode.trimmingCharacters(in: .whitespaces)) == nil { m.append("versionCode（数字）") }
+        return m
+    }
+
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    SheetHeader(title: "应用推送")
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                }
-                Section("APK 文件") {
-                    Button(apkURL == nil ? "选择 APK" : (apkURL?.lastPathComponent ?? "已选")) { showImporter = true }
-                }
-                Section("应用信息（手填，记住上次）") {
-                    TextField("包名，如 com.example.app", text: $package)
-                        .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    TextField("应用名", text: $name)
-                    TextField("versionCode", text: $versionCode).keyboardType(.numberPad)
-                }
-                Section {
-                    Button("推送到电视安装") {
-                        guard let apkURL else { tv.setStatus("先选 APK"); return }
-                        guard !package.isEmpty, !name.isEmpty else { tv.setStatus("包名和应用名要填"); return }
-                        tv.pushAPK(file: apkURL, package: package, name: name, versionCode: versionCode)
+            ZStack {
+                PresetBackground()
+                ScrollView {
+                    VStack(spacing: 14) {
+                        SheetHeader(title: "应用推送")
+                        SectionLabel(text: "APK 文件")
+                        Button { showImporter = true } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "doc.zipper")
+                                    .font(.system(size: 22)).foregroundStyle(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(apkURL?.lastPathComponent ?? "选择 APK")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2).multilineTextAlignment(.leading)
+                                    Text(apkURL == nil ? "选完自动识别包名和版本" : "点按重新选择")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(.secondary)
+                            }
+                            .padding(18)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .glass(in: RoundedRectangle(cornerRadius: 28, style: .continuous), scheme: scheme)
+                        if !parseNote.isEmpty {
+                            Text(parseNote)
+                                .font(.footnote)
+                                .foregroundStyle(parseOK ? Color.secondary : Color.orange)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        SectionLabel(text: "应用信息（自动识别，可手改）")
+                        NoctraCard {
+                            VStack(spacing: 0) {
+                                fieldRow("包名", "如 com.example.app", $package, mono: true)
+                                Divider()
+                                fieldRow("应用名", "应用名", $name, mono: false)
+                                Divider()
+                                fieldRow("versionCode", "数字", $versionCode, mono: true, number: true)
+                                if !versionName.isEmpty {
+                                    Divider()
+                                    HStack(spacing: 16) {
+                                        Text("版本").foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text(versionName)
+                                    }
+                                    .font(.system(size: 15))
+                                    .frame(height: 50)
+                                }
+                            }
+                            .padding(.horizontal, 18).padding(.vertical, 4)
+                        }
+                        Button { push() } label: {
+                            Label("推送到电视安装", systemImage: "tray.and.arrow.up.fill")
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity).frame(height: 60)
+                                .background(missing.isEmpty ? Color.blue : Color.gray.opacity(0.55),
+                                            in: Capsule(style: .continuous))
+                                .contentShape(Capsule(style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        if !missing.isEmpty {
+                            Text("还差：\(missing.joined(separator: "、"))")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if !localMsg.isEmpty {
+                            Text(localMsg).font(.footnote).foregroundStyle(.orange)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if !tv.installStatus.isEmpty {
+                            NoctraCard {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(tv.installStatus)
+                                        .font(.system(size: 15, weight: .semibold))
+                                    if !tv.installReply.isEmpty {
+                                        Text("电视回复：\(tv.installReply)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                    }
+                                    Text("电视屏幕弹「同意」后点同意；没反应看「我的」诊断日志里有没有 HTTP 请求（电视来下载 APK 的记录）。")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(18)
+                            }
+                        }
                     }
-                    .disabled(apkURL == nil)
-                    if !tv.installStatus.isEmpty {
-                        Text(tv.installStatus).font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Text("推送后电视屏幕会弹「多屏互动：正在发起应用推送」，用遥控器点同意。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 28)
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(NT.pageBG(scheme))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
             .fileImporter(isPresented: $showImporter,
                           allowedContentTypes: [UTType(filenameExtension: "apk") ?? .data]) { result in
                 switch result {
-                case .success(let url): apkURL = url
-                case .failure(let e): tv.setStatus("选 APK 失败：\(e.localizedDescription)")
+                case .success(let url):
+                    apkURL = url
+                    localMsg = ""
+                    parseAPK(url)
+                case .failure(let e):
+                    localMsg = "选 APK 失败：\(e.localizedDescription)"
                 }
             }
         }
+        .presetScheme()
+    }
+
+    private func fieldRow(_ label: String, _ hint: String, _ text: Binding<String>,
+                          mono: Bool, number: Bool = false) -> some View {
+        HStack(spacing: 16) {
+            Text(label).foregroundStyle(.secondary)
+                .frame(width: 104, alignment: .leading)
+            TextField(hint, text: text)
+                .font(mono ? .system(size: 14, design: .monospaced) : .system(size: 15))
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .keyboardType(number ? .numberPad : .default)
+        }
+        .frame(height: 50)
+    }
+
+    private func parseAPK(_ url: URL) {
+        parseNote = "识别中…"
+        parseOK = false
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let info = try APKParser.parse(file: url)
+                DispatchQueue.main.async {
+                    if let p = info.package { package = p }
+                    if let vc = info.versionCode { versionCode = String(vc) }
+                    versionName = info.versionName ?? ""
+                    if let label = info.label, !label.isEmpty {
+                        name = label
+                    } else if name.isEmpty {
+                        name = url.deletingPathExtension().lastPathComponent
+                    }
+                    parseOK = true
+                    var bits: [String] = []
+                    if let p = info.package { bits.append("包名 \(p)") }
+                    if let vc = info.versionCode { bits.append("versionCode \(vc)") }
+                    if let vn = info.versionName { bits.append("版本 \(vn)") }
+                    if info.label == nil { bits.append("应用名没读到（资源引用），已用文件名，可手改") }
+                    parseNote = "已自动识别：" + bits.joined(separator: " · ")
+                    tv.log("APK 解析成功 \(bits.joined(separator: " "))")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    parseOK = false
+                    parseNote = "自动识别失败：\(error.localizedDescription)。包名/应用名/versionCode 请手填。"
+                    if name.isEmpty { name = url.deletingPathExtension().lastPathComponent }
+                    tv.log("APK 解析失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func push() {
+        guard missing.isEmpty, let apkURL else {
+            localMsg = "还差：\(missing.joined(separator: "、"))，补齐再推"
+            return
+        }
+        guard tv.require() else {
+            localMsg = "还没连接电视，先连接再推"
+            return
+        }
+        localMsg = ""
+        tv.pushAPK(file: apkURL,
+                   package: package.trimmingCharacters(in: .whitespaces),
+                   name: name.trimmingCharacters(in: .whitespaces),
+                   versionCode: versionCode.trimmingCharacters(in: .whitespaces))
     }
 }
 
@@ -1283,34 +1606,37 @@ struct TouchpadSheet: View {
     @Environment(\.colorScheme) var scheme
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                SheetHeader(title: "远程控制")
-                NoctraCard {
-                    ZStack {
-                        TouchPad(onSwipe: { dx, dy in
-                            tv.sendRaw("151>>\(dx)>>\(dy)")
-                            if abs(dx) > abs(dy), abs(dx) > 28 { tv.key(dx > 0 ? 14 : 13) }
-                            else if abs(dy) > 28 { tv.key(dy > 0 ? 12 : 11) }
-                        }, onTap: { tv.key(15) }, onTwoFingerTap: { tv.key(16) })
-                        VStack(spacing: 8) {
-                            Image(systemName: "hand.draw").font(.system(size: 40)).foregroundStyle(.secondary)
-                            Text("滑动移动 · 点按 OK · 双指点按返回").font(.footnote).foregroundStyle(.secondary)
+            ZStack {
+                PresetBackground()
+                VStack(spacing: 16) {
+                    SheetHeader(title: "远程控制")
+                    NoctraCard {
+                        ZStack {
+                            TouchPad(onSwipe: { dx, dy in
+                                tv.sendRaw("151>>\(dx)>>\(dy)")
+                                if abs(dx) > abs(dy), abs(dx) > 28 { tv.key(dx > 0 ? 14 : 13) }
+                                else if abs(dy) > 28 { tv.key(dy > 0 ? 12 : 11) }
+                            }, onTap: { tv.key(15) }, onTwoFingerTap: { tv.key(16) })
+                            VStack(spacing: 8) {
+                                Image(systemName: "hand.draw").font(.system(size: 40)).foregroundStyle(.secondary)
+                                Text("滑动移动 · 点按 OK · 双指点按返回").font(.footnote).foregroundStyle(.secondary)
+                            }
+                            .allowsHitTesting(false)
                         }
-                        .allowsHitTesting(false)
+                        .frame(maxHeight: .infinity)
                     }
-                    .frame(maxHeight: .infinity)
+                    HStack(spacing: 12) {
+                        sheetChip("主页") { tv.key(19) }
+                        sheetChip("返回") { tv.key(16) }
+                        sheetChip("菜单") { tv.key(18) }
+                    }
                 }
-                HStack(spacing: 12) {
-                    sheetChip("主页") { tv.key(19) }
-                    sheetChip("返回") { tv.key(16) }
-                    sheetChip("菜单") { tv.key(18) }
-                }
+                .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
             }
-            .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 16)
-            .background(NT.pageBG(scheme))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
         }
+        .presetScheme()
     }
     private func sheetChip(_ title: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -1328,22 +1654,25 @@ struct HistorySheet: View {
     @Environment(\.colorScheme) var scheme
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    SheetHeader(title: "历史记录")
-                    NoctraCard {
-                        Text(tv.historyText.isEmpty ? "暂无" : tv.historyText)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(18)
-                            .textSelection(.enabled)
+            ZStack {
+                PresetBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        SheetHeader(title: "历史记录")
+                        NoctraCard {
+                            Text(tv.historyText.isEmpty ? "暂无" : tv.historyText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(18)
+                                .textSelection(.enabled)
+                        }
                     }
+                    .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 28)
                 }
-                .padding(.horizontal, 20).padding(.top, 8)
             }
-            .background(NT.pageBG(scheme))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
         }
+        .presetScheme()
     }
 }
 
@@ -1352,29 +1681,49 @@ struct LinkCastSheet: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.colorScheme) var scheme
     @State private var link = ""
+    @State private var msg = ""
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    SheetHeader(title: "链接投屏")
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                }
-                Section("视频直链（替代网盘投屏）") {
-                    TextField("https://…/video.mp4", text: $link, axis: .vertical)
-                        .lineLimit(2...4).autocorrectionDisabled().textInputAutocapitalization(.never)
-                    Button("投到电视") {
-                        let u = link.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard u.hasPrefix("http") else { tv.setStatus("链接要以 http 开头"); return }
-                        tv.castVideo(url: u, title: URL(string: u)?.lastPathComponent ?? "视频")
-                        dismiss()
+            ZStack {
+                PresetBackground()
+                ScrollView {
+                    VStack(spacing: 14) {
+                        SheetHeader(title: "链接投屏")
+                        SectionLabel(text: "视频直链（替代网盘投屏）")
+                        NoctraCard {
+                            VStack(spacing: 12) {
+                                TextField("https://…/video.mp4", text: $link, axis: .vertical)
+                                    .lineLimit(2...4)
+                                    .padding(14)
+                                    .background(NT.insetBG(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                                Button {
+                                    let u = link.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard u.hasPrefix("http") else { msg = "链接要以 http 开头"; return }
+                                    tv.castVideo(url: u, title: URL(string: u)?.lastPathComponent ?? "视频")
+                                    dismiss()
+                                } label: {
+                                    Label("投到电视", systemImage: "play.tv.fill")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(maxWidth: .infinity).frame(height: 52)
+                                        .background(Color.blue, in: Capsule(style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                if !msg.isEmpty {
+                                    Text(msg).font(.footnote).foregroundStyle(.orange)
+                                }
+                            }
+                            .padding(18)
+                        }
                     }
+                    .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 28)
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(NT.pageBG(scheme))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
         }
+        .presetScheme()
     }
 }
