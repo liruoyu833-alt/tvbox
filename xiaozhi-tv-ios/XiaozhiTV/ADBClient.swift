@@ -2201,7 +2201,7 @@ final class CarModel: ObservableObject {
 
     /// 视频链接投屏：默认走桥接内置全屏播放器（车机独立拉流），
     /// 浏览器/其他播放器为次选 VIEW intent；命令结果进诊断，不假装已播放
-    func openLink(_ url: String, mode: CarLinkMode = .bridge) {
+    func openLink(_ url: String, mode: CarLinkMode = .bridge, title: String = "") {
         let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard u.hasPrefix("http://") || u.hasPrefix("https://") else {
             setStatus("链接要以 http:// 或 https:// 开头")
@@ -2251,8 +2251,10 @@ final class CarModel: ObservableObject {
                     ? "车机拒绝打开链接（exit=\(exit ?? -1)），换打开方式再试" : out)
             }
             await MainActor.run {
-                self.castHistory.removeAll { $0 == u }
-                self.castHistory.insert(u, at: 0)
+                let entry = CastHistoryCodec.encode(
+                    title: title.isEmpty ? (URL(string: u)?.lastPathComponent ?? "") : title, url: u)
+                self.castHistory.removeAll { CastHistoryCodec.decode($0).url == u }
+                self.castHistory.insert(entry, at: 0)
                 if self.castHistory.count > 20 {
                     self.castHistory = Array(self.castHistory.prefix(20))
                 }

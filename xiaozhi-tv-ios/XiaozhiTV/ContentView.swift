@@ -517,6 +517,7 @@ struct ContentView: View {
 
     // MARK: 影视投屏
     @State private var castLink = ""
+    @StateObject private var castHelper = LinkCastHelper()
     @State private var seekValue: Double = 0
     @State private var seeking = false
     private let pollTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
@@ -542,17 +543,18 @@ struct ContentView: View {
                     SectionLabel(text: "链接投屏")
                     NoctraCard {
                         VStack(spacing: 12) {
-                            TextField("粘贴视频直链 https://…", text: $castLink, axis: .vertical)
+                            TextField("粘贴直链，或抖音/快手/B站分享文字整段", text: $castLink, axis: .vertical)
                                 .lineLimit(2...4)
                                 .padding(14)
                                 .background(NT.insetBG(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
                             Button {
-                                let u = castLink.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard u.hasPrefix("http") else { tv.setStatus("链接要以 http 开头"); return }
-                                let title = URL(string: u)?.lastPathComponent ?? "视频"
-                                tv.castVideo(url: u, title: title)
+                                guard tv.require() else { return }
+                                castHelper.cast(text: castLink) { r in
+                                    tv.addCastHistory(title: r.title, url: r.url)
+                                    tv.castVideo(url: r.url, title: r.title)
+                                }
                             } label: {
                                 Label("投到电视", systemImage: "play.tv.fill")
                                     .font(.system(size: 16, weight: .semibold))
@@ -572,11 +574,53 @@ struct ContentView: View {
                             .buttonStyle(.plain)
                             Toggle("投屏后台保活（切后台不断播）", isOn: $castKeepAlive)
                                 .font(.system(size: 15))
-                            Text("链接直推电视独立播放；保活靠极低音量静音音频让心跳在后台继续发，耗电很低、不打断你听歌。投上去后可切后台随便玩手机。关掉则切后台电视可能断播。")
+                            LinkResolveStatusView(helper: castHelper) { original in
+                                tv.castVideo(url: original, title: URL(string: original)?.lastPathComponent ?? "视频")
+                            }
+                            Text("支持 m3u8/mp4 直链，以及抖音、快手、B站分享链接（整段分享文字可直接粘贴，自动提取并解析直链）。链接直推电视独立播放；保活靠极低音量静音音频让心跳在后台继续发，耗电很低、不打断你听歌。投上去后可切后台随便玩手机。关掉则切后台电视可能断播。")
                                 .font(.footnote).foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .padding(18)
+                    }
+                    if !tv.castHistory.isEmpty {
+                        SectionLabel(text: "投屏历史")
+                        NoctraCard {
+                            VStack(spacing: 0) {
+                                ForEach(tv.castHistory, id: \.self) { entry in
+                                    let item = CastHistoryCodec.decode(entry)
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            castLink = item.url
+                                            if tv.require() { tv.castVideo(url: item.url, title: item.title.isEmpty ? "视频" : item.title) }
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                if !item.title.isEmpty {
+                                                    Text(item.title).font(.system(size: 14, weight: .medium))
+                                                        .foregroundStyle(.primary).lineLimit(1)
+                                                }
+                                                Text(item.url).font(.system(size: 12))
+                                                    .foregroundStyle(.secondary).lineLimit(1)
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        Button { tv.deleteCastHistory(entry) } label: {
+                                            Image(systemName: "trash").foregroundStyle(.red)
+                                                .frame(width: 36, height: 36)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.vertical, 8)
+                                    if entry != tv.castHistory.last { Divider() }
+                                }
+                                Button("清空历史") { tv.clearCastHistory() }
+                                    .font(.system(size: 14)).foregroundStyle(.red)
+                                    .frame(maxWidth: .infinity).frame(height: 42)
+                            }
+                            .padding(.horizontal, 16).padding(.vertical, 8)
+                        }
                     }
                     SectionLabel(text: "播放控制")
                     NoctraCard {
@@ -1923,6 +1967,7 @@ struct LinkCastSheet: View {
     @Environment(\.colorScheme) var scheme
     @State private var link = ""
     @State private var msg = ""
+    @StateObject private var helper = LinkCastHelper()
     var body: some View {
         NavigationStack {
             ZStack {
@@ -1930,20 +1975,21 @@ struct LinkCastSheet: View {
                 ScrollView {
                     VStack(spacing: 14) {
                         SheetHeader(title: "链接投屏")
-                        SectionLabel(text: "视频直链（替代网盘投屏）")
+                        SectionLabel(text: "直链 / 抖音·快手·B站分享链接")
                         NoctraCard {
                             VStack(spacing: 12) {
-                                TextField("https://…/video.mp4", text: $link, axis: .vertical)
+                                TextField("粘贴直链，或抖音/快手/B站分享文字整段", text: $link, axis: .vertical)
                                     .lineLimit(2...4)
                                     .padding(14)
                                     .background(NT.insetBG(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                                     .autocorrectionDisabled()
                                     .textInputAutocapitalization(.never)
                                 Button {
-                                    let u = link.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard u.hasPrefix("http") else { msg = "链接要以 http 开头"; return }
-                                    tv.castVideo(url: u, title: URL(string: u)?.lastPathComponent ?? "视频")
-                                    dismiss()
+                                    helper.cast(text: link) { r in
+                                        tv.addCastHistory(title: r.title, url: r.url)
+                                        tv.castVideo(url: r.url, title: r.title)
+                                        dismiss()
+                                    }
                                 } label: {
                                     Label("投到电视", systemImage: "play.tv.fill")
                                         .font(.system(size: 16, weight: .semibold))
@@ -1952,6 +1998,10 @@ struct LinkCastSheet: View {
                                         .background(Color.blue, in: Capsule(style: .continuous))
                                 }
                                 .buttonStyle(.plain)
+                                LinkResolveStatusView(helper: helper) { original in
+                                    tv.castVideo(url: original, title: URL(string: original)?.lastPathComponent ?? "视频")
+                                    dismiss()
+                                }
                                 if !msg.isEmpty {
                                     Text(msg).font(.footnote).foregroundStyle(.orange)
                                 }

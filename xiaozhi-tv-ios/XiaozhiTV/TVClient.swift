@@ -315,6 +315,7 @@ final class TVModel: ObservableObject {
     @Published var playPosition: Double = 0   // 秒
     @Published var playState = ""
     @Published var hasCast = false
+    @Published var castHistory: [String] = []   // 标题\t直链（CastHistoryCodec）
     @Published var status = ""
     @Published var diag: [String] = []
     @Published var shortcutPickLabel: String?   // 自动匹配失败 → UI 弹手动选应用页
@@ -353,6 +354,7 @@ final class TVModel: ObservableObject {
 
     init() {
         UserDefaults.standard.register(defaults: ["castKeepAlive": true])
+        castHistory = UserDefaults.standard.stringArray(forKey: "tvCastHistory") ?? []
         media.onLog = { [weak self] s in self?.log(s) }
         #if DEBUG
         log("AES 自检：\(TVCrypto.selfCheck() ? "通过" : "失败")")
@@ -941,6 +943,21 @@ final class TVModel: ObservableObject {
         s.replacingOccurrences(of: "->", with: "-")
          .replacingOccurrences(of: ">>", with: "-")
          .replacingOccurrences(of: "\n", with: " ")
+    }
+    func addCastHistory(title: String, url: String) {
+        let entry = CastHistoryCodec.encode(title: title, url: url)
+        castHistory.removeAll { CastHistoryCodec.decode($0).url == url }
+        castHistory.insert(entry, at: 0)
+        if castHistory.count > 20 { castHistory = Array(castHistory.prefix(20)) }
+        UserDefaults.standard.set(castHistory, forKey: "tvCastHistory")
+    }
+    func deleteCastHistory(_ entry: String) {
+        castHistory.removeAll { $0 == entry }
+        UserDefaults.standard.set(castHistory, forKey: "tvCastHistory")
+    }
+    func clearCastHistory() {
+        castHistory = []
+        UserDefaults.standard.removeObject(forKey: "tvCastHistory")
     }
     func castVideo(url: String, title: String) {
         guard require() else { return }

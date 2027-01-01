@@ -436,6 +436,7 @@ struct CarCastPage: View {
     @EnvironmentObject var car: CarModel
     @Environment(\.colorScheme) var scheme
     @State private var link = ""
+    @StateObject private var linkHelper = LinkCastHelper()
     @State private var mode: CarLinkMode = .bridge
     @AppStorage("bridgeResolution1080") private var bridge1080 = false
     @State private var showBridgeLog = false
@@ -777,7 +778,7 @@ struct CarCastPage: View {
     private var linkCard: some View {
         NoctraCard {
             VStack(spacing: 12) {
-                TextField("粘贴视频直链或网页链接 https://…", text: $link, axis: .vertical)
+                TextField("粘贴直链，或抖音/快手/B站分享文字整段", text: $link, axis: .vertical)
                     .lineLimit(2...4)
                     .padding(14)
                     .background(NT.insetBG(scheme),
@@ -800,7 +801,17 @@ struct CarCastPage: View {
                 }
                 .padding(4)
                 .glass(in: Capsule(style: .continuous), scheme: scheme)
-                Button { car.openLink(link, mode: mode) } label: {
+                Button {
+                    // 浏览器模式投原链接；桥接/其他播放器先解析平台链接拿直链
+                    if mode == .browser {
+                        if let u = LinkResolver.extractURL(from: link) { car.openLink(u, mode: mode) }
+                        else { car.openLink(link, mode: mode) }
+                    } else {
+                        linkHelper.cast(text: link) { r in
+                            car.openLink(r.url, mode: mode, title: r.title)
+                        }
+                    }
+                } label: {
                     Label("投到车机", systemImage: "play.tv.fill")
                         .font(.system(size: 16, weight: .semibold))
                         .frame(maxWidth: .infinity).frame(height: 52)
@@ -808,7 +819,10 @@ struct CarCastPage: View {
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
-                Text("默认「桥接全屏」：车机桥接播放器全屏拉流播放 m3u8/mp4 直链，不再被系统拉起浏览器；网页链接选浏览器。链接由车机独立播放，投上去后可切后台随便玩手机，回前台只恢复控制、不打断播放。下方播放控制对桥接播放器有效（暂停/快进快退/音量/停止）。")
+                LinkResolveStatusView(helper: linkHelper) { original in
+                    car.openLink(original, mode: .browser)
+                }
+                Text("支持 m3u8/mp4 直链，以及抖音、快手、B站分享链接（整段分享文字可直接粘贴，自动解析直链）。默认「桥接全屏」：车机桥接播放器全屏拉流播放，不再被系统拉起浏览器；网页链接选浏览器。链接由车机独立播放，投上去后可切后台随便玩手机，回前台只恢复控制、不打断播放。下方播放控制对桥接播放器有效（暂停/快进快退/音量/停止）。")
                     .font(.footnote).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -855,29 +869,33 @@ struct CarCastPage: View {
     private var historyCard: some View {
         NoctraCard {
             VStack(spacing: 0) {
-                ForEach(car.castHistory, id: \.self) { url in
+                ForEach(car.castHistory, id: \.self) { entry in
+                    let item = CastHistoryCodec.decode(entry)
                     HStack(spacing: 10) {
                         Button {
-                            link = url
-                            car.openLink(url, mode: mode)
+                            link = item.url
+                            car.openLink(item.url, mode: mode, title: item.title)
                         } label: {
-                            Text(url)
-                                .font(.system(size: 13))
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
+                            VStack(alignment: .leading, spacing: 2) {
+                                if !item.title.isEmpty {
+                                    Text(item.title).font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(.primary).lineLimit(1)
+                                }
+                                Text(item.url).font(.system(size: 12))
+                                    .foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        Button { car.deleteHistory(url) } label: {
+                        Button { car.deleteHistory(entry) } label: {
                             Image(systemName: "trash").foregroundStyle(.red)
                                 .frame(width: 36, height: 36)
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(.vertical, 8)
-                    if url != car.castHistory.last { Divider() }
+                    if entry != car.castHistory.last { Divider() }
                 }
                 Button("清空历史") { car.clearHistory() }
                     .font(.system(size: 14)).foregroundStyle(.red)
