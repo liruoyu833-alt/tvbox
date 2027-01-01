@@ -1562,7 +1562,9 @@ final class CarModel: ObservableObject {
         }
     }
 
-    // MARK: 屏幕转正（投屏/monkey 会触发 180° 翻转，群聊实测 user_rotation 0 可调回）
+    // MARK: 屏幕转正（投屏/monkey 会触发 180° 翻转）
+    // v1.5.4 只 put user_rotation 0 实测不够：accelerometer_rotation 自动旋转开着时，
+    // 重力感应会立刻把方向翻回去（屏幕物理安装就是反的）。v1.5.5 改为先关自动旋转再转正。
     /// 手动救屏按钮
     func fixScreenRotation() {
         perform("屏幕转正") { [weak self] in
@@ -1571,38 +1573,80 @@ final class CarModel: ObservableObject {
             self.setStatus(result)
         }
     }
+    /// 恢复自动旋转（转正会锁方向，竖屏应用可能不再自动转，用户可一键恢复）
+    func restoreAutoRotation() {
+        perform("恢复自动旋转") { [weak self] in
+            guard let self else { return }
+            do {
+                let script = "settings put system accelerometer_rotation 1; " +
+                    "echo ACC1=$(settings get system accelerometer_rotation); " +
+                    "echo ROT1=$(settings get system user_rotation)"
+                let (out, exit) = try await self.shellInternal(script, timeout: 10)
+                let acc = Self.rotationValue(from: out, key: "ACC1")
+                let rot = Self.rotationValue(from: out, key: "ROT1")
+                self.log("恢复自动旋转：put exit=\(exit.map { String($0) } ?? "?")，读回 accelerometer_rotation=\(acc ?? "无")，user_rotation=\(rot ?? "无")")
+                if acc == "1" {
+                    self.setStatus("已恢复自动旋转（accelerometer_rotation=1，user_rotation=\(rot ?? "无")）；屏幕若再颠倒，点「屏幕转正」")
+                } else {
+                    self.setStatus("恢复自动旋转未确认：读回 accelerometer_rotation=\(acc ?? "无")，看诊断日志")
+                }
+            } catch {
+                self.log("恢复自动旋转失败：\(error.localizedDescription)")
+                self.setStatus("恢复自动旋转失败：\(error.localizedDescription)")
+            }
+        }
+    }
 
-    /// 执行 settings put system user_rotation 0 并读回；读回非 0 补一次。
-    /// 只动 user_rotation，不改 accelerometer_rotation 等其他设置。
+    /// 转正序列：读原值 → 关自动旋转 → user_rotation 0 → 读回 + dumpsys 实际方向记诊断。
+    /// 读回非 0/0 时整套补执行一次。本版不盲目改 user_rotation 2：
+    /// 若读回已是 0/0 但屏幕仍颠倒，靠 dumpsys rotation 行判断下一步。
     @discardableResult
     private func fixRotationInternal(reason: String, ensure: Bool = true) async -> String {
+        let script = "echo ACC0=$(settings get system accelerometer_rotation); " +
+            "echo ROT0=$(settings get system user_rotation); " +
+            "settings put system accelerometer_rotation 0; echo ACCPUT:$?; " +
+            "settings put system user_rotation 0; echo ROTPUT:$?; " +
+            "echo ACC1=$(settings get system accelerometer_rotation); " +
+            "echo ROT1=$(settings get system user_rotation); " +
+            "dumpsys display 2>/dev/null | grep -i rotation | head -5; " +
+            "dumpsys window displays 2>/dev/null | grep -i rotation | head -5; true"
         do {
-            let script = "settings put system user_rotation 0; " +
-                "echo ROT=$(settings get system user_rotation)"
-            var (out, exit) = try await shellInternal(script, timeout: 10, ensure: ensure)
-            var value = Self.rotationValue(from: out)
-            log("屏幕转正（\(reason)）：put exit=\(exit.map { String($0) } ?? "?")，读回 user_rotation=\(value ?? "无")")
-            if value != "0" {
-                log("屏幕转正（\(reason)）：读回非 0，补执行一次")
-                (out, exit) = try await shellInternal(script, timeout: 10, ensure: ensure)
-                value = Self.rotationValue(from: out)
-                log("屏幕转正（\(reason)）补执行后读回 user_rotation=\(value ?? "无")")
+            var (out, exit) = try await shellInternal(script, timeout: 20, ensure: ensure)
+            var acc = Self.rotationValue(from: out, key: "ACC1")
+            var rot = Self.rotationValue(from: out, key: "ROT1")
+            log("屏幕转正（\(reason)）：原值 accelerometer_rotation=\(Self.rotationValue(from: out, key: "ACC0") ?? "无")、user_rotation=\(Self.rotationValue(from: out, key: "ROT0") ?? "无")；put exit=\(exit.map { String($0) } ?? "?")（ACC \(Self.rotationValue(from: out, key: "ACCPUT") ?? "?") / ROT \(Self.rotationValue(from: out, key: "ROTPUT") ?? "?")），读回 accelerometer_rotation=\(acc ?? "无")、user_rotation=\(rot ?? "无")")
+            log("屏幕转正（\(reason)）实际显示方向：\(Self.rotationLines(from: out))")
+            if acc != "0" || rot != "0" {
+                log("屏幕转正（\(reason)）：读回非 0/0，整套补执行一次")
+                (out, exit) = try await shellInternal(script, timeout: 20, ensure: ensure)
+                acc = Self.rotationValue(from: out, key: "ACC1")
+                rot = Self.rotationValue(from: out, key: "ROT1")
+                log("屏幕转正（\(reason)）补执行后：exit=\(exit.map { String($0) } ?? "?")，读回 accelerometer_rotation=\(acc ?? "无")、user_rotation=\(rot ?? "无")；实际显示方向：\(Self.rotationLines(from: out))")
             }
-            if value == "0" {
-                return "屏幕已转正（user_rotation=0，\(reason)）"
+            if acc == "0" && rot == "0" {
+                return "屏幕已转正并锁方向（accelerometer_rotation=0、user_rotation=0，\(reason)）；竖屏应用若不自动转，点「恢复自动旋转」"
             }
-            return "屏幕转正未确认：读回 user_rotation=\(value ?? "无")（\(reason)），看车机屏幕，没正再点「屏幕转正」"
+            return "屏幕转正未确认：读回 accelerometer_rotation=\(acc ?? "无")、user_rotation=\(rot ?? "无")（\(reason)），看车机屏幕，没正再点「屏幕转正」并把诊断日志发来"
         } catch {
             log("屏幕转正（\(reason)）失败：\(error.localizedDescription)")
             return "屏幕转正失败（\(reason)）：\(error.localizedDescription)"
         }
     }
-    private static func rotationValue(from out: String) -> String? {
-        for line in out.split(separator: "\n") where line.hasPrefix("ROT=") {
-            let v = line.dropFirst(4).trimmingCharacters(in: .whitespaces)
+    private static func rotationValue(from out: String, key: String) -> String? {
+        for line in out.split(separator: "\n") where line.hasPrefix(key + "=") || line.hasPrefix(key + ":") {
+            let v = line.dropFirst(key.count + 1).trimmingCharacters(in: .whitespaces)
             return v.isEmpty ? nil : v
         }
         return nil
+    }
+    /// dumpsys 输出里带 rotation 的行（排除我方 echo 标记行），拼成一行记诊断
+    private static func rotationLines(from out: String) -> String {
+        let markers = ["ACC0", "ROT0", "ACCPUT", "ROTPUT", "ACC1", "ROT1"]
+        let lines = out.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.lowercased().contains("rotation") }
+            .filter { line in !markers.contains(where: { line.hasPrefix($0 + "=") || line.hasPrefix($0 + ":") }) }
+        return lines.isEmpty ? "dumpsys 无 rotation 行（命令可能被 OSN 限制）"
+            : lines.prefix(6).joined(separator: " | ")
     }
 
     // MARK: 启动应用（禁用 monkey：OSN 上带 monkey 的命令会触发屏幕 180° 翻转）
@@ -1996,7 +2040,8 @@ final class CarModel: ObservableObject {
                 }
                 UserDefaults.standard.set(self.castHistory, forKey: "carCastHistory")
             }
-            self.setStatus("已把链接发到车机（\(mode.title)），看车机屏幕确认是否开始播放")
+            let rot = await self.fixRotationInternal(reason: "视频链接投屏后")
+            self.setStatus("已把链接发到车机（\(mode.title)），看车机屏幕确认是否开始播放；\(rot)")
         }
     }
     func deleteHistory(_ url: String) {

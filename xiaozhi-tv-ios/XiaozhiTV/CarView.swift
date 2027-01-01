@@ -358,6 +358,19 @@ struct CarHomePage: View {
                             .background(Color.blue, in: Capsule(style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    Button { car.restoreAutoRotation() } label: {
+                        Label("恢复自动旋转",
+                              systemImage: "arrow.uturn.backward.circle")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity).frame(height: 40)
+                            .background(NT.chipBG(scheme),
+                                        in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    Text("转正会锁住方向，竖屏应用可能不再自动转；需要时点「恢复自动旋转」。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     if confirmClean {
                         NoctraCard {
                             VStack(alignment: .leading, spacing: 12) {
@@ -654,6 +667,19 @@ struct CarRemotePage: View {
                             .background(Color.blue, in: Capsule(style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    Button { car.restoreAutoRotation() } label: {
+                        Label("恢复自动旋转",
+                              systemImage: "arrow.uturn.backward.circle")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity).frame(height: 40)
+                            .background(NT.chipBG(scheme),
+                                        in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    Text("转正会锁住方向，竖屏应用可能不再自动转；需要时点「恢复自动旋转」。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     keyboardCard
                     CarStatusLine()
                 }
