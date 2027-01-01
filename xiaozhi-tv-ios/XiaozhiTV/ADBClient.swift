@@ -344,6 +344,7 @@ final class CarModel: ObservableObject {
     @Published var mirrorReceivers: [MirrorReceiver] = []
     @Published var mirrorChecked = false
     @Published var mirrorChecking = false
+    @Published var launchedReceiverPackage = ""   // 已拉起的接收端包名，投屏页据此显示分步引导
     @Published var castHistory: [String] = []
 
     var connected: Bool { state.isConnected }
@@ -2055,12 +2056,13 @@ final class CarModel: ObservableObject {
 
     // MARK: 镜像接收端检测（只检测/拉起，不擅自安装）
     static let knownReceivers: [MirrorReceiver] = [
-        MirrorReceiver(name: "OsnPlay", package: "com.sinyee.babybus.story"),
-        MirrorReceiver(name: "OsnPlay", package: "com.shihab.osnplay"),
-        MirrorReceiver(name: "DiPlay", package: "com.shilapi.xcertplay"),
-        MirrorReceiver(name: "DiPlay", package: "com.shihab.diplay"),
-        MirrorReceiver(name: "LynkCo-Link", package: "com.kugou.android.auto"),
-        MirrorReceiver(name: "CoPlay", package: "run.jianyun.coplay")
+        MirrorReceiver(name: "OsnPlay（CarPlay 接收端）", package: "com.sinvee.babybus.story"),
+        MirrorReceiver(name: "OsnPlay（CarPlay 接收端）", package: "com.sinyee.babybus.story"),
+        MirrorReceiver(name: "OsnPlay（CarPlay 接收端）", package: "com.shihab.osnplay"),
+        MirrorReceiver(name: "DiPlay（CarPlay 接收端）", package: "com.shilapi.xcertplay"),
+        MirrorReceiver(name: "DiPlay（CarPlay 接收端）", package: "com.shihab.diplay"),
+        MirrorReceiver(name: "LynkCo-Link（互联接收端）", package: "com.kugou.android.auto"),
+        MirrorReceiver(name: "CoPlay（CarPlay 接收端）", package: "run.jianyun.coplay")
     ]
 
     func detectMirrorReceivers() {
@@ -2102,8 +2104,9 @@ final class CarModel: ObservableObject {
             guard let self else { return }
             try await self.launchPackageInternal(receiver.package,
                                                  displayName: receiver.name)
+            await MainActor.run { self.launchedReceiverPackage = receiver.package }
             let rot = await self.fixRotationInternal(reason: "拉起镜像接收端后")
-            self.setStatus("已把 \(receiver.name) 拉到车机前台（\(rot)），现在在 iPhone 控制中心选屏幕镜像 / CarPlay")
+            self.setStatus("第 1 步完成：已拉起 \(receiver.name)（\(rot)）。接着按投屏页第 2–3 步：蓝牙配对后到设置→通用→CarPlay 车载里选车机")
         }
     }
 

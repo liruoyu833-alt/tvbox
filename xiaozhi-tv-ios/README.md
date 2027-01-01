@@ -1,6 +1,6 @@
 # 小智多屏
 
-v1.5.5 修车机屏幕转正：v1.5.4 只 put user_rotation 0 实测连上后屏幕仍颠倒，疑自动旋转开着被重力感应翻回去。转正序列改为读原值→settings put system accelerometer_rotation 0→user_rotation 0→读回两值+dumpsys display/window 的 rotation 行记诊断（连接成功/拉起接收端后/强停接收端后/打开应用后/视频投屏后/手动转正同一序列，读回非 0/0 整套补一次；本版不盲目改 user_rotation 2）。首页与遥控页「屏幕转正」下加「恢复自动旋转」小按钮（accelerometer_rotation 1）并说明锁方向后竖屏应用可能不再自动转。
+v1.5.5 修车机屏幕转正：v1.5.4 只 put user_rotation 0 实测连上后屏幕仍颠倒，疑自动旋转开着被重力感应翻回去。转正序列改为读原值→settings put system accelerometer_rotation 0→user_rotation 0→读回两值+dumpsys display/window 的 rotation 行记诊断（连接成功/拉起接收端后/强停接收端后/打开应用后/视频投屏后/手动转正同一序列，读回非 0/0 整套补一次；本版不盲目改 user_rotation 2）。首页与遥控页「屏幕转正」下加「恢复自动旋转」小按钮（accelerometer_rotation 1）并说明锁方向后竖屏应用可能不再自动转。投屏引导改进：接收端卡片显示「OsnPlay（CarPlay 接收端）」等名称并说明这就是匹配软件不用再装，拉起后投屏页分步引导蓝牙配对→设置→通用→CarPlay 车载选车机，说明 CarPlay 是车载界面非整屏镜像、无线 CarPlay 占用 WiFi 可能断 ADB 属正常；不自动安装任何接收端。
 
 v1.5.4 修车机三 bug：①投屏后屏幕 180° 颠倒——全工程去掉 monkey 启动（打开应用/拉起镜像接收端改解析 launcher component 后 am start -n，解析不到明说不 fallback），连接成功/拉起接收端后/强停接收端后/打开应用后/视频投屏后自动 settings put system user_rotation 0 并读回记诊断，首页与遥控页加「屏幕转正」手动按钮。②应用只显示包名——分类改 pm list packages -3/-s 准确区分（com.android.settings 不再误标第三方）；应用名先显示列表再异步补：dumpsys label → 拉第三方 base.apk（≤30MB）解析 manifest label 与 resources.arsc 的 @string 引用 → 内置对照表兜底并标注，真实名缓存本地；主标题应用名、副标题包名+分类，搜索匹配名与包名。③应用操作按钮偏左——展开区改 3+2 等宽网格铺满卡片，键盘 chips 同样等宽。
 
