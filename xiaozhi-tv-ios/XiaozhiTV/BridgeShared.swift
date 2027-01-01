@@ -29,7 +29,7 @@ enum BridgeShared {
         var carIP: String = BridgeShared.defaultCarIP
         var longSide: Int = 1280          // 720p=1280，1080p=1920（按长边缩放，保持宽高比）
         var fps: Int = 30
-        var bitrate: Int = 4_000_000
+        var bitrate: Int = 2_500_000
         var updatedAt: Double = 0
 
         var resolutionLabel: String { longSide >= 1920 ? "1080p" : "720p" }
@@ -37,7 +37,7 @@ enum BridgeShared {
             Config(carIP: carIP,
                    longSide: resolution1080 ? 1920 : 1280,
                    fps: 30,
-                   bitrate: resolution1080 ? 8_000_000 : 4_000_000,
+                   bitrate: resolution1080 ? 6_000_000 : 2_500_000,
                    updatedAt: Date().timeIntervalSince1970)
         }
     }
@@ -122,7 +122,7 @@ enum BridgeShared {
         if !(640...1920).contains(c.longSide) { c.longSide = 1280 }
         if !(10...60).contains(c.fps) { c.fps = 30 }
         if !(500_000...20_000_000).contains(c.bitrate) {
-            c.bitrate = c.longSide >= 1920 ? 8_000_000 : 4_000_000
+            c.bitrate = c.longSide >= 1920 ? 6_000_000 : 2_500_000
         }
         return c
     }

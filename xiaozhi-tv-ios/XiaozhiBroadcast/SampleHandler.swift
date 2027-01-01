@@ -212,7 +212,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard longSide > 0 else { return source }
         let scale = min(1.0, CGFloat(config.longSide) / longSide)
         func even(_ v: CGFloat) -> CGFloat {
-            max(16, (v * scale / 2).rounded(.down) * 2)
+            // 宽高对齐 16（宏块整数倍）：部分车机硬解对非 16 对齐尺寸
+            // stride/crop 处理有 bug，会花屏；宁可轻微拉伸也要对齐。
+            max(16, (v * scale / 16).rounded() * 16)
         }
         return CGSize(width: even(source.width), height: even(source.height))
     }
@@ -251,15 +253,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
         setProp(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
         setProp(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         setProp(kVTCompressionPropertyKey_ProfileLevel,
-                kVTProfileLevel_H264_High_AutoLevel)
+                kVTProfileLevel_H264_Baseline_AutoLevel)
         setProp(kVTCompressionPropertyKey_AverageBitRate,
                 NSNumber(value: config.bitrate))
         setProp(kVTCompressionPropertyKey_ExpectedFrameRate,
                 NSNumber(value: config.fps))
         setProp(kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                NSNumber(value: config.fps * 2))
+                NSNumber(value: config.fps))
         setProp(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-                NSNumber(value: 2.0))
+                NSNumber(value: 1.0))
         VTCompressionSessionPrepareToEncodeFrames(session)
         encoder = session
 
@@ -287,7 +289,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         destPool = pool
         log("编码器就绪：源 \(Int(source.width))x\(Int(source.height)) → "
             + "\(Int(target.width))x\(Int(target.height))，\(config.fps)fps，"
-            + "关键帧间隔 2 秒")
+            + "关键帧间隔 1 秒，Baseline")
         return true
     }
 
@@ -391,11 +393,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let tsMs = UInt32(truncatingIfNeeded: Int64(pts.seconds * 1000))
-        if !spspps.isEmpty, spspps != lastSPSPPS {
+        let frameIsKey = Self.isKeyframe(sampleBuffer)
+        if !spspps.isEmpty, spspps != lastSPSPPS || frameIsKey {
+            // 每个关键帧前重发 SPS/PPS：桥接端丢帧/重建解码器后
+            // 靠下一关键帧即可自恢复，不依赖只发过一次的配置。
             lastSPSPPS = spspps
             sendFrame(type: .config, flags: 0, payload: spspps,
                       timestampMs: tsMs)
-            log("已发 SPS/PPS 配置帧（\(spspps.count) 字节）")
         }
         // AVCC（长度前缀）→ Annex B（起始码）
         guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else {
@@ -433,7 +437,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
             offset += nalLen
         }
         guard !annexB.isEmpty else { return }
-        let isKeyframe = Self.isKeyframe(sampleBuffer)
+        let isKeyframe = frameIsKey
+        if isKeyframe, !spspps.isEmpty {
+            // 关键帧 payload 内再带一份 SPS/PPS（Annex B 内嵌），
+            // 与配置帧双保险，硬解任一路径都能拿到参数集。
+            annexB = spspps + annexB
+        }
         sendFrame(type: .video, flags: isKeyframe ? 1 : 0,
                   payload: annexB, timestampMs: tsMs)
         frameCount += 1
