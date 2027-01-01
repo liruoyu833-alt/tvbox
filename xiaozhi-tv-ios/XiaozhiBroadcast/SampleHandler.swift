@@ -556,7 +556,7 @@ final class AACEncoder {
     private var pcm = Data()            // Int16 立体声交织累积
     private var chunk = Data()          // 当前喂给 converter 的一块（回调期间保活）
     private var chunkOffset = 0
-    private(set) var configASC = Data([0x12, 0x10]) // LC / 48kHz(index4) / 立体声（按实际采样率更新）
+    private(set) var configASC = Data([0x11, 0x90]) // LC / 48kHz(index3) / 立体声占位（首帧前按实际采样率更新）
     private(set) var formatDesc = "输入格式未知"
     var onFrame: ((Data) -> Void)?
     var onLog: ((String) -> Void)?

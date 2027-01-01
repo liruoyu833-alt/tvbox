@@ -71,6 +71,14 @@ struct CarApp: Identifiable, Equatable {
     var name: String = ""          // 真实 label / 缓存名 / 内置对照名，空则显示包名
     var nameIsBuiltin: Bool = false // true = 内置对照表兜底，不是车机读回的真实名
     var apkPath: String = ""
+    var versionName: String = ""   // dumpsys 读回，异步补齐
+    var versionCode: String = ""
+    var versionText: String {
+        if versionName.isEmpty && versionCode.isEmpty { return "" }
+        if versionCode.isEmpty { return "v\(versionName)" }
+        if versionName.isEmpty { return "(\(versionCode))" }
+        return "v\(versionName) (\(versionCode))"
+    }
     var displayName: String { name.isEmpty ? package : name }
     var categoryText: String { isSystem ? "系统应用" : "第三方应用" }
 }
@@ -1943,6 +1951,8 @@ final class CarModel: ObservableObject {
             }
             let cache = UserDefaults.standard
                 .dictionary(forKey: "carAppNames") as? [String: String] ?? [:]
+            let verCache = UserDefaults.standard
+                .dictionary(forKey: "carAppVersions") as? [String: String] ?? [:]
             var list: [CarApp] = []
             for pkg in Set(paths.keys).union(third).union(system) {
                 let path = paths[pkg] ?? ""
@@ -1955,6 +1965,13 @@ final class CarModel: ObservableObject {
                         || path.hasPrefix("/oem") || path.hasPrefix("/odm")
                 }
                 var app = CarApp(package: pkg, isSystem: isSystem, apkPath: path)
+                if let v = verCache[pkg] {
+                    let parts = v.split(separator: "|", maxSplits: 1)
+                    if parts.count == 2 {
+                        app.versionName = String(parts[0])
+                        app.versionCode = String(parts[1])
+                    }
+                }
                 if let cached = cache[pkg], !cached.isEmpty {
                     app.name = cached
                 } else if let known = Self.knownAppNames[pkg] {
@@ -1966,7 +1983,7 @@ final class CarModel: ObservableObject {
             Self.sortApps(&list)
             let snapshot = list
             await MainActor.run { self.apps = snapshot }
-            self.setStatus("读到 \(list.count) 个车机应用（第三方 \(list.filter { !$0.isSystem }.count) 个），应用名后台补齐中")
+            self.setStatus("读到 \(list.count) 个车机应用（第三方 \(list.filter { !$0.isSystem }.count) 个），应用名与版本号后台补齐中")
             self.log("应用列表：共 \(list.count)，第三方 \(third.count)，系统 \(system.count)")
             // 名字异步补，不堵列表、不占操作队列
             Task { [weak self] in await self?.enrichAppNames(snapshot) }
@@ -1982,26 +1999,45 @@ final class CarModel: ObservableObject {
     /// 异步补真实应用名：dumpsys label → 拉 base.apk 解析 manifest label/resources.arsc。
     /// 只补第三方且还没真实名的；结果缓存，下次秒显。失败逐条记诊断，不卡列表。
     private func enrichAppNames(_ snapshot: [CarApp]) async {
-        let targets = snapshot.filter { !$0.isSystem && ($0.name.isEmpty || $0.nameIsBuiltin) }
+        // 版本号全部应用都要；应用名只补第三方缺真实名的
+        let targets = snapshot
         guard !targets.isEmpty else {
             await MainActor.run { self.appsNameStatus = "" }
             return
         }
         var cache = UserDefaults.standard
             .dictionary(forKey: "carAppNames") as? [String: String] ?? [:]
-        var done = 0, got = 0
+        var verCache = UserDefaults.standard
+            .dictionary(forKey: "carAppVersions") as? [String: String] ?? [:]
+        var done = 0, got = 0, gotVer = 0
         for app in targets {
             done += 1
             await MainActor.run {
-                self.appsNameStatus = "正在读取应用名 \(done)/\(targets.count)（\(app.package)）"
+                self.appsNameStatus = "正在读取应用信息 \(done)/\(targets.count)（\(app.package)）"
             }
             var label: String?
-            // (a) dumpsys / cmd package 里能直接拿到的 label
+            var vName = "", vCode = ""
+            // 一次 dumpsys 同时拿 label + versionName + versionCode
             if let (out, _) = try? await shellInternal(
-                "dumpsys package \(app.package) | grep -i -m3 'label'", timeout: 15) {
+                "dumpsys package \(app.package) | grep -i -m6 -E 'label|versionName|versionCode'",
+                timeout: 15) {
                 label = Self.parseDumpsysLabel(out)
+                (vName, vCode) = Self.parseDumpsysVersion(out)
             }
-            // (b) 拉 base.apk 在 iOS 端解析
+            if !vName.isEmpty || !vCode.isEmpty {
+                gotVer += 1
+                verCache[app.package] = "\(vName)|\(vCode)"
+                UserDefaults.standard.set(verCache, forKey: "carAppVersions")
+                await MainActor.run {
+                    if let i = self.apps.firstIndex(where: { $0.package == app.package }) {
+                        if !vName.isEmpty { self.apps[i].versionName = vName }
+                        if !vCode.isEmpty { self.apps[i].versionCode = vCode }
+                    }
+                }
+            }
+            let needName = !app.isSystem && (app.name.isEmpty || app.nameIsBuiltin)
+            guard needName else { continue }
+            // 拉 base.apk 在 iOS 端解析 label
             if label == nil, !app.apkPath.isEmpty {
                 label = await labelFromAPK(app)
             }
@@ -2022,10 +2058,25 @@ final class CarModel: ObservableObject {
             log("应用名：\(app.package) = \(name)")
         }
         await MainActor.run { self.appsNameStatus = "" }
-        log("应用名补齐完成：试了 \(targets.count) 个第三方应用，读到真实名 \(got) 个")
-        if got > 0 {
-            setStatus("应用名已补齐 \(got) 个（已缓存，下次秒显）")
+        log("应用信息补齐完成：共 \(targets.count) 个，版本号读到 \(gotVer) 个，真实名补到 \(got) 个")
+        setStatus("应用信息已补齐：版本号 \(gotVer)/\(targets.count)（已缓存，下次秒显）")
+    }
+    private static func parseDumpsysVersion(_ out: String) -> (String, String) {
+        var vName = "", vCode = ""
+        for line in out.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if vName.isEmpty, t.hasPrefix("versionName=") {
+                vName = String(t.dropFirst("versionName=".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+            } else if vCode.isEmpty, t.contains("versionCode=") {
+                // 形如 versionCode=123 minSdk=28 targetSdk=28
+                if let r = t.range(of: "versionCode=") {
+                    let rest = t[r.upperBound...]
+                    vCode = String(rest.prefix { $0.isNumber })
+                }
+            }
         }
+        return (vName, vCode)
     }
     private static func parseDumpsysLabel(_ out: String) -> String? {
         for line in out.split(separator: "\n") {

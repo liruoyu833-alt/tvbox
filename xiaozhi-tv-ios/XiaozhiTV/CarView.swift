@@ -480,7 +480,7 @@ struct CarCastPage: View {
     private var bridgeCard: some View {
         NoctraCard {
             VStack(alignment: .leading, spacing: 12) {
-                Text("iPhone 整屏镜像到车机，走自研桥接（车机「小智桥接」收画面），不用 CarPlay。带应用声音（麦克风不采），声音走车机扬声器、音量跟车机媒体音量。")
+                Text("iPhone 整屏镜像到车机，走自研桥接（车机「小智桥接」收画面），不用 CarPlay。带应用声音（麦克风不采），声音走车机扬声器、音量跟车机媒体音量。镜像时手机和车机会同时出声：请把手机媒体音量调低/静音，只听车机（系统不允许替你静音手机扬声器）。")
                     .font(.system(size: 15))
                     .fixedSize(horizontal: false, vertical: true)
                 bridgeStateRow
@@ -1281,6 +1281,8 @@ struct CarAppsPage: View {
             if search.isEmpty { return true }
             return app.displayName.localizedCaseInsensitiveContains(search)
                 || app.package.localizedCaseInsensitiveContains(search)
+                || app.versionName.localizedCaseInsensitiveContains(search)
+                || app.versionCode.localizedCaseInsensitiveContains(search)
         }
     }
 
@@ -1292,7 +1294,7 @@ struct CarAppsPage: View {
                     CarHeader(title: "车机应用")
                     if !car.connected { CarStateCard() }
                     HStack(spacing: 10) {
-                        TextField("搜索应用名或包名", text: $search)
+                        TextField("搜索应用名、包名或版本号", text: $search)
                             .padding(.horizontal, 14).frame(height: 48)
                             .background(NT.insetBG(scheme),
                                         in: RoundedRectangle(cornerRadius: 16,
@@ -1377,6 +1379,11 @@ struct CarAppsPage: View {
                                  + (app.nameIsBuiltin ? " · 内置对照名" : ""))
                                 .font(.caption).foregroundStyle(.secondary)
                                 .lineLimit(1).minimumScaleFactor(0.7)
+                            if !app.versionText.isEmpty {
+                                Text("版本 \(app.versionText)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1).minimumScaleFactor(0.7)
+                            }
                         }
                         Spacer(minLength: 0)
                         Image(systemName: expanded == app.package
