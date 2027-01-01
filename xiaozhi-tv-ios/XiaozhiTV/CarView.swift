@@ -480,7 +480,7 @@ struct CarCastPage: View {
     private var bridgeCard: some View {
         NoctraCard {
             VStack(alignment: .leading, spacing: 12) {
-                Text("iPhone 整屏镜像到车机，走自研桥接（车机「小智桥接」收画面），不用 CarPlay。第一版无声，只有画面。")
+                Text("iPhone 整屏镜像到车机，走自研桥接（车机「小智桥接」收画面），不用 CarPlay。带应用声音（麦克风不采），声音走车机扬声器、音量跟车机媒体音量。")
                     .font(.system(size: 15))
                     .fixedSize(horizontal: false, vertical: true)
                 bridgeStateRow

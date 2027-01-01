@@ -23,6 +23,8 @@ enum BridgeShared {
         case video = 2       // H.264 帧，Annex B，flags bit0 = 关键帧
         case heartbeat = 3   // 空 payload
         case end = 4         // 结束，空 payload
+        case audioConfig = 5 // AAC AudioSpecificConfig（2 字节）
+        case audio = 6       // AAC-LC 裸帧（无 ADTS），时间戳同视频基准
     }
 
     struct Config: Codable, Equatable {

@@ -11,7 +11,8 @@ import Foundation
 // 协议帧头 16 字节大端：magic "XZBR" + type(1) + flags(1) + reserved(2)
 //   + payload 长度(4) + 时间戳 ms 低 32 位(4)；type 1=配置(SPS/PPS AnnexB)
 //   2=视频帧 AnnexB(flags bit0=关键帧) 3=心跳 4=结束。
-// 第一版无声：声音样本直接忽略并记日志。连接失败用 finishBroadcastWithError
+// 带应用声音：audioApp → AAC-LC 48kHz 立体声 128kbps（type5/6）；麦克风不采。
+// 连接失败用 finishBroadcastWithError
 // 明说并结束广播，不假装在投；日志写 App Group 容器，主 App 投屏页可查。
 
 final class SampleHandler: RPBroadcastSampleHandler {
@@ -35,6 +36,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var frameCount = 0
     private var droppedCount = 0
     private var loggedAudioIgnore = false
+    private let audioEncoder = AACEncoder()
+    private var audioFrameCount = 0
+    private var audioConfigSent = false
     private var loggedTransferFallback = false
     private var startedAt = Date()
 
@@ -54,6 +58,23 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard BridgeShared.isValidIPv4(config.carIP) else {
             failBroadcast("车机地址不对（\(config.carIP)），先在小智多屏投屏页连接车机、打开桥接，再重新开始广播")
             return
+        }
+        audioEncoder.onLog = { [weak self] msg in self?.log(msg) }
+        audioEncoder.onFrame = { [weak self] data in
+            guard let self, self.connectionReady, !self.finished else { return }
+            if self.inFlightBytes > 2 * 1024 * 1024 { return } // 背压丢音频保画面
+            if !self.audioConfigSent || self.audioFrameCount % 250 == 0 {
+                self.audioConfigSent = true
+                self.sendFrame(type: .audioConfig, flags: 0,
+                               payload: self.audioEncoder.configASC,
+                               timestampMs: self.elapsedMs())
+            }
+            self.sendFrame(type: .audio, flags: 0, payload: data,
+                           timestampMs: self.elapsedMs())
+            self.audioFrameCount += 1
+            if self.audioFrameCount == 1 {
+                self.log("首个音频帧已推（AAC \(data.count) 字节）")
+            }
         }
         connect()
         startHeartbeat()
@@ -80,6 +101,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             connectDeadlineWork?.cancel(); connectDeadlineWork = nil
             if let encoder { VTCompressionSessionInvalidate(encoder) }
             encoder = nil
+            audioEncoder.reset()
             connection?.cancel(); connection = nil
             connectionReady = false
         }
@@ -180,10 +202,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
         switch sampleBufferType {
         case .video:
             handleVideo(sampleBuffer)
-        case .audioApp, .audioMic:
+        case .audioApp:
+            // 编码在 q 上与视频发送串行，音频帧小不堵画面
+            q.async { [weak self] in
+                guard let self, !self.finished, self.connectionReady else { return }
+                self.audioEncoder.feed(sampleBuffer)
+            }
+        case .audioMic:
             if !loggedAudioIgnore {
                 loggedAudioIgnore = true
-                log("收到声音样本：第一版无声，已忽略（画面正常推）")
+                log("收到麦克风样本：默认不采麦克风，只推应用声音")
             }
         @unknown default:
             break
@@ -510,5 +538,207 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     + "确认车机桥接还在运行、iPhone 还连着车机热点，再重新开始广播")
             }
         })
+    }
+}
+
+// MARK: - AAC-LC 音频编码（应用声音 audioApp；麦克风不采）
+// ReplayKit 音频样本（LPCM，格式随系统）→ 转 Int16 立体声交织 →
+// AudioConverter 编 AAC-LC 48kHz 立体声 128kbps → XZBR type5 配置(ASC)+type6 裸帧。
+import AudioToolbox
+
+final class AACEncoder {
+    private var converter: AudioConverterRef?
+    private var inputRate: Double = 0
+    private var pcm = Data()            // Int16 立体声交织累积
+    private var chunk = Data()          // 当前喂给 converter 的一块（回调期间保活）
+    private var chunkOffset = 0
+    private(set) var configASC = Data([0x12, 0x10]) // LC / 48kHz(index4) / 立体声
+    var onFrame: ((Data) -> Void)?
+    var onLog: ((String) -> Void)?
+
+    func reset() {
+        if let converter { AudioConverterDispose(converter) }
+        converter = nil
+        inputRate = 0
+        pcm.removeAll()
+    }
+
+    private func ensureConverter(rate: Double) -> Bool {
+        if converter != nil, inputRate == rate { return true }
+        reset()
+        inputRate = rate
+        var inDesc = AudioStreamBasicDescription(
+            mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
+            mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0)
+        var outDesc = AudioStreamBasicDescription(
+            mSampleRate: 48000, mFormatID: kAudioFormatMPEG4AAC,
+            mFormatFlags: 2, // MPEG4ObjectID AAC_LC
+            mBytesPerPacket: 0, mFramesPerPacket: 1024, mBytesPerFrame: 0,
+            mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
+        var conv: AudioConverterRef?
+        let st = AudioConverterNew(&inDesc, &outDesc, &conv)
+        guard st == noErr, let conv else {
+            onLog?("创建 AAC 编码器失败：OSStatus \(st)")
+            return false
+        }
+        var bitrate: UInt32 = 128_000
+        AudioConverterSetProperty(conv, kAudioConverterEncodeBitRate,
+                                  UInt32(MemoryLayout<UInt32>.size), &bitrate)
+        converter = conv
+        onLog?("AAC 编码器就绪：输入 \(Int(rate))Hz → AAC-LC 48kHz 立体声 128kbps")
+        return true
+    }
+
+    /// 喂一个 ReplayKit 音频样本；攒够 1024 帧编一包 AAC，经 onFrame 回调。
+    func feed(_ sampleBuffer: CMSampleBuffer) {
+        guard let format = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(format)
+        else { return }
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM, asbd.mSampleRate > 0 else {
+            onLog?("音频样本格式不支持（formatID=\(asbd.mFormatID)），声音跳过")
+            return
+        }
+        guard ensureConverter(rate: asbd.mSampleRate) else { return }
+        guard let stereo = Self.toStereoInt16(sampleBuffer, asbd: asbd) else { return }
+        pcm.append(stereo)
+        let frameBytes = 1024 * 4
+        while pcm.count >= frameBytes {
+            chunk = pcm.prefix(frameBytes)
+            pcm.removeFirst(frameBytes)
+            encodeChunk()
+        }
+        // 防积压：超过约 0.5 秒未编数据直接丢旧保实时
+        if pcm.count > 48000 * 4 / 2 {
+            pcm.removeFirst(pcm.count - 48000 * 4 / 2)
+        }
+    }
+
+    private func encodeChunk() {
+        guard let converter else { return }
+        chunkOffset = 0
+        var outBuf = [UInt8](repeating: 0, count: 8192)
+        var packetDesc = AudioStreamPacketDescription()
+        var ioPackets: UInt32 = 1
+        let ablPtr = UnsafeMutableAudioBufferListPointer.allocate(maximumBuffers: 1)
+        defer { ablPtr.deallocate() }
+        let status: OSStatus = outBuf.withUnsafeMutableBytes { raw -> OSStatus in
+            ablPtr.count = 1
+            ablPtr[0] = AudioBuffer(
+                mNumberChannels: 2,
+                mDataByteSize: UInt32(raw.count),
+                mData: raw.baseAddress)
+            return AudioConverterFillComplexBuffer(
+                converter,
+                { _, ioPacketsPtr, ioData, _, refCon -> OSStatus in
+                    guard let refCon else { return -1 }
+                    let me = Unmanaged<AACEncoder>.fromOpaque(refCon)
+                        .takeUnretainedValue()
+                    return me.provideInput(ioPacketsPtr, ioData)
+                },
+                Unmanaged.passUnretained(self).toOpaque(),
+                &ioPackets, ablPtr.unsafeMutablePointer, &packetDesc)
+        }
+        if status != noErr {
+            onLog?("AAC 编码失败：OSStatus \(status)")
+            return
+        }
+        let size = Int(packetDesc.mDataByteSize)
+        guard ioPackets == 1, size > 0, size <= outBuf.count else { return }
+        onFrame?(Data(outBuf.prefix(size)))
+    }
+
+    private func provideInput(
+        _ ioPackets: UnsafeMutablePointer<UInt32>,
+        _ ioData: UnsafeMutablePointer<AudioBufferList>
+    ) -> OSStatus {
+        let remaining = chunk.count - chunkOffset
+        if remaining <= 0 {
+            ioPackets.pointee = 0
+            return noErr
+        }
+        let frames = min(Int(ioPackets.pointee), remaining / 4)
+        let bytes = frames * 4
+        chunk.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                ioData.pointee.mBuffers.mData =
+                    UnsafeMutableRawPointer(mutating: base.advanced(by: chunkOffset))
+            }
+        }
+        ioData.pointee.mBuffers.mNumberChannels = 2
+        ioData.pointee.mBuffers.mDataByteSize = UInt32(bytes)
+        ioPackets.pointee = UInt32(frames)
+        chunkOffset += bytes
+        return noErr
+    }
+
+    /// LPCM 样本（float/int16、交织/分声道、单/双声道）→ Int16 立体声交织
+    private static func toStereoInt16(
+        _ sampleBuffer: CMSampleBuffer,
+        asbd: AudioStreamBasicDescription
+    ) -> Data? {
+        var ablSize = 0
+        var blockBuffer: CMBlockBuffer?
+        var status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: &ablSize,
+            bufferListOut: nil, bufferListSize: 0,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: 0, blockBufferOut: &blockBuffer)
+        guard status == noErr, ablSize > 0 else { return nil }
+        let ablPtr = UnsafeMutableRawPointer.allocate(
+            byteCount: ablSize, alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { ablPtr.deallocate() }
+        status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr.assumingMemoryBound(to: AudioBufferList.self),
+            bufferListSize: ablSize,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: 0, blockBufferOut: &blockBuffer)
+        guard status == noErr else { return nil }
+        let abl = UnsafeMutableAudioBufferListPointer(
+            ablPtr.assumingMemoryBound(to: AudioBufferList.self))
+        let channels = max(1, Int(asbd.mChannelsPerFrame))
+        let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        let bits = Int(asbd.mBitsPerChannel)
+        func sample(_ buf: AudioBuffer, _ index: Int) -> Int16 {
+            guard let data = buf.mData else { return 0 }
+            if isFloat, bits == 32 {
+                let v = data.assumingMemoryBound(to: Float.self)[index]
+                return Int16(max(-1, min(1, v)) * 32767)
+            }
+            if bits == 16 {
+                return data.assumingMemoryBound(to: Int16.self)[index]
+            }
+            if bits == 32 {
+                let v = data.assumingMemoryBound(to: Int32.self)[index]
+                return Int16(v >> 16)
+            }
+            return 0
+        }
+        var out = Data()
+        if abl.count >= 2 || (abl.count == 1 && channels == 1 && abl[0].mNumberChannels == 1) {
+            // 分声道（或单声道单缓冲）
+            let frames = Int(abl[0].mDataByteSize) / max(1, bits / 8)
+            out.reserveCapacity(frames * 4)
+            for i in 0..<frames {
+                let l = sample(abl[0], i)
+                let r = abl.count >= 2 ? sample(abl[1], i) : l
+                withUnsafeBytes(of: l.littleEndian) { out.append(contentsOf: $0) }
+                withUnsafeBytes(of: r.littleEndian) { out.append(contentsOf: $0) }
+            }
+        } else if abl.count == 1 {
+            // 交织
+            let frames = Int(abl[0].mDataByteSize) / max(1, (bits / 8) * channels)
+            out.reserveCapacity(frames * 4)
+            for i in 0..<frames {
+                let l = sample(abl[0], i * channels)
+                let r = channels >= 2 ? sample(abl[0], i * channels + 1) : l
+                withUnsafeBytes(of: l.littleEndian) { out.append(contentsOf: $0) }
+                withUnsafeBytes(of: r.littleEndian) { out.append(contentsOf: $0) }
+            }
+        }
+        return out.isEmpty ? nil : out
     }
 }

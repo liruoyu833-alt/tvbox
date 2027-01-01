@@ -2354,7 +2354,7 @@ final class CarModel: ObservableObject {
         let target = shared ? "\(ip):\(BridgeShared.bridgePort)"
             : "\(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort)（共享配置未生效，扩展用默认固定地址）"
         let message = "小智桥接已在车机打开，等待 \(target) 连接；"
-            + "现在点下方「开始广播」或控制中心长按录屏选「小智多屏」开始整屏镜像（第一版无声）。\(rot)"
+            + "现在点下方「开始广播」或控制中心长按录屏选「小智多屏」开始整屏镜像（带应用声音）。\(rot)"
         await MainActor.run { self.bridgeStatus = message }
         setStatus(message)
     }
