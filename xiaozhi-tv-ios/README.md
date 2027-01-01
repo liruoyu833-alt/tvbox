@@ -1,5 +1,7 @@
 # 小智多屏
 
+v1.5.6 修车机退后台回来连不上：车机模式监听 scenePhase，进后台记录是否连过与 IP 并主动 cancel 旧 NWConnection、清理 streams/握手状态（不留半死连接），回 active 延迟约 0.5 秒全新连接自动重连（策略 A 优先，状态显示「回前台自动重连中」），用户主动断开则不自动重连；电视模式回前台重连不破坏，电视模式下不触发车机重连、切到车机模式时补触发。NWError 53/54/57/32 连接中断类归类可重试：整套握手自动重试最多 3 次、间隔 0.5/1/2 秒、每次新连接，诊断记录每次重试原因。错误文案中文化（53 显示「连接被系统中断（退后台后常见），已自动重试 x 次仍失败，确认手机还连着车机热点后点连接」），英文 NWError 原文只进诊断日志。
+
 v1.5.5 修车机屏幕转正：v1.5.4 只 put user_rotation 0 实测连上后屏幕仍颠倒，疑自动旋转开着被重力感应翻回去。转正序列改为读原值→settings put system accelerometer_rotation 0→user_rotation 0→读回两值+dumpsys display/window 的 rotation 行记诊断（连接成功/拉起接收端后/强停接收端后/打开应用后/视频投屏后/手动转正同一序列，读回非 0/0 整套补一次；本版不盲目改 user_rotation 2）。首页与遥控页「屏幕转正」下加「恢复自动旋转」小按钮（accelerometer_rotation 1）并说明锁方向后竖屏应用可能不再自动转。投屏页调整：用户明确只投视频链接，视频链接投屏改为主入口（播放控制/历史紧随），镜像/CarPlay 接收端检测降为页面底部次要说明（卡片显示「OsnPlay（CarPlay 接收端）」等名称、可拉起），不做配对引导、不推其他接收端、不自动安装。
 
 v1.5.4 修车机三 bug：①投屏后屏幕 180° 颠倒——全工程去掉 monkey 启动（打开应用/拉起镜像接收端改解析 launcher component 后 am start -n，解析不到明说不 fallback），连接成功/拉起接收端后/强停接收端后/打开应用后/视频投屏后自动 settings put system user_rotation 0 并读回记诊断，首页与遥控页加「屏幕转正」手动按钮。②应用只显示包名——分类改 pm list packages -3/-s 准确区分（com.android.settings 不再误标第三方）；应用名先显示列表再异步补：dumpsys label → 拉第三方 base.apk（≤30MB）解析 manifest label 与 resources.arsc 的 @string 引用 → 内置对照表兜底并标注，真实名缓存本地；主标题应用名、副标题包名+分类，搜索匹配名与包名。③应用操作按钮偏左——展开区改 3+2 等宽网格铺满卡片，键盘 chips 同样等宽。

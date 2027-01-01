@@ -353,12 +353,18 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
-            case .background: tv.appDidEnterBackground()
+            case .background:
+                tv.appDidEnterBackground()
+                car.appDidEnterBackground()
             case .active:
                 tv.appDidBecomeActive()
-                car.appDidBecomeActive()
+                if deviceMode == "car" { car.appDidBecomeActive() }
             default: break
             }
+        }
+        .onChange(of: deviceMode) { _, mode in
+            // 后台回来时在电视模式、之后切到车机：切过来即自动重连
+            if mode == "car" { car.appDidBecomeActive() }
         }
         .onChange(of: tv.screenshotTick) { _, _ in sheet = .screenshot }
         .onChange(of: tv.historyTick) { _, _ in sheet = .history }

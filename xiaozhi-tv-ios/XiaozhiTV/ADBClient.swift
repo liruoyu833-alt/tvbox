@@ -297,6 +297,7 @@ private struct HandshakeAttemptFailure: Error {
     let retryable: Bool
     let summary: String        // 详细诊断，进日志
     let shortSummary: String   // 一行短汇总，进失败卡
+    var abortCode: Int? = nil  // NWError 53/54/57 等连接中断类：整套握手自动重试
 }
 
 private final class ADBStream {
@@ -381,6 +382,12 @@ final class CarModel: ObservableObject {
     private var attemptPathIsWiFi: Bool?        // 路径是否走 WiFi，nil=还没拿到
     private var attemptWaitingAt: Date?         // 进入 waiting 的时刻（强制 WiFi 后无 WiFi 会 waiting）
     private var attemptWaitingError = ""
+    private var attemptAbortCode: Int?          // 本次尝试遇到的连接中断类 NWError 码（53/54/57/32）
+    // 前后台重连（v1.5.6）：iOS 后台会杀 socket，进后台主动清理、回前台自动重连
+    private var userDisconnected = false        // 用户主动断开：回前台不自动重连
+    private var wasConnectedBeforeBackground = false
+    private var backgroundReconnectIP = ""
+    private var foregroundReconnectToken = 0    // 防重复触发回前台重连
 
     private let opLock = NSLock()
     private var opChain: Task<Void, Never> = Task {}
@@ -537,7 +544,14 @@ final class CarModel: ObservableObject {
     func perform(_ label: String, _ work: @escaping () async throws -> Void) {
         Task {
             do { try await enqueue(work) }
-            catch { setStatus("\(label)失败：\(error.localizedDescription)") }
+            catch {
+                // 进后台/主动断开触发的取消不刷失败状态，避免盖掉回前台自动重连提示
+                if error.localizedDescription.contains("已取消连接车机") {
+                    log("\(label)已取消（进后台或主动断开）")
+                } else {
+                    setStatus("\(label)失败：\(error.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -545,6 +559,7 @@ final class CarModel: ObservableObject {
     /// 返回规范化后的 IP 供输入框回填；非法返回 nil 并明确提示格式
     @discardableResult
     func connect(ip rawIP: String) -> String? {
+        q.async { self.userDisconnected = false }
         refreshPhoneIP()
         guard let ip = Self.normalizeIPv4(rawIP) else {
             setState(.invalidAddress)
@@ -569,6 +584,9 @@ final class CarModel: ObservableObject {
     func disconnect() {
         q.async { [weak self] in
             guard let self else { return }
+            self.userDisconnected = true   // 主动断开：回前台不自动重连
+            self.wasConnectedBeforeBackground = false
+            self.foregroundReconnectToken += 1
             self.connectCancelled = true
             self.generation += 1
             self.conn?.cancel(); self.conn = nil
@@ -606,55 +624,88 @@ final class CarModel: ObservableObject {
         // v1.5.3：连接强制走 WiFi 接口（目标 198.18.34.15 不在手机 WiFi 子网内，
         // 默认路由可能走蜂窝/默认路径致数据黑洞）；车机已永久开启 ADB，
         // 不把「未开启无线 ADB」当首要原因，结论以路径日志与每种策略结果为准。
-        var results: [String] = []
-        for (index, strategy) in HandshakeStrategy.ordered.enumerated() {
-            if q.sync(execute: { connectCancelled }) {
-                setState(.disconnected)
-                throw ADBError.disconnected("已取消连接车机")
-            }
-            setState(.connecting)
-            setStatus("连接车机 \(ip):5555，握手策略 \(strategy.name)（\(index + 1)/\(HandshakeStrategy.ordered.count)）…")
-            do {
-                try await connectAttempt(ip: ip, strategy: strategy)
-                let locked = q.sync { lockedStrategyName }
-                let pathTag = q.sync { attemptPathIsWiFi == true ? "，路径 wifi" : "" }
-                UserDefaults.standard.set(ip, forKey: "carLastIP")
-                DispatchQueue.main.async { self.connectWarning = "" }
-                setState(.connected)
-                setStatus("已连接车机 \(ip)（ADB 授权通过，握手策略 \(locked.isEmpty ? strategy.name : locked)\(pathTag)）")
-                // 连接成功先转正一次：此前 monkey/投屏可能已把屏幕翻成 180°
-                _ = await fixRotationInternal(reason: "连接成功", ensure: false)
-                return
-            } catch let failure as HandshakeAttemptFailure {
-                results.append(failure.shortSummary)
-                log("握手策略 \(strategy.name) 结果：\(failure.summary)")
-                if !failure.retryable {
-                    // 已收到 AUTH/CNXN 并锁定，或等待授权超时/被拒/无 WiFi 路径：不再换策略
-                    let prior = results.dropLast().isEmpty ? ""
-                        : "\n此前尝试：\n" + results.dropLast().joined(separator: "\n")
-                    let message = "\(failure.error.localizedDescription)\(prior)"
-                    if let adbError = failure.error as? ADBError,
-                       case .authRejected = adbError {
-                        setState(.authRejected)
-                        throw ADBError.authRejected(message)
+        // v1.5.6：连接中断类错误（NWError 53/54/57，退后台后常见）整套握手自动重试
+        // 最多 3 次、间隔 0.5/1/2 秒，每次都是全新连接对象；仍失败才报错（中文文案）。
+        let retryDelays: [Double] = [0.5, 1.0, 2.0]
+        var retryCount = 0
+        while true {
+            var results: [String] = []
+            var abortFailure: HandshakeAttemptFailure?
+            for (index, strategy) in HandshakeStrategy.ordered.enumerated() {
+                if q.sync(execute: { connectCancelled }) {
+                    setState(.disconnected)
+                    throw ADBError.disconnected("已取消连接车机")
+                }
+                setState(.connecting)
+                setStatus(retryCount > 0
+                    ? "连接被系统中断，正在自动重试（第 \(retryCount)/\(retryDelays.count) 次），握手策略 \(strategy.name)…"
+                    : "连接车机 \(ip):5555，握手策略 \(strategy.name)（\(index + 1)/\(HandshakeStrategy.ordered.count)）…")
+                do {
+                    try await connectAttempt(ip: ip, strategy: strategy)
+                    let locked = q.sync { lockedStrategyName }
+                    let pathTag = q.sync { attemptPathIsWiFi == true ? "，路径 wifi" : "" }
+                    UserDefaults.standard.set(ip, forKey: "carLastIP")
+                    DispatchQueue.main.async { self.connectWarning = "" }
+                    setState(.connected)
+                    setStatus("已连接车机 \(ip)（ADB 授权通过，握手策略 \(locked.isEmpty ? strategy.name : locked)\(pathTag)）")
+                    // 连接成功先转正一次：此前 monkey/投屏可能已把屏幕翻成 180°
+                    _ = await fixRotationInternal(reason: "连接成功", ensure: false)
+                    return
+                } catch let failure as HandshakeAttemptFailure {
+                    results.append(failure.shortSummary)
+                    log("握手策略 \(strategy.name) 结果：\(failure.summary)")
+                    if failure.abortCode != nil, !q.sync(execute: { connectCancelled }) {
+                        // 连接被系统中断：换策略没用，整套握手稍后重试
+                        abortFailure = failure
+                        break
                     }
+                    if !failure.retryable {
+                        // 已收到 AUTH/CNXN 并锁定，或等待授权超时/被拒/无 WiFi 路径：不再换策略
+                        let prior = results.dropLast().isEmpty ? ""
+                            : "\n此前尝试：\n" + results.dropLast().joined(separator: "\n")
+                        let message = "\(failure.error.localizedDescription)\(prior)"
+                        if let adbError = failure.error as? ADBError,
+                           case .authRejected = adbError {
+                            setState(.authRejected)
+                            throw ADBError.authRejected(message)
+                        }
+                        if q.sync(execute: { connectCancelled }) {
+                            setState(.disconnected)
+                            throw ADBError.disconnected("已取消连接车机")
+                        }
+                        setState(.failed(message))
+                        throw ADBError.disconnected(message)
+                    }
+                    if index + 1 < HandshakeStrategy.ordered.count {
+                        log("策略 \(strategy.name) 未收到 AUTH/CNXN，自动换下一种策略")
+                    }
+                }
+            }
+            if let abortFailure {
+                if retryCount < retryDelays.count {
+                    let delay = retryDelays[retryCount]
+                    retryCount += 1
+                    log("连接被系统中断（NWError \(abortFailure.abortCode ?? -1)），\(delay) 秒后自动重试整套握手（第 \(retryCount)/\(retryDelays.count) 次）")
+                    setState(.connecting)
+                    setStatus("连接被系统中断，正在自动重试（第 \(retryCount)/\(retryDelays.count) 次）…")
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                     if q.sync(execute: { connectCancelled }) {
                         setState(.disconnected)
                         throw ADBError.disconnected("已取消连接车机")
                     }
-                    setState(.failed(message))
-                    throw ADBError.disconnected(message)
+                    continue
                 }
-                if index + 1 < HandshakeStrategy.ordered.count {
-                    log("策略 \(strategy.name) 未收到 AUTH/CNXN，自动换下一种策略")
-                }
+                let message = "连接被系统中断（退后台后常见），已自动重试 \(retryCount) 次仍失败，确认手机还连着车机热点后点连接\n"
+                    + results.joined(separator: "\n")
+                setState(.failed(message))
+                throw ADBError.disconnected(message)
             }
+            let message = "三种握手都没收到 AUTH（已强制走 WiFi 接口）：\n"
+                + results.joined(separator: "\n")
+                + "\n确认 iPhone 已连车机热点、WiFi 图标在；详情在「我的 → 诊断日志」，可复制发来。"
+            setState(.failed(message))
+            throw ADBError.disconnected(message)
         }
-        let message = "三种握手都没收到 AUTH（已强制走 WiFi 接口）：\n"
-            + results.joined(separator: "\n")
-            + "\n确认 iPhone 已连车机热点、WiFi 图标在；详情在「我的 → 诊断日志」，可复制发来。"
-        setState(.failed(message))
-        throw ADBError.disconnected(message)
     }
 
     /// 单次握手尝试：未收到 AUTH/CNXN 前被关闭/无响应可重试下一种策略；
@@ -688,6 +739,7 @@ final class CarModel: ObservableObject {
             attemptPathIsWiFi = nil
             attemptWaitingAt = nil
             attemptWaitingError = ""
+            attemptAbortCode = nil
             return generation
         }
         log("握手尝试 \(strategy.name)：version=\(strategy.versionText) maxdata=\(strategy.maxData) banner=\(strategy.bannerText)，强制 WiFi 接口、禁用蜂窝")
@@ -722,7 +774,12 @@ final class CarModel: ObservableObject {
                                payload: Data(strategy.banner.utf8))
                 self.receiveLoop(c, gen: gen)
             case .waiting(let e):
-                if self.isRefused(e) {
+                if let code = Self.abortCode(e) {
+                    self.attemptAbortCode = code
+                    self.log("策略 \(strategy.name)：连接被系统中断 NWError \(code)（原文进诊断：\(e.localizedDescription)）")
+                    self.failHandshake(ADBError.disconnected(
+                        "连接被系统中断（退后台后常见），正在自动重试…"))
+                } else if self.isRefused(e) {
                     self.failHandshake(ADBError.portClosed(
                         "连接被拒：\(ip):5555 没人监听（策略 \(strategy.name)）"))
                 } else {
@@ -736,12 +793,17 @@ final class CarModel: ObservableObject {
                 }
             case .failed(let e):
                 self.logPathLocked(c, label: "策略 \(strategy.name) 连接失败时路径")
-                if self.isRefused(e) {
+                self.log("策略 \(strategy.name)：连接失败原文（诊断）：\(e.localizedDescription)")
+                if let code = Self.abortCode(e) {
+                    self.attemptAbortCode = code
+                    self.failHandshake(ADBError.disconnected(
+                        "连接被系统中断（退后台后常见），正在自动重试…"))
+                } else if self.isRefused(e) {
                     self.failHandshake(ADBError.portClosed(
                         "连接被拒：\(ip):5555 没人监听（策略 \(strategy.name)）"))
                 } else {
                     self.failHandshake(ADBError.disconnected(
-                        "连接失败（策略 \(strategy.name)）：\(e.localizedDescription)"))
+                        "连接失败（策略 \(strategy.name)）：\(Self.localizedNWError(e))"))
                 }
             case .cancelled:
                 break
@@ -772,10 +834,11 @@ final class CarModel: ObservableObject {
                 q.async { c.cancel() }
                 let summary = q.sync { self.attemptSummaryLocked(reason: err.localizedDescription) }
                 let short = q.sync { self.attemptShortSummaryLocked() }
+                let abort = q.sync { self.attemptAbortCode }
                 throw HandshakeAttemptFailure(
                     error: err,
-                    retryable: !snap.locked && !snap.waiting,
-                    summary: summary, shortSummary: short)
+                    retryable: abort != nil ? !snap.waiting : (!snap.locked && !snap.waiting),
+                    summary: summary, shortSummary: short, abortCode: abort)
             }
             let now = Date()
             if snap.waiting {
@@ -829,7 +892,7 @@ final class CarModel: ObservableObject {
                 q.async { c.cancel() }
                 throw HandshakeAttemptFailure(
                     error: ADBError.connectTimeout(
-                        "连接在等待 WiFi 路径（已强制走 WiFi、禁用蜂窝）：确认 iPhone 已连车机热点、WiFi 图标在，再点连接。系统提示：\(snap.pathWaitingError)"),
+                        "连接在等待 WiFi 路径（已强制走 WiFi、禁用蜂窝）：确认 iPhone 已连车机热点、WiFi 图标在，再点连接"),
                     retryable: false, summary: summary, shortSummary: short)
             } else if let started = snap.started, now.timeIntervalSince(started) > 6 {
                 q.sync { self.logPathLocked(c, label: "策略 \(strategy.name) TCP 超时时路径") }
@@ -956,6 +1019,30 @@ final class CarModel: ObservableObject {
         return e.localizedDescription.contains("refused") || e.localizedDescription.contains("61")
     }
 
+    /// 连接中断类 NWError（53 ECONNABORTED / 54 ECONNRESET / 57 ENOTCONN / 32 EPIPE）：
+    /// iOS 退后台杀 socket 后最常见，归类为可重试，整套握手自动重试。
+    private static func abortCode(_ e: NWError) -> Int? {
+        if case .posix(let code) = e, [53, 54, 57, 32].contains(Int(code.rawValue)) {
+            return Int(code.rawValue)
+        }
+        return nil
+    }
+
+    /// NWError 中文化（英文原文只进诊断日志，不直接甩给用户）
+    private static func localizedNWError(_ e: NWError) -> String {
+        if abortCode(e) != nil { return "连接被系统中断（退后台后常见）" }
+        if case .posix(let code) = e {
+            switch Int(code.rawValue) {
+            case 60: return "连接超时，车机没响应"
+            case 50: return "网络已断开，确认手机还连着车机热点"
+            case 51, 65: return "车机地址不可达，确认手机还连着车机热点"
+            case 61: return "连接被拒，车机 5555 没人监听"
+            default: return "网络连接失败（错误码 \(code.rawValue)），确认手机还连着车机热点后重试"
+            }
+        }
+        return "网络连接失败，确认手机还连着车机热点后重试"
+    }
+
     private func failHandshake(_ error: Error) {
         q.async { [weak self] in
             guard let self, !self.handshakeDone, self.handshakeError == nil else { return }
@@ -966,7 +1053,7 @@ final class CarModel: ObservableObject {
                 case .portClosed: self.setState(.portClosed)
                 case .connectTimeout: self.setState(.timeout)
                 case .authRejected: self.setState(.authRejected)
-                default: self.setState(.failed(error.localizedDescription))
+                default: self.setState(self.attemptAbortCode != nil ? .connecting : .failed(error.localizedDescription))
                 }
             }
             self.logPathLocked(self.conn, label: "策略 \(self.attemptStrategyName) 失败时路径")
@@ -974,9 +1061,10 @@ final class CarModel: ObservableObject {
         }
     }
 
-    private func connectionLost(_ reason: String) {
+    private func connectionLost(_ reason: String, abortCode: Int? = nil) {
         q.async { [weak self] in
             guard let self else { return }
+            if let abortCode { self.attemptAbortCode = abortCode }
             let wasConnected = self.handshakeDone
             let wasWaiting = self.sentPublicKey && !self.handshakeDone
             let wasLocked = self.handshakeLocked && !self.handshakeDone
@@ -995,6 +1083,9 @@ final class CarModel: ObservableObject {
                 if wasLocked {
                     self.failHandshakeLocked(ADBError.disconnected(
                         "收到 AUTH 后连接被关闭（策略 \(self.attemptStrategyName) 已锁定，不再换策略）：\(self.attemptShortSummaryLocked())"))
+                } else if abortCode != nil {
+                    self.failHandshakeLocked(ADBError.disconnected(
+                        "连接被系统中断（退后台后常见），正在自动重试…"))
                 } else if sentCNXN {
                     self.failHandshakeLocked(ADBError.disconnected(
                         "CNXN 后被关闭（未收到 AUTH）：\(self.attemptShortSummaryLocked())"))
@@ -1015,7 +1106,7 @@ final class CarModel: ObservableObject {
             case .portClosed: setState(.portClosed)
             case .connectTimeout: setState(.timeout)
             case .authRejected: setState(.authRejected)
-            default: setState(.failed(error.localizedDescription))
+            default: setState(attemptAbortCode != nil ? .connecting : .failed(error.localizedDescription))
             }
         }
         logPathLocked(conn, label: "策略 \(attemptStrategyName) 失败时路径")
@@ -1059,7 +1150,9 @@ final class CarModel: ObservableObject {
                 self.parseFrames()
             }
             if let error {
-                self.connectionLost(error.localizedDescription)
+                self.log("接收出错原文（诊断）：\(error.localizedDescription)")
+                self.connectionLost(Self.localizedNWError(error),
+                                    abortCode: Self.abortCode(error))
                 return
             }
             if isComplete {
@@ -2245,23 +2338,82 @@ final class CarModel: ObservableObject {
         }
     }
 
-    // MARK: 生命周期
+    // MARK: 生命周期（v1.5.6：退后台清理旧连接，回前台自动重连）
+    /// 进后台：iOS 会杀 socket，主动 cancel 旧连接并清理握手/stream 状态，
+    /// 不留半死连接；记录是否连过与 IP，回前台据此自动重连。
+    func appDidEnterBackground() {
+        let ip = carIP.isEmpty ? lastIP : carIP
+        q.async { [weak self] in
+            guard let self else { return }
+            self.foregroundReconnectToken += 1
+            self.wasConnectedBeforeBackground =
+                self.handshakeDone || self.conn != nil
+            self.backgroundReconnectIP = ip
+            self.connectCancelled = true   // 中断进行中的握手尝试
+            self.generation += 1           // 旧连接回调全部失效
+            self.conn?.cancel(); self.conn = nil
+            self.streams.values.forEach { $0.closed = true }
+            self.streams.removeAll()
+            self.recvBuffer.removeAll()
+            self.handshakeDone = false
+            self.handshakeError = nil
+            self.handshakeLocked = false
+            self.sentSignature = false
+            self.sentPublicKey = false
+            if self.wasConnectedBeforeBackground, !self.userDisconnected {
+                self.log("App 进后台：已主动断开车机旧连接（\(ip)），回前台自动重连")
+            }
+        }
+        if !q.sync(execute: { userDisconnected }) {
+            setState(.disconnected)
+        }
+    }
+
+    /// 回前台：之前连过或有记住的车机 IP 且非用户主动断开时，
+    /// 延迟约 0.5 秒用全新连接自动重连（策略 A 优先），不让用户手动点。
     func appDidBecomeActive() {
         refreshPhoneIP()
-        guard connected else { return }
-        perform("连接探活") { [weak self] in
-            guard let self else { return }
-            do {
-                _ = try await self.shellInternal("true", timeout: 6)
-            } catch {
-                self.log("回前台探活失败：\(error.localizedDescription)，尝试重连")
-                self.setState(.disconnected)
-                let raw = self.carIP.isEmpty ? self.lastIP : self.carIP
-                if let ip = Self.normalizeIPv4(raw) {
-                    try await self.connectInternal(ip: ip)
-                    await self.refreshInfoInternal()
+        if q.sync(execute: { userDisconnected }) { return }
+        if connected {
+            // 没被系统杀掉（如短暂 inactive）：探活，失败再重连
+            perform("连接探活") { [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.shellInternal("true", timeout: 6)
+                } catch {
+                    self.log("回前台探活失败：\(error.localizedDescription)，尝试重连")
+                    self.setState(.disconnected)
+                    let raw = self.carIP.isEmpty ? self.lastIP : self.carIP
+                    if let ip = Self.normalizeIPv4(raw) {
+                        try await self.connectInternal(ip: ip)
+                        await self.refreshInfoInternal()
+                    }
                 }
             }
+            return
+        }
+        let raw = q.sync { backgroundReconnectIP }
+        let candidate = raw.isEmpty ? (carIP.isEmpty ? lastIP : carIP) : raw
+        guard let ip = Self.normalizeIPv4(candidate) else { return }
+        let wasConnected = q.sync { wasConnectedBeforeBackground }
+        guard wasConnected || !lastIP.isEmpty else { return }
+        let token = q.sync { () -> Int in
+            foregroundReconnectToken += 1
+            return foregroundReconnectToken
+        }
+        setState(.connecting)
+        setStatus("回前台自动重连中…")
+        perform("回前台自动重连") { [weak self] in
+            guard let self else { return }
+            try await Task.sleep(nanoseconds: 500_000_000)
+            let valid = self.q.sync {
+                self.foregroundReconnectToken == token && !self.userDisconnected
+            }
+            guard valid, !self.connected else { return }
+            self.log("回前台自动重连车机 \(ip)（全新连接，策略 A 优先）")
+            try await self.connectInternal(ip: ip)
+            await self.refreshInfoInternal()
+            self.q.async { self.wasConnectedBeforeBackground = false }
         }
     }
 }
