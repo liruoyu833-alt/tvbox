@@ -304,6 +304,7 @@ struct ContentView: View {
     @State private var importerKind = ""
     @State private var showImporter = false
     @AppStorage("bgPreset") private var presetRaw = BgPreset.black.rawValue
+    @AppStorage("castKeepAlive") private var castKeepAlive = true
 
     var body: some View {
         ZStack {
@@ -569,6 +570,11 @@ struct ContentView: View {
                                     .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            Toggle("投屏后台保活（切后台不断播）", isOn: $castKeepAlive)
+                                .font(.system(size: 15))
+                            Text("链接直推电视独立播放；保活靠极低音量静音音频让心跳在后台继续发，耗电很低、不打断你听歌。投上去后可切后台随便玩手机。关掉则切后台电视可能断播。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .padding(18)
                     }
@@ -594,7 +600,7 @@ struct ContentView: View {
                             HStack(spacing: 16) {
                                 controlBtn("pause.fill", "暂停") { tv.send("135>>") }
                                 controlBtn("play.fill", "恢复") { tv.send("134>>") }
-                                controlBtn("stop.fill", "停止") { tv.send("129>>"); tv.hasCast = false }
+                                controlBtn("stop.fill", "停止") { tv.stopCast() }
                             }
                         }
                         .padding(18)

@@ -4,6 +4,7 @@ import Network
 import CommonCrypto
 import CryptoKit
 import UIKit
+import AVFoundation
 
 // MARK: - AES (T-Cast 算法1)
 enum TVCrypto {
@@ -234,6 +235,58 @@ final class MediaServer {
     }
 }
 
+
+// MARK: - 投屏后台保活（静音音频）
+// T-Cast 会话靠 150 心跳保活，iOS 进后台会挂起 Timer/socket，电视随即断播。
+// 链接本身是直推 URL 给电视独立播放（无手机代理），只要会话不断即可切后台玩手机。
+// 用 audio 后台模式循环播放极低音量静音，让进程在后台继续发心跳；mixWithOthers 不打断用户音乐。
+final class CastKeepAlive {
+    static let shared = CastKeepAlive()
+    private var player: AVAudioPlayer?
+    private(set) var running = false
+    func start(log: (String) -> Void) {
+        guard !running else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            if player == nil {
+                player = try AVAudioPlayer(data: Self.silentWAV())
+                player?.numberOfLoops = -1
+                player?.volume = 0.01
+                player?.prepareToPlay()
+            }
+            if player?.play() == true {
+                running = true
+                log("投屏后台保活已开启（静音音频循环，心跳继续发；耗电很低）")
+            } else {
+                log("投屏后台保活启动失败：播放器没播起来，切后台电视可能断播")
+            }
+        } catch {
+            log("投屏后台保活启动失败：\(error.localizedDescription)，切后台电视可能断播")
+        }
+    }
+    func stop() {
+        player?.stop(); running = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+    /// 1 秒 8kHz 16bit 单声道近静音 WAV（振幅极低，听不见）
+    private static func silentWAV() -> Data {
+        let rate = 8000, samples = rate
+        var d = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        d.append(Data("RIFF".utf8)); u32(UInt32(36 + samples * 2)); d.append(Data("WAVEfmt ".utf8))
+        u32(16); u16(1); u16(1); u32(UInt32(rate)); u32(UInt32(rate * 2)); u16(2); u16(16)
+        d.append(Data("data".utf8)); u32(UInt32(samples * 2))
+        for i in 0..<samples {
+            let v = Int16(8.0 * sin(2.0 * Double.pi * 20.0 * Double(i) / Double(rate)))
+            var x = v.littleEndian; d.append(Data(bytes: &x, count: 2))
+        }
+        return d
+    }
+}
+
 // MARK: - 电视模型 / T-Cast 客户端
 final class TVModel: ObservableObject {
     @Published var connected = false
@@ -299,6 +352,7 @@ final class TVModel: ObservableObject {
     var lastIP: String { UserDefaults.standard.string(forKey: "tvLastIP") ?? "" }
 
     init() {
+        UserDefaults.standard.register(defaults: ["castKeepAlive": true])
         media.onLog = { [weak self] s in self?.log(s) }
         #if DEBUG
         log("AES 自检：\(TVCrypto.selfCheck() ? "通过" : "失败")")
@@ -324,6 +378,16 @@ final class TVModel: ObservableObject {
         if connected { return true }
         setStatus("还没连接电视，先在首页点设备卡搜索连接")
         return false
+    }
+
+    var keepAliveEnabled: Bool { UserDefaults.standard.bool(forKey: "castKeepAlive") }
+    func startKeepAliveIfNeeded() {
+        if keepAliveEnabled { CastKeepAlive.shared.start { [weak self] in self?.log($0) } }
+    }
+    /// 用户点停止投屏：发 129 并关保活
+    func stopCast() {
+        send("129>>"); hasCast = false; CastKeepAlive.shared.stop()
+        log("已停止投屏，后台保活关闭")
     }
 
     // MARK: 连接
@@ -375,6 +439,7 @@ final class TVModel: ObservableObject {
         pendingOpen = nil; openFallbacks = []; pendingShortcut = nil
         if !silent {
             userDisconnected = true   // 手动断开：回前台不要自动重连
+            hasCast = false; CastKeepAlive.shared.stop()
             setStatus("已断开")
         }
     }
@@ -382,7 +447,10 @@ final class TVModel: ObservableObject {
     // MARK: 前后台与自动重连
     func appDidEnterBackground() {
         backgroundedAt = Date()
-        log("App 进后台（不断开连接，回前台探活/重连）")
+        // 进后台绝不发 stop/disconnect；投屏中靠静音音频保活继续发心跳，
+        // 电视独立播直推 URL，用户可随便玩手机
+        if hasCast { startKeepAliveIfNeeded() }
+        log("App 进后台（不断开连接\(hasCast ? "，投屏保活中" : "")，回前台探活/重连）")
     }
 
     func appDidBecomeActive() {
@@ -391,8 +459,10 @@ final class TVModel: ObservableObject {
         guard !ip.isEmpty, !connecting else { return }
         let bgSecs = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         backgroundedAt = nil
-        if connected, conn != nil, bgSecs < 10,
+        if connected, conn != nil,
            Date().timeIntervalSince(lastReceived) < 15 {
+            // 保活成功时后台再久连接也新鲜：只探活，绝不重建连接打断电视播放
+            _ = bgSecs
             // 短暂切后台：先探活，3秒没回音再重建连接
             startHeartbeat()
             probeToken += 1
@@ -497,10 +567,11 @@ final class TVModel: ObservableObject {
 
     private func startHeartbeat() {
         heartbeat?.invalidate()
-        heartbeat = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        heartbeat = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
             guard let self, self.connected else { return }
             if Date().timeIntervalSince(self.lastSent) >= 4.5 { self.sendRaw("150>>") }
         }
+        RunLoop.main.add(heartbeat!, forMode: .common)
     }
 
     // MARK: 消息处理
@@ -874,6 +945,7 @@ final class TVModel: ObservableObject {
     func castVideo(url: String, title: String) {
         guard require() else { return }
         hasCast = true; playPosition = 0; playDuration = 0
+        startKeepAliveIfNeeded()
         sendRaw("133>>Video")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.sendRaw("134>>\(url)->\(self?.cleanTitle(title) ?? title)->null->null->null->false->1920->1080")
@@ -883,6 +955,7 @@ final class TVModel: ObservableObject {
     func castAudio(url: String, title: String) {
         guard require() else { return }
         hasCast = true
+        startKeepAliveIfNeeded()
         sendRaw("133>>Audio")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.sendRaw("134>>\(url)->\(self?.cleanTitle(title) ?? title)->null->null->null")

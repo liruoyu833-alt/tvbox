@@ -808,7 +808,7 @@ struct CarCastPage: View {
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
-                Text("直链（mp4/m3u8 等）选视频播放器，网页链接选浏览器，不确定选自动。投过去后看车机屏幕确认是否播放。")
+                Text("直链（mp4/m3u8 等）选视频播放器，网页链接选浏览器，不确定选自动。链接由车机独立播放，投上去后可切后台随便玩手机，回前台只恢复控制、不打断播放。")
                     .font(.footnote).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

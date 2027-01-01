@@ -612,7 +612,7 @@ final class CarModel: ObservableObject {
         setStatus("已断开车机连接")
     }
 
-    private func connectInternal(ip rawIP: String) async throws {
+    private func connectInternal(ip rawIP: String, fixRotationOnConnect: Bool = true) async throws {
         guard let ip = Self.normalizeIPv4(rawIP) else {
             setState(.invalidAddress)
             throw ADBError.invalidAddress(
@@ -670,8 +670,13 @@ final class CarModel: ObservableObject {
                         ? "桥接共享配置已写入：\(ip):\(BridgeShared.bridgePort)"
                         : "桥接共享配置写不进去（App Group 未生效），广播扩展将用默认 \(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort)")
                     setStatus("已连接车机 \(ip)（ADB 授权通过，握手策略 \(locked.isEmpty ? strategy.name : locked)\(pathTag)）")
-                    // 连接成功先转正一次：此前 monkey/投屏可能已把屏幕翻成 180°
-                    _ = await fixRotationInternal(reason: "连接成功", ensure: false)
+                    // 连接成功先转正一次：此前 monkey/投屏可能已把屏幕翻成 180°；
+                    // 回前台自动重连不转正，避免打断车机正在播的链接视频
+                    if fixRotationOnConnect {
+                        _ = await fixRotationInternal(reason: "连接成功", ensure: false)
+                    } else {
+                        log("回前台重连：只恢复控制通道，不转正、不重投，不打断车机播放")
+                    }
                     return
                 } catch let failure as HandshakeAttemptFailure {
                     results.append(failure.shortSummary)
@@ -2192,7 +2197,7 @@ final class CarModel: ObservableObject {
                 UserDefaults.standard.set(self.castHistory, forKey: "carCastHistory")
             }
             let rot = await self.fixRotationInternal(reason: "视频链接投屏后")
-            self.setStatus("已把链接发到车机（\(mode.title)），看车机屏幕确认是否开始播放；\(rot)")
+            self.setStatus("已把链接发到车机（\(mode.title)），车机独立播放，可切后台玩手机；看车机屏幕确认是否开始播放；\(rot)")
         }
     }
     func deleteHistory(_ url: String) {
@@ -2546,7 +2551,7 @@ final class CarModel: ObservableObject {
                     self.setState(.disconnected)
                     let raw = self.carIP.isEmpty ? self.lastIP : self.carIP
                     if let ip = Self.normalizeIPv4(raw) {
-                        try await self.connectInternal(ip: ip)
+                        try await self.connectInternal(ip: ip, fixRotationOnConnect: false)
                         await self.refreshInfoInternal()
                     }
                 }
@@ -2572,7 +2577,7 @@ final class CarModel: ObservableObject {
             }
             guard valid, !self.connected else { return }
             self.log("回前台自动重连车机 \(ip)（全新连接，策略 A 优先）")
-            try await self.connectInternal(ip: ip)
+            try await self.connectInternal(ip: ip, fixRotationOnConnect: false)
             await self.refreshInfoInternal()
             self.q.async { self.wasConnectedBeforeBackground = false }
         }
