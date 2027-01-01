@@ -5,7 +5,7 @@ import Foundation
 // 自签/重签时 App Group entitlement 可能被剥离，容器会拿不到（containerURL=nil）。
 // 那种情况下不假装共享成功：主 App 界面明说，扩展退回默认车机固定地址
 // 198.18.34.15:27183 + 720p（手机连车机热点时领克 ADB/桥接都是这个固定地址），
-// 镜像仍可工作；连接失败以系统广播错误弹窗 + 本文件日志（若可写）明说。
+// 镜像仍可工作（默认高清 1080p）；连接失败以系统广播错误弹窗 + 本文件日志（若可写）明说。
 
 enum BridgeShared {
     static let appGroupID = "group.com.zhi.xiaozhitv"
@@ -25,22 +25,31 @@ enum BridgeShared {
         case end = 4         // 结束，空 payload
         case audioConfig = 5 // AAC AudioSpecificConfig（2 字节）
         case audio = 6       // AAC-LC 裸帧（无 ADTS），时间戳同视频基准
+        case stats = 7       // 发送端档位/码率/丢帧文本（桥接 HUD 显示）
     }
 
     struct Config: Codable, Equatable {
         var carIP: String = BridgeShared.defaultCarIP
-        var longSide: Int = 1280          // 720p=1280，1080p=1920（按长边缩放，保持宽高比）
+        var longSide: Int = 1920          // 默认高清 1080p；720p=1280（按长边缩放，保持宽高比）
         var fps: Int = 30
-        var bitrate: Int = 2_500_000
+        var bitrate: Int = 8_000_000
         var updatedAt: Double = 0
 
-        var resolutionLabel: String { longSide >= 1920 ? "1080p" : "720p" }
-        static func make(carIP: String, resolution1080: Bool) -> Config {
-            Config(carIP: carIP,
-                   longSide: resolution1080 ? 1920 : 1280,
+        var resolutionLabel: String {
+            if longSide < 1920 { return "流畅720p" }
+            return bitrate >= 15_000_000 ? "极致1080p" : "高清1080p"
+        }
+        /// 清晰度档位：0=流畅720p/4Mbps 1=高清1080p/8Mbps（默认） 2=极致1080p/15Mbps
+        static func make(carIP: String, quality: Int) -> Config {
+            let q = min(2, max(0, quality))
+            return Config(carIP: carIP,
+                   longSide: q == 0 ? 1280 : 1920,
                    fps: 30,
-                   bitrate: resolution1080 ? 6_000_000 : 2_500_000,
+                   bitrate: [4_000_000, 8_000_000, 15_000_000][q],
                    updatedAt: Date().timeIntervalSince1970)
+        }
+        static func make(carIP: String, resolution1080: Bool) -> Config {
+            make(carIP: carIP, quality: resolution1080 ? 1 : 0)
         }
     }
 
@@ -115,16 +124,16 @@ enum BridgeShared {
         return LoadedConfig(
             config: Config(),
             source: isGroupAvailable
-                ? "共享配置为空，用默认固定地址 \(defaultCarIP) + 720p"
-                : "App Group 未生效（自签可能剥离），用默认固定地址 \(defaultCarIP) + 720p")
+                ? "共享配置为空，用默认固定地址 \(defaultCarIP) + 高清1080p"
+                : "App Group 未生效（自签可能剥离），用默认固定地址 \(defaultCarIP) + 高清1080p")
     }
 
     private static func sanitized(_ cfg: Config) -> Config {
         var c = cfg
-        if !(640...1920).contains(c.longSide) { c.longSide = 1280 }
+        if !(640...1920).contains(c.longSide) { c.longSide = 1920 }
         if !(10...60).contains(c.fps) { c.fps = 30 }
         if !(500_000...20_000_000).contains(c.bitrate) {
-            c.bitrate = c.longSide >= 1920 ? 6_000_000 : 2_500_000
+            c.bitrate = c.longSide >= 1920 ? 8_000_000 : 4_000_000
         }
         return c
     }

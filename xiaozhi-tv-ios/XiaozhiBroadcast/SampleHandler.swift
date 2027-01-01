@@ -41,6 +41,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var audioConfigSent = false
     private var loggedTransferFallback = false
     private var startedAt = Date()
+    // 自适应档位：0=配置档 1=码率降至55% 2=降至720p长边/2.5Mbps
+    private var adaptLevel = 0
+    private var goodSince: Date?
+    private var lastAdaptCheck = Date()
+    private var dropsAtLastCheck = 0
+    private var currentBitrate = 8_000_000
+    private var currentLongSide = 1920
+    private var usingHighProfile = false
 
     private func log(_ s: String) {
         BridgeShared.appendLog(s)
@@ -59,10 +67,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
             failBroadcast("车机地址不对（\(config.carIP)），先在小智多屏投屏页连接车机、打开桥接，再重新开始广播")
             return
         }
+        currentBitrate = config.bitrate
+        currentLongSide = config.longSide
         audioEncoder.onLog = { [weak self] msg in self?.log(msg) }
         audioEncoder.onFrame = { [weak self] data in
             guard let self, self.connectionReady, !self.finished else { return }
-            if self.inFlightBytes > 2 * 1024 * 1024 { return } // 背压丢音频保画面
+            if self.inFlightBytes > 384 * 1024 { return } // 背压丢音频保画面（在途上限约0.4秒）
             if !self.audioConfigSent || self.audioFrameCount % 250 == 0 {
                 self.audioConfigSent = true
                 // type5 payload = ASC(2字节) + 输入格式描述 UTF8（桥接 HUD 显示）
@@ -194,9 +204,72 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard let self, self.connectionReady, !self.finished else { return }
             self.sendFrame(type: .heartbeat, flags: 0, payload: Data(),
                            timestampMs: self.elapsedMs())
+            self.adaptCheck()
+            let levelName = ["配置档", "降码率", "降720p"][self.adaptLevel]
+            let stats = "档位 \(self.config.resolutionLabel)·\(levelName) "
+                + "\(Int(self.targetSize.width))x\(Int(self.targetSize.height)) "
+                + "\(String(format: "%.1f", Double(self.currentBitrate) / 1_000_000))Mbps "
+                + "丢帧\(self.droppedCount) 在途\(self.inFlightBytes / 1024)KB"
+            self.sendFrame(type: .stats, flags: 0,
+                           payload: Data(stats.utf8),
+                           timestampMs: self.elapsedMs())
         }
         timer.resume()
         heartbeat = timer
+    }
+
+    /// 网络自适应：发送阻塞（在途大/丢帧多）自动降档，持续顺畅 10 秒升回。
+    private func adaptCheck() {
+        let now = Date()
+        guard now.timeIntervalSince(lastAdaptCheck) >= 2 else { return }
+        let drops = droppedCount - dropsAtLastCheck
+        dropsAtLastCheck = droppedCount
+        lastAdaptCheck = now
+        let congested = inFlightBytes > 512 * 1024 || drops >= 15
+        if congested {
+            goodSince = nil
+            if adaptLevel < 2 {
+                adaptLevel += 1
+                applyAdaptLevel()
+                log("网络拥堵（在途 \(inFlightBytes / 1024)KB，2秒丢 \(drops) 帧），自动降档到 level \(adaptLevel)")
+            }
+        } else if adaptLevel > 0 {
+            if goodSince == nil { goodSince = now }
+            if let since = goodSince, now.timeIntervalSince(since) >= 10 {
+                adaptLevel -= 1
+                goodSince = nil
+                applyAdaptLevel()
+                log("网络恢复，升回 level \(adaptLevel)")
+            }
+        }
+    }
+
+    private func applyAdaptLevel() {
+        switch adaptLevel {
+        case 0:
+            currentBitrate = config.bitrate
+            currentLongSide = config.longSide
+        case 1:
+            currentBitrate = max(1_500_000, config.bitrate * 55 / 100)
+            currentLongSide = config.longSide
+        default:
+            currentBitrate = 2_500_000
+            currentLongSide = min(config.longSide, 1280)
+        }
+        if let encoder {
+            VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate,
+                                 value: NSNumber(value: currentBitrate))
+            setDataRateLimit(encoder)
+        }
+        // 分辨率档变化需重建编码器（下一帧 ensureEncoder 按新长边建）
+        needKeyframe = true
+    }
+
+    private func setDataRateLimit(_ session: VTCompressionSession) {
+        // 1 秒窗口内最多 1.25 倍平均码率，削关键帧突发、防发送队列积压延迟
+        let limit = [NSNumber(value: currentBitrate / 8 * 5 / 4), NSNumber(value: 1)]
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits,
+                             value: limit as CFArray)
     }
 
     // MARK: 样本处理
@@ -228,7 +301,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         // 编码队列积压时丢帧保实时（扩展内存上限紧，不能无限排队）
         q.async { [weak self] in
             guard let self, !self.finished else { return }
-            if self.pendingFrames >= 3 {
+            if self.pendingFrames >= 2 {
                 self.droppedCount += 1
                 return
             }
@@ -241,7 +314,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func targetSize(for source: CGSize) -> CGSize {
         let longSide = max(source.width, source.height)
         guard longSide > 0 else { return source }
-        let scale = min(1.0, CGFloat(config.longSide) / longSide)
+        let scale = min(1.0, CGFloat(currentLongSide) / longSide)
         func even(_ v: CGFloat) -> CGFloat {
             // 宽高对齐 16（宏块整数倍）：部分车机硬解对非 16 对齐尺寸
             // stride/crop 处理有 bug，会花屏；宁可轻微拉伸也要对齐。
@@ -283,8 +356,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         setProp(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
         setProp(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
-        setProp(kVTCompressionPropertyKey_ProfileLevel,
-                kVTProfileLevel_H264_Baseline_AutoLevel)
+        // High Profile 同码率清晰度更好；车机硬解普遍支持，设置失败回退 Baseline
+        let profStatus = VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_ProfileLevel,
+            value: kVTProfileLevel_H264_High_AutoLevel)
+        usingHighProfile = profStatus == noErr
+        if !usingHighProfile {
+            setProp(kVTCompressionPropertyKey_ProfileLevel,
+                    kVTProfileLevel_H264_Baseline_AutoLevel)
+        }
         // 色彩明确 BT.709 limited range 并写入 SPS VUI：
         // 不写时编码端/解码端对 601/709 与 full/limited 猜测不一致会偏色（紫屏嫌疑之一）
         setProp(kVTCompressionPropertyKey_ColorPrimaries,
@@ -294,13 +374,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
         setProp(kVTCompressionPropertyKey_YCbCrMatrix,
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         setProp(kVTCompressionPropertyKey_AverageBitRate,
-                NSNumber(value: config.bitrate))
+                NSNumber(value: currentBitrate))
+        setDataRateLimit(session)
         setProp(kVTCompressionPropertyKey_ExpectedFrameRate,
                 NSNumber(value: config.fps))
+        // 关键帧间隔 2 秒：关键帧最吃码率，拉长间隔同码率画面更清晰；
+        // 丢帧时 needKeyframe 立即强制关键帧恢复，不等间隔到。
         setProp(kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                NSNumber(value: config.fps))
+                NSNumber(value: config.fps * 2))
         setProp(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-                NSNumber(value: 1.0))
+                NSNumber(value: 2.0))
         VTCompressionSessionPrepareToEncodeFrames(session)
         encoder = session
 
@@ -328,7 +411,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         destPool = pool
         log("编码器就绪：源 \(Int(source.width))x\(Int(source.height)) → "
             + "\(Int(target.width))x\(Int(target.height))，\(config.fps)fps，"
-            + "关键帧间隔 1 秒，Baseline")
+            + "关键帧间隔 2 秒，\(usingHighProfile ? "High" : "Baseline")，\(currentBitrate / 1_000_000)Mbps")
         return true
     }
 
@@ -341,7 +424,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
         // 背压：网络发不出去时丢非关键帧保实时，积压超限强制下一帧关键帧
-        if inFlightBytes > 2 * 1024 * 1024 {
+        if inFlightBytes > 512 * 1024 {
             pendingFrames = max(0, pendingFrames - 1)
             droppedCount += 1
             needKeyframe = true
@@ -436,8 +519,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 }
             }
         }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let tsMs = UInt32(truncatingIfNeeded: Int64(pts.seconds * 1000))
+        // 与音频同一基准（广播开始起算），桥接可算音画差
+        let tsMs = elapsedMs()
         let frameIsKey = Self.isKeyframe(sampleBuffer)
         if !spspps.isEmpty, spspps != lastSPSPPS || frameIsKey {
             // 每个关键帧前重发 SPS/PPS：桥接端丢帧/重建解码器后
@@ -637,8 +720,8 @@ final class AACEncoder {
             encodeChunk()
         }
         // 防积压：超过约 0.5 秒未编数据直接丢旧保实时
-        if pcm.count > 48000 * 4 / 2 {
-            pcm.removeFirst(pcm.count - 48000 * 4 / 2)
+        if pcm.count > 48000 * 4 * 15 / 100 {
+            pcm.removeFirst(pcm.count - 48000 * 4 * 15 / 100)
         }
     }
 

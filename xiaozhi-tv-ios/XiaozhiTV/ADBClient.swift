@@ -670,10 +670,10 @@ final class CarModel: ObservableObject {
                     setState(.connected)
                     // 把车机 IP 写进桥接共享配置，广播扩展启动时读它连 27183；
                     // App Group 未生效时写不进去，扩展退回默认固定地址（界面明说）
-                    let bridge1080 = UserDefaults.standard
-                        .bool(forKey: "bridgeResolution1080")
+                    let bridgeQuality = UserDefaults.standard.object(
+                        forKey: "bridgeQuality") as? Int ?? 1
                     let shared = BridgeShared.writeConfig(
-                        .make(carIP: ip, resolution1080: bridge1080))
+                        .make(carIP: ip, quality: bridgeQuality))
                     log(shared
                         ? "桥接共享配置已写入：\(ip):\(BridgeShared.bridgePort)"
                         : "桥接共享配置写不进去（App Group 未生效），广播扩展将用默认 \(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort)")
@@ -2364,11 +2364,11 @@ final class CarModel: ObservableObject {
     func writeBridgeSharedConfig() -> Bool {
         let ip = CarModel.normalizeIPv4(carIP.isEmpty ? lastIP : carIP)
             ?? BridgeShared.defaultCarIP
-        let is1080 = UserDefaults.standard.bool(forKey: "bridgeResolution1080")
+        let quality = UserDefaults.standard.object(forKey: "bridgeQuality") as? Int ?? 1
         let ok = BridgeShared.writeConfig(
-            .make(carIP: ip, resolution1080: is1080))
-        log(ok ? "桥接共享配置已写入：\(ip):\(BridgeShared.bridgePort)，\(is1080 ? "1080p" : "720p")"
-               : "桥接共享配置写不进去（App Group 未生效），广播扩展将用默认 \(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort) + 720p")
+            .make(carIP: ip, quality: quality))
+        log(ok ? "桥接共享配置已写入：\(ip):\(BridgeShared.bridgePort)，\(["流畅720p/4Mbps","高清1080p/8Mbps","极致1080p/15Mbps"][min(2,max(0,quality))])"
+               : "桥接共享配置写不进去（App Group 未生效），广播扩展将用默认 \(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort) + 高清1080p")
         return ok
     }
 

@@ -438,7 +438,7 @@ struct CarCastPage: View {
     @State private var link = ""
     @StateObject private var linkHelper = LinkCastHelper()
     @State private var mode: CarLinkMode = .bridge
-    @AppStorage("bridgeResolution1080") private var bridge1080 = false
+    @AppStorage("bridgeQuality") private var bridgeQuality = 1
     @State private var showBridgeLog = false
     @State private var bridgeLog = ""
     @State private var showLegacy = false
@@ -456,7 +456,7 @@ struct CarCastPage: View {
                     SectionLabel(text: "音乐投屏（AirPlay）")
                     NoctraCard {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("手机音乐 App 里的歌投到车机：封面、歌名、歌词上屏，声音走车机喇叭，方控可切歌。先更新桥接到 v8 并打开音乐接收，iPhone 与车机连同一 WiFi/车机热点，在音乐 App 点 AirPlay 选「小智桥接」。")
+                            Text("手机音乐 App 里的歌投到车机：封面、歌名、歌词上屏，声音走车机喇叭，方控可切歌。先更新桥接到 v10 并打开音乐接收，iPhone 与车机连同一 WiFi/车机热点，在音乐 App 点 AirPlay 选「小智桥接」。")
                                 .font(.system(size: 15))
                                 .fixedSize(horizontal: false, vertical: true)
                             Button { car.openMusicReceiver() } label: {
@@ -519,7 +519,7 @@ struct CarCastPage: View {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                        Text("共享配置未生效（自签可能剥离了 App Group）：广播扩展读不到这里的车机 IP 和分辨率，将用默认固定地址 \(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort) + 720p。手机连车机热点时就是这个地址，可正常投；扩展日志也读不到，连接失败会以系统广播错误弹窗明说。")
+                        Text("共享配置未生效（自签可能剥离了 App Group）：广播扩展读不到这里的车机 IP 和分辨率，将用默认固定地址 \(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort) + 高清 1080p。手机连车机热点时就是这个地址，可正常投；扩展日志也读不到，连接失败会以系统广播错误弹窗明说。")
                             .font(.footnote)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -588,25 +588,31 @@ struct CarCastPage: View {
     }
 
     private var resolutionPicker: some View {
-        HStack(spacing: 0) {
-            resolutionBtn(false, "720p（推荐）")
-            resolutionBtn(true, "1080p")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 0) {
+                resolutionBtn(0, "流畅 720p")
+                resolutionBtn(1, "高清 1080p")
+                resolutionBtn(2, "极致 1080p")
+            }
+            .padding(4)
+            .glass(in: Capsule(style: .continuous), scheme: scheme)
+            Text("流畅 4Mbps · 高清 8Mbps（默认）· 极致 15Mbps。极致档对车机热点带宽要求高，卡顿时会自动降档，恢复后再升回。")
+                .font(.footnote).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(4)
-        .glass(in: Capsule(style: .continuous), scheme: scheme)
     }
-    private func resolutionBtn(_ is1080: Bool, _ title: String) -> some View {
+    private func resolutionBtn(_ quality: Int, _ title: String) -> some View {
         Button {
-            bridge1080 = is1080
+            bridgeQuality = quality
             car.writeBridgeSharedConfig()
             groupAvailable = BridgeShared.isGroupAvailable
         } label: {
             Text(title)
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(bridge1080 == is1080
+                .foregroundStyle(bridgeQuality == quality
                                  ? Color.primary : Color.secondary)
                 .frame(maxWidth: .infinity).frame(height: 38)
-                .background(bridge1080 == is1080 ? NT.chipBG(scheme) : Color.clear,
+                .background(bridgeQuality == quality ? NT.chipBG(scheme) : Color.clear,
                             in: Capsule(style: .continuous))
                 .contentShape(Capsule(style: .continuous))
         }
