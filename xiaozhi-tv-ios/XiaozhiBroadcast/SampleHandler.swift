@@ -1,0 +1,491 @@
+import ReplayKit
+import VideoToolbox
+import CoreMedia
+import CoreVideo
+import Network
+import Foundation
+
+// MARK: - 小智多屏 Broadcast Upload Extension（整屏镜像到车机桥接）
+// ReplayKit 整屏采集 → VTPixelTransfer 缩放（长边 1280/1920）→ VideoToolbox H.264
+// （约 30fps、关键帧间隔 2 秒、无 B 帧）→ TCP 推到车机桥接 com.zhi.bridge:27183。
+// 协议帧头 16 字节大端：magic "XZBR" + type(1) + flags(1) + reserved(2)
+//   + payload 长度(4) + 时间戳 ms 低 32 位(4)；type 1=配置(SPS/PPS AnnexB)
+//   2=视频帧 AnnexB(flags bit0=关键帧) 3=心跳 4=结束。
+// 第一版无声：声音样本直接忽略并记日志。连接失败用 finishBroadcastWithError
+// 明说并结束广播，不假装在投；日志写 App Group 容器，主 App 投屏页可查。
+
+final class SampleHandler: RPBroadcastSampleHandler {
+    private let q = DispatchQueue(label: "xz.broadcast")
+    private var config = BridgeShared.Config()
+    private var connection: NWConnection?
+    private var connectionReady = false
+    private var finished = false
+    private var connectDeadlineWork: DispatchWorkItem?
+    private var heartbeat: DispatchSourceTimer?
+
+    private var encoder: VTCompressionSession?
+    private var transfer: VTPixelTransferSession?
+    private var destPool: CVPixelBufferPool?
+    private var sourceSize = CGSize.zero
+    private var targetSize = CGSize.zero
+    private var lastSPSPPS = Data()
+    private var needKeyframe = true
+    private var pendingFrames = 0
+    private var inFlightBytes = 0
+    private var frameCount = 0
+    private var droppedCount = 0
+    private var loggedAudioIgnore = false
+    private var loggedTransferFallback = false
+    private var startedAt = Date()
+
+    private func log(_ s: String) {
+        BridgeShared.appendLog(s)
+        NSLog("[XiaozhiBroadcast] %@", s)
+    }
+
+    // MARK: 生命周期
+    override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        startedAt = Date()
+        let loaded = BridgeShared.readConfig()
+        config = loaded.config
+        log("广播开始：目标 \(config.carIP):\(BridgeShared.bridgePort)，"
+            + "\(config.resolutionLabel)（长边 \(config.longSide)）"
+            + " \(config.fps)fps \(config.bitrate / 1_000_000)Mbps，配置来源：\(loaded.source)")
+        guard BridgeShared.isValidIPv4(config.carIP) else {
+            failBroadcast("车机地址不对（\(config.carIP)），先在小智多屏投屏页连接车机、打开桥接，再重新开始广播")
+            return
+        }
+        connect()
+        startHeartbeat()
+    }
+
+    override func broadcastPaused() {
+        log("广播暂停（已推 \(frameCount) 帧，丢弃 \(droppedCount) 帧）")
+    }
+
+    override func broadcastResumed() {
+        q.async { self.needKeyframe = true }
+        log("广播恢复，下一帧强制关键帧")
+    }
+
+    override func broadcastFinished() {
+        q.sync {
+            guard !finished else { return }
+            finished = true
+            if connectionReady {
+                sendFrame(type: .end, flags: 0, payload: Data(),
+                          timestampMs: elapsedMs())
+            }
+            heartbeat?.cancel(); heartbeat = nil
+            connectDeadlineWork?.cancel(); connectDeadlineWork = nil
+            if let encoder { VTCompressionSessionInvalidate(encoder) }
+            encoder = nil
+            connection?.cancel(); connection = nil
+            connectionReady = false
+        }
+        log("广播结束：共推 \(frameCount) 帧，丢弃 \(droppedCount) 帧，"
+            + "时长 \(Int(Date().timeIntervalSince(startedAt))) 秒")
+    }
+
+    private func elapsedMs() -> UInt32 {
+        UInt32(truncatingIfNeeded: Int64(Date().timeIntervalSince(startedAt) * 1000))
+    }
+
+    /// 连接/编码硬失败：结束广播并把原因弹给用户，不假装在投
+    private func failBroadcast(_ message: String) {
+        log("广播失败：\(message)")
+        q.async {
+            guard !self.finished else { return }
+            self.finished = true
+            self.heartbeat?.cancel(); self.heartbeat = nil
+            self.connectDeadlineWork?.cancel(); self.connectDeadlineWork = nil
+            if let encoder = self.encoder {
+                VTCompressionSessionInvalidate(encoder)
+            }
+            self.encoder = nil
+            self.connection?.cancel(); self.connection = nil
+            self.connectionReady = false
+        }
+        finishBroadcastWithError(NSError(
+            domain: "com.zhi.xiaozhitv.broadcast", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: message]))
+    }
+
+    // MARK: TCP 连接（强制 WiFi：车机固定地址不在手机 WiFi 子网内，
+    // 默认路由可能走蜂窝致黑洞，与主 App ADB 连接同一处理）
+    private func connect() {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.requiredInterfaceType = .wifi
+        params.prohibitedInterfaceTypes = [.cellular]
+        let c = NWConnection(
+            host: NWEndpoint.Host(config.carIP),
+            port: NWEndpoint.Port(rawValue: BridgeShared.bridgePort)!,
+            using: params)
+        connection = c
+        c.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            // 回调在 q 上
+            switch state {
+            case .ready:
+                self.connectionReady = true
+                self.needKeyframe = true
+                self.lastSPSPPS = Data()
+                self.connectDeadlineWork?.cancel()
+                self.log("已连上车机桥接 \(self.config.carIP):\(BridgeShared.bridgePort)，开始推流")
+            case .waiting(let e):
+                self.log("连接等待中：\(e.localizedDescription)（确认 iPhone 连着车机热点、车机桥接已打开）")
+            case .failed(let e):
+                if !self.finished {
+                    self.failBroadcast(
+                        "连不上车机桥接 \(self.config.carIP):\(BridgeShared.bridgePort)"
+                        + "（\(e.localizedDescription)）。确认车机上「小智桥接」已打开、"
+                        + "iPhone 连着车机热点，再重新开始广播")
+                }
+            case .cancelled:
+                break
+            default:
+                break
+            }
+        }
+        c.start(queue: q)
+        // 6 秒还没 ready（桥接没开/地址不对/没连热点）就明说结束，不无限假装
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.connectionReady, !self.finished else { return }
+            self.failBroadcast(
+                "连接车机桥接 \(self.config.carIP):\(BridgeShared.bridgePort) 超时。"
+                + "确认车机上「小智桥接」已打开且在等待连接、iPhone 连着车机热点，"
+                + "再重新开始广播")
+        }
+        connectDeadlineWork = work
+        q.asyncAfter(deadline: .now() + 6, execute: work)
+    }
+
+    private func startHeartbeat() {
+        let timer = DispatchSource.makeTimerSource(queue: q)
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.connectionReady, !self.finished else { return }
+            self.sendFrame(type: .heartbeat, flags: 0, payload: Data(),
+                           timestampMs: self.elapsedMs())
+        }
+        timer.resume()
+        heartbeat = timer
+    }
+
+    // MARK: 样本处理
+    override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer,
+                                      with sampleBufferType: RPSampleBufferType) {
+        switch sampleBufferType {
+        case .video:
+            handleVideo(sampleBuffer)
+        case .audioApp, .audioMic:
+            if !loggedAudioIgnore {
+                loggedAudioIgnore = true
+                log("收到声音样本：第一版无声，已忽略（画面正常推）")
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleVideo(_ sampleBuffer: CMSampleBuffer) {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+        // 编码队列积压时丢帧保实时（扩展内存上限紧，不能无限排队）
+        q.async { [weak self] in
+            guard let self, !self.finished else { return }
+            if self.pendingFrames >= 3 {
+                self.droppedCount += 1
+                return
+            }
+            self.pendingFrames += 1
+            self.encode(pixelBuffer: pixelBuffer,
+                        pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        }
+    }
+
+    private func targetSize(for source: CGSize) -> CGSize {
+        let longSide = max(source.width, source.height)
+        guard longSide > 0 else { return source }
+        let scale = min(1.0, CGFloat(config.longSide) / longSide)
+        func even(_ v: CGFloat) -> CGFloat {
+            max(16, (v * scale / 2).rounded(.down) * 2)
+        }
+        return CGSize(width: even(source.width), height: even(source.height))
+    }
+
+    private func ensureEncoder(source: CGSize) -> Bool {
+        let target = targetSize(for: source)
+        if encoder != nil, sourceSize == source, targetSize == target {
+            return true
+        }
+        if let encoder { VTCompressionSessionInvalidate(encoder) }
+        encoder = nil
+        destPool = nil
+        sourceSize = source
+        targetSize = target
+        lastSPSPPS = Data()
+        needKeyframe = true
+
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(target.width), height: Int32(target.height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &session)
+        guard status == noErr, let session else {
+            log("创建 H.264 编码器失败：OSStatus \(status)（\(Int(target.width))x\(Int(target.height))）")
+            return false
+        }
+        func setProp(_ key: CFString, _ value: CFTypeRef) {
+            VTSessionSetProperty(session, key: key, value: value)
+        }
+        setProp(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
+        setProp(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
+        setProp(kVTCompressionPropertyKey_ProfileLevel,
+                kVTProfileLevel_H264_High_AutoLevel)
+        setProp(kVTCompressionPropertyKey_AverageBitRate,
+                NSNumber(value: config.bitrate))
+        setProp(kVTCompressionPropertyKey_ExpectedFrameRate,
+                NSNumber(value: config.fps))
+        setProp(kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                NSNumber(value: config.fps * 2))
+        setProp(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                NSNumber(value: 2.0))
+        VTCompressionSessionPrepareToEncodeFrames(session)
+        encoder = session
+
+        if transfer == nil {
+            var t: VTPixelTransferSession?
+            if VTPixelTransferSessionCreate(
+                allocator: kCFAllocatorDefault,
+                pixelTransferSessionOut: &t) == noErr, let t {
+                VTSessionSetProperty(
+                    t, key: kVTPixelTransferPropertyKey_ScalingMode,
+                    value: kVTScalingMode_Normal)
+                transfer = t
+            }
+        }
+        // 目标尺寸像素池（BGRA，与 ReplayKit 样本一致）
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(target.width),
+            kCVPixelBufferHeightKey as String: Int(target.height),
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+        ]
+        var pool: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(kCFAllocatorDefault, nil,
+                                attrs as CFDictionary, &pool)
+        destPool = pool
+        log("编码器就绪：源 \(Int(source.width))x\(Int(source.height)) → "
+            + "\(Int(target.width))x\(Int(target.height))，\(config.fps)fps，"
+            + "关键帧间隔 2 秒")
+        return true
+    }
+
+    private func encode(pixelBuffer: CVPixelBuffer, pts: CMTime) {
+        // pendingFrames 在编码完成回调/提前返回时递减，积压时 handleVideo 丢帧
+        guard connectionReady else {
+            pendingFrames = max(0, pendingFrames - 1)
+            // 还没连上桥接：不编码不排队，连上后强制关键帧从干净画面开始
+            droppedCount += 1
+            return
+        }
+        // 背压：网络发不出去时丢非关键帧保实时，积压超限强制下一帧关键帧
+        if inFlightBytes > 2 * 1024 * 1024 {
+            pendingFrames = max(0, pendingFrames - 1)
+            droppedCount += 1
+            needKeyframe = true
+            if droppedCount % 60 == 1 {
+                log("网络背压丢帧中（累计丢弃 \(droppedCount) 帧，在途 \(inFlightBytes / 1024)KB）")
+            }
+            return
+        }
+        let source = CGSize(width: CVPixelBufferGetWidth(pixelBuffer),
+                            height: CVPixelBufferGetHeight(pixelBuffer))
+        guard ensureEncoder(source: source), let encoder else {
+            pendingFrames = max(0, pendingFrames - 1)
+            return
+        }
+
+        var toEncode = pixelBuffer
+        if sourceSize != targetSize, let transfer, let destPool {
+            var dest: CVPixelBuffer?
+            if CVPixelBufferPoolCreatePixelBuffer(
+                kCFAllocatorDefault, destPool, &dest) == kCVReturnSuccess,
+               let dest,
+               VTPixelTransferSessionTransferImage(
+                transfer, from: pixelBuffer, to: dest) == noErr {
+                toEncode = dest
+            } else if !loggedTransferFallback {
+                loggedTransferFallback = true
+                log("缩放失败，退回源尺寸直编（画面仍推，码率可能偏高）")
+            }
+        }
+        let forceKey = needKeyframe
+        needKeyframe = false
+        let frameProps: CFDictionary? = forceKey
+            ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
+            : nil
+        let duration = CMTime(value: 1, timescale: CMTimeScale(config.fps))
+        var infoFlags = VTEncodeInfoFlags()
+        let status = VTCompressionSessionEncodeFrame(
+            encoder, imageBuffer: toEncode,
+            presentationTimeStamp: pts, duration: duration,
+            frameProperties: frameProps, infoFlagsOut: &infoFlags
+        ) { [weak self] status, _, sampleBuffer in
+            guard let self else { return }
+            self.q.async {
+                self.pendingFrames = max(0, self.pendingFrames - 1)
+            }
+            if status != noErr {
+                self.log("编码失败：OSStatus \(status)")
+                return
+            }
+            guard let sampleBuffer else { return }
+            self.q.async { self.sendEncoded(sampleBuffer) }
+        }
+        if status != noErr {
+            pendingFrames = max(0, pendingFrames - 1)
+            log("提交编码失败：OSStatus \(status)")
+            needKeyframe = true
+        }
+    }
+
+    // MARK: Annex B 转换与发送（均在 q 上）
+    private func sendEncoded(_ sampleBuffer: CMSampleBuffer) {
+        guard connectionReady, !finished else { return }
+        guard let format = CMSampleBufferGetFormatDescription(sampleBuffer) else {
+            return
+        }
+        // SPS/PPS 配置帧：首次/变化时先发
+        var spspps = Data()
+        var paramCount = 0
+        var nalHeaderLen: Int32 = 0
+        var ptr: UnsafePointer<UInt8>?
+        var size = 0
+        let firstStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            format, parameterSetIndex: 0, parameterSetPointerOut: &ptr,
+            parameterSetSizeOut: &size, parameterSetCountOut: &paramCount,
+            nalUnitHeaderLengthOut: &nalHeaderLen)
+        if firstStatus == noErr {
+            for i in 0..<paramCount {
+                var p: UnsafePointer<UInt8>?
+                var s = 0
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    format, parameterSetIndex: i, parameterSetPointerOut: &p,
+                    parameterSetSizeOut: &s, parameterSetCountOut: nil,
+                    nalUnitHeaderLengthOut: nil) == noErr, let p, s > 0 {
+                    spspps.append(contentsOf: [0, 0, 0, 1])
+                    spspps.append(Data(bytes: p, count: s))
+                }
+            }
+        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let tsMs = UInt32(truncatingIfNeeded: Int64(pts.seconds * 1000))
+        if !spspps.isEmpty, spspps != lastSPSPPS {
+            lastSPSPPS = spspps
+            sendFrame(type: .config, flags: 0, payload: spspps,
+                      timestampMs: tsMs)
+            log("已发 SPS/PPS 配置帧（\(spspps.count) 字节）")
+        }
+        // AVCC（长度前缀）→ Annex B（起始码）
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+            return
+        }
+        let total = CMBlockBufferGetDataLength(block)
+        guard total > 0 else { return }
+        var raw = Data(count: total)
+        let copyStatus = raw.withUnsafeMutableBytes { buf -> OSStatus in
+            guard let base = buf.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(
+                block, atOffset: 0, dataLength: total,
+                destination: base)
+        }
+        guard copyStatus == noErr else {
+            log("读取编码数据失败：OSStatus \(copyStatus)")
+            return
+        }
+        let headerLen = max(1, min(4, Int(nalHeaderLen == 0 ? 4 : nalHeaderLen)))
+        var annexB = Data()
+        annexB.reserveCapacity(total + 64)
+        var offset = 0
+        while offset + headerLen <= total {
+            var nalLen = 0
+            for i in 0..<headerLen {
+                nalLen = (nalLen << 8) | Int(raw[offset + i])
+            }
+            offset += headerLen
+            guard nalLen > 0, offset + nalLen <= total else {
+                log("NAL 长度异常（\(nalLen)），本帧丢弃")
+                return
+            }
+            annexB.append(contentsOf: [0, 0, 0, 1])
+            annexB.append(raw.subdata(in: offset..<(offset + nalLen)))
+            offset += nalLen
+        }
+        guard !annexB.isEmpty else { return }
+        let isKeyframe = Self.isKeyframe(sampleBuffer)
+        sendFrame(type: .video, flags: isKeyframe ? 1 : 0,
+                  payload: annexB, timestampMs: tsMs)
+        frameCount += 1
+        if frameCount == 1 {
+            log("首帧已推（\(annexB.count) 字节，关键帧=\(isKeyframe)）")
+        } else if frameCount % 900 == 0 {
+            log("已推 \(frameCount) 帧，丢弃 \(droppedCount) 帧")
+        }
+    }
+
+    private static func isKeyframe(_ sampleBuffer: CMSampleBuffer) -> Bool {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer, createIfNecessary: false) as? [[String: Any]],
+              let first = attachments.first else {
+            return true
+        }
+        if let notSync = first[kCMSampleAttachmentKey_NotSync as String] as? Bool {
+            return !notSync
+        }
+        return true
+    }
+
+    private func sendFrame(type: BridgeShared.FrameType, flags: UInt8,
+                           payload: Data, timestampMs: UInt32) {
+        guard let connection else { return }
+        var frame = Data()
+        frame.reserveCapacity(16 + payload.count)
+        frame.append(contentsOf: [UInt8]("XZBR".utf8))
+        frame.append(type.rawValue)
+        frame.append(flags)
+        frame.append(contentsOf: [0, 0])  // reserved
+        func be32(_ v: UInt32) {
+            frame.append(UInt8((v >> 24) & 0xff))
+            frame.append(UInt8((v >> 16) & 0xff))
+            frame.append(UInt8((v >> 8) & 0xff))
+            frame.append(UInt8(v & 0xff))
+        }
+        be32(UInt32(payload.count))
+        be32(timestampMs)
+        frame.append(payload)
+        inFlightBytes += frame.count
+        let byteCount = frame.count
+        connection.send(content: frame, completion: .contentProcessed {
+            [weak self] error in
+            guard let self else { return }
+            // 回调在 q 上
+            self.inFlightBytes = max(0, self.inFlightBytes - byteCount)
+            if let error, !self.finished, type != .end {
+                self.failBroadcast(
+                    "推流连接中断（\(error.localizedDescription)）。"
+                    + "确认车机桥接还在运行、iPhone 还连着车机热点，再重新开始广播")
+            }
+        })
+    }
+}

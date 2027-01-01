@@ -75,11 +75,20 @@ struct CarApp: Identifiable, Equatable {
     var categoryText: String { isSystem ? "系统应用" : "第三方应用" }
 }
 
-/// 车机端镜像接收端（AirPlay/CarPlay），ADB 本身不能镜像 iPhone 画面
+/// 车机端镜像接收端（AirPlay/CarPlay），ADB 本身不能镜像 iPhone 画面。
+/// v1.5.7 起只做底部可选检测说明，不再提供拉起入口（整屏镜像走自研桥接）。
 struct MirrorReceiver: Identifiable, Equatable {
     var id: String { package }
     let name: String
     let package: String
+}
+
+/// ADB 命令页一次执行的结果：输出 + exit code + 是否超时，超时不假装成功
+struct ADBCommandResult {
+    let output: String
+    let exitCode: Int?
+    let timedOut: Bool
+    let duration: TimeInterval
 }
 
 enum CarLinkMode: String, CaseIterable, Identifiable {
@@ -345,7 +354,11 @@ final class CarModel: ObservableObject {
     @Published var mirrorReceivers: [MirrorReceiver] = []
     @Published var mirrorChecked = false
     @Published var mirrorChecking = false
-    @Published var launchedReceiverPackage = ""   // 已拉起的接收端包名，投屏页据此显示分步引导
+    // 自研桥接（com.zhi.bridge）：nil=还没检测，true/false=已装/未装
+    @Published var bridgeInstalled: Bool?
+    @Published var bridgeChecking = false
+    @Published var bridgeBusy = false
+    @Published var bridgeStatus = ""
     @Published var castHistory: [String] = []
 
     var connected: Bool { state.isConnected }
@@ -647,6 +660,15 @@ final class CarModel: ObservableObject {
                     UserDefaults.standard.set(ip, forKey: "carLastIP")
                     DispatchQueue.main.async { self.connectWarning = "" }
                     setState(.connected)
+                    // 把车机 IP 写进桥接共享配置，广播扩展启动时读它连 27183；
+                    // App Group 未生效时写不进去，扩展退回默认固定地址（界面明说）
+                    let bridge1080 = UserDefaults.standard
+                        .bool(forKey: "bridgeResolution1080")
+                    let shared = BridgeShared.writeConfig(
+                        .make(carIP: ip, resolution1080: bridge1080))
+                    log(shared
+                        ? "桥接共享配置已写入：\(ip):\(BridgeShared.bridgePort)"
+                        : "桥接共享配置写不进去（App Group 未生效），广播扩展将用默认 \(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort)")
                     setStatus("已连接车机 \(ip)（ADB 授权通过，握手策略 \(locked.isEmpty ? strategy.name : locked)\(pathTag)）")
                     // 连接成功先转正一次：此前 monkey/投屏可能已把屏幕翻成 180°
                     _ = await fixRotationInternal(reason: "连接成功", ensure: false)
@@ -1429,6 +1451,40 @@ final class CarModel: ObservableObject {
         return out
     }
 
+    /// ADB 命令页：用户手输命令走现有 shell 通道（串行队列，不与按键/安装并发）。
+    /// 未连接直接明说先连接，不自动连接、不假装执行；超时返回 timedOut 并带已收到尾部。
+    /// 命令包一层子 shell 再接 exit 标记，多行/管道/分号命令的退出码取最后一条。
+    func runUserShell(_ cmd: String,
+                      timeout: TimeInterval = 30) async throws -> ADBCommandResult {
+        let trimmed = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ADBError.message("先输入命令")
+        }
+        guard connected else {
+            throw ADBError.notConnected
+        }
+        let started = Date()
+        do {
+            let (out, exit) = try await enqueue { [weak self] () async throws -> (String, Int?) in
+                guard let self else { throw ADBError.disconnected("连接已断开") }
+                guard self.connected else { throw ADBError.notConnected }
+                return try await self.shellInternal(
+                    "(\(trimmed))", timeout: timeout, ensure: false)
+            }
+            return ADBCommandResult(
+                output: out, exitCode: exit, timedOut: false,
+                duration: Date().timeIntervalSince(started))
+        } catch let error as ADBError {
+            if case .timeout(let message) = error {
+                log("ADB 命令超时（\(Int(timeout)) 秒）：\(trimmed.prefix(90))")
+                return ADBCommandResult(
+                    output: message, exitCode: nil, timedOut: true,
+                    duration: Date().timeIntervalSince(started))
+            }
+            throw error
+        }
+    }
+
     // MARK: 设备信息
     func refreshInfo() {
         perform("读取车机信息") { [weak self] in
@@ -1489,7 +1545,8 @@ final class CarModel: ObservableObject {
                 self.batteryText = batt
             }
             log("车机信息：\(model) Android \(androidVersion) \(resolution)")
-            await detectMirrorInternal()
+            // v1.5.7：不再自动检测 OsnPlay 等旧接收端，改查自研桥接装没装
+            await checkBridgeInternal()
         } catch {
             setStatus("读取车机信息失败：\(error.localizedDescription)")
         }
@@ -2192,15 +2249,114 @@ final class CarModel: ObservableObject {
         }
     }
 
-    func launchReceiver(_ receiver: MirrorReceiver) {
-        perform("拉起镜像接收端") { [weak self] in
+    // MARK: 自研桥接镜像（com.zhi.bridge，TCP 27183 收 H.264）
+    /// 内置桥接 APK 是否已随 IPA 打包（工程资源 XiaozhiTV/Resources/xiaozhi-bridge.apk，
+    /// 构建脚本有文件才拷进包；没有时界面明说未内置，不做假按钮）
+    var bundledBridgeAPK: URL? {
+        Bundle.main.url(forResource: BridgeShared.bundledAPKName,
+                        withExtension: BridgeShared.bundledAPKExt)
+    }
+
+    func checkBridge() {
+        perform("检测桥接") { [weak self] in
             guard let self else { return }
-            try await self.launchPackageInternal(receiver.package,
-                                                 displayName: receiver.name)
-            await MainActor.run { self.launchedReceiverPackage = receiver.package }
-            let rot = await self.fixRotationInternal(reason: "拉起镜像接收端后")
-            self.setStatus("已把 \(receiver.name) 拉到车机前台（\(rot)）")
+            try await self.ensureConnected()
+            await self.checkBridgeInternal()
         }
+    }
+
+    private func checkBridgeInternal() async {
+        await MainActor.run { self.bridgeChecking = true }
+        defer { DispatchQueue.main.async { self.bridgeChecking = false } }
+        do {
+            let (out, _) = try await shellInternal(
+                "pm path \(BridgeShared.bridgePackage) 2>/dev/null; true",
+                timeout: 15, ensure: false)
+            let installed = out.contains("package:")
+            await MainActor.run {
+                self.bridgeInstalled = installed
+                if self.bridgeStatus.isEmpty {
+                    self.bridgeStatus = installed
+                        ? "车机已装小智桥接（\(BridgeShared.bridgePackage)）"
+                        : "车机还没装小智桥接（\(BridgeShared.bridgePackage)）"
+                }
+            }
+            log("桥接检测：\(installed ? "已装" : "未装")（\(BridgeShared.bridgePackage)）")
+        } catch {
+            await MainActor.run { self.bridgeInstalled = nil }
+            log("桥接检测失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 把当前车机 IP + 分辨率设置写进共享配置供广播扩展读，返回是否真写进去
+    @discardableResult
+    func writeBridgeSharedConfig() -> Bool {
+        let ip = CarModel.normalizeIPv4(carIP.isEmpty ? lastIP : carIP)
+            ?? BridgeShared.defaultCarIP
+        let is1080 = UserDefaults.standard.bool(forKey: "bridgeResolution1080")
+        let ok = BridgeShared.writeConfig(
+            .make(carIP: ip, resolution1080: is1080))
+        log(ok ? "桥接共享配置已写入：\(ip):\(BridgeShared.bridgePort)，\(is1080 ? "1080p" : "720p")"
+               : "桥接共享配置写不进去（App Group 未生效），广播扩展将用默认 \(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort) + 720p")
+        return ok
+    }
+
+    /// 一键安装内置桥接 APK 并拉起；APK 未内置时明说并给手动路径，不假装
+    func installBridge() {
+        guard let apk = bundledBridgeAPK else {
+            let message = "桥接 APK 未内置到这个 IPA（工程资源 XiaozhiTV/Resources/xiaozhi-bridge.apk 不存在）。"
+                + "手动安装：首页「安装 APK」选桥接 APK 文件装到车机，或把 APK 放进工程重新打包后再一键安装"
+            DispatchQueue.main.async { self.bridgeStatus = message }
+            setStatus(message)
+            return
+        }
+        perform("安装桥接") { [weak self] in
+            guard let self else { return }
+            try await self.ensureConnected()
+            await MainActor.run {
+                self.bridgeBusy = true
+                self.bridgeStatus = "正在把桥接 APK 推送到车机安装…"
+            }
+            defer { DispatchQueue.main.async { self.bridgeBusy = false } }
+            try await self.installAPKInternal(file: apk, displayName: "小智桥接")
+            await self.checkBridgeInternal()
+            guard self.bridgeInstalled == true else {
+                throw ADBError.message(
+                    "桥接 APK 装完但车机查不到 \(BridgeShared.bridgePackage)，看诊断日志")
+            }
+            try await self.launchBridgeInternal()
+        }
+    }
+
+    /// 打开车机桥接并写共享配置，之后用户在控制中心/投屏页开始广播
+    func launchBridge() {
+        perform("打开桥接") { [weak self] in
+            guard let self else { return }
+            try await self.ensureConnected()
+            await self.checkBridgeInternal()
+            guard self.bridgeInstalled == true else {
+                throw ADBError.message(
+                    "车机还没装小智桥接（\(BridgeShared.bridgePackage)），先点「一键安装桥接」")
+            }
+            await MainActor.run { self.bridgeBusy = true }
+            defer { DispatchQueue.main.async { self.bridgeBusy = false } }
+            try await self.launchBridgeInternal()
+        }
+    }
+
+    private func launchBridgeInternal() async throws {
+        let shared = writeBridgeSharedConfig()
+        try await launchPackageInternal(BridgeShared.bridgePackage,
+                                        displayName: "小智桥接")
+        let rot = await fixRotationInternal(reason: "打开桥接后")
+        let ip = CarModel.normalizeIPv4(carIP.isEmpty ? lastIP : carIP)
+            ?? BridgeShared.defaultCarIP
+        let target = shared ? "\(ip):\(BridgeShared.bridgePort)"
+            : "\(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort)（共享配置未生效，扩展用默认固定地址）"
+        let message = "小智桥接已在车机打开，等待 \(target) 连接；"
+            + "现在点下方「开始广播」或控制中心长按录屏选「小智多屏」开始整屏镜像（第一版无声）。\(rot)"
+        await MainActor.run { self.bridgeStatus = message }
+        setStatus(message)
     }
 
     // MARK: 车机画面预览（独立流，不堵按键命令队列）
@@ -2233,36 +2389,41 @@ final class CarModel: ObservableObject {
         perform("安装 APK") { [weak self] in
             guard let self else { return }
             try await self.ensureConnected()
-            await MainActor.run {
-                self.busy = true
-                self.installProgress = 0
-                self.installStatus = "准备推送 \(displayName)…"
-            }
-            defer { DispatchQueue.main.async { self.busy = false } }
-            let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size]
-                as? NSNumber)?.int64Value ?? 0
-            guard size > 0 else { throw ADBError.message("APK 文件读不到或为空") }
-            let remote = "/data/local/tmp/xiaozhi-\(Int(Date().timeIntervalSince1970)).apk"
-            self.log("推送 APK \(displayName) \(size) 字节 → \(remote)")
-            try await self.syncSend(file: file, remotePath: remote, total: size)
-            await MainActor.run {
-                self.installProgress = 1
-                self.installStatus = "推送完成，车机安装中…"
-            }
-            self.setStatus("APK 已推送到车机，安装中…")
-            let (out, exit) = try await self.shellInternal(
-                "pm install -r -d \(remote)", timeout: 240)
-            _ = try? await self.shellInternal("rm -f \(remote)", timeout: 15)
-            if out.contains("Success") {
-                await MainActor.run { self.installStatus = "安装成功：\(displayName)" }
-                self.setStatus("车机安装成功：\(displayName)")
-            } else {
-                let detail = out.isEmpty
-                    ? "车机无返回（exit=\(exit.map { String($0) } ?? "?")），OSN 可能过滤了 install 命令或限制侧载，看诊断日志"
-                    : out
-                await MainActor.run { self.installStatus = "安装失败：\(detail)" }
-                throw ADBError.message(detail)
-            }
+            try await self.installAPKInternal(file: file, displayName: displayName)
+        }
+    }
+
+    /// 推送 + pm install 本体，手动选文件安装与一键安装桥接共用（调用方负责串行队列）
+    private func installAPKInternal(file: URL, displayName: String) async throws {
+        await MainActor.run {
+            self.busy = true
+            self.installProgress = 0
+            self.installStatus = "准备推送 \(displayName)…"
+        }
+        defer { DispatchQueue.main.async { self.busy = false } }
+        let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size]
+            as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { throw ADBError.message("APK 文件读不到或为空") }
+        let remote = "/data/local/tmp/xiaozhi-\(Int(Date().timeIntervalSince1970)).apk"
+        log("推送 APK \(displayName) \(size) 字节 → \(remote)")
+        try await syncSend(file: file, remotePath: remote, total: size)
+        await MainActor.run {
+            self.installProgress = 1
+            self.installStatus = "推送完成，车机安装中…"
+        }
+        setStatus("APK 已推送到车机，安装中…")
+        let (out, exit) = try await shellInternal(
+            "pm install -r -d \(remote)", timeout: 240)
+        _ = try? await shellInternal("rm -f \(remote)", timeout: 15)
+        if out.contains("Success") {
+            await MainActor.run { self.installStatus = "安装成功：\(displayName)" }
+            setStatus("车机安装成功：\(displayName)")
+        } else {
+            let detail = out.isEmpty
+                ? "车机无返回（exit=\(exit.map { String($0) } ?? "?")），OSN 可能过滤了 install 命令或限制侧载，看诊断日志"
+                : out
+            await MainActor.run { self.installStatus = "安装失败：\(detail)" }
+            throw ADBError.message(detail)
         }
     }
 

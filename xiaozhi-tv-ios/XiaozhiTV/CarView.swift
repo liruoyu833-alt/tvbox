@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
+import ReplayKit
 
 // MARK: - 电视 / 车机模式切换（同一 IPA，记住上次模式）
 struct ModeSwitchBar: View {
@@ -57,10 +58,11 @@ struct CarRootView: View {
     @State private var tab = 0
     @State private var showScreenshot = false
     @State private var showInstall = false
+    @State private var showADB = false
 
     var body: some View {
         TabView(selection: $tab) {
-            CarHomePage(tab: $tab, showInstall: $showInstall)
+            CarHomePage(tab: $tab, showInstall: $showInstall, showADB: $showADB)
                 .tabItem { Label("首页", systemImage: "house.fill") }.tag(0)
             CarCastPage()
                 .tabItem { Label("投屏", systemImage: "play.rectangle.fill") }.tag(1)
@@ -68,12 +70,13 @@ struct CarRootView: View {
                 .tabItem { Label("遥控器", systemImage: "dot.radiowaves.left.and.right") }.tag(2)
             CarAppsPage()
                 .tabItem { Label("应用", systemImage: "square.grid.2x2.fill") }.tag(3)
-            CarMyPage()
+            CarMyPage(showADB: $showADB)
                 .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }.tag(4)
         }
         .tint(NT.spark)
         .sheet(isPresented: $showScreenshot) { CarScreenshotSheet() }
         .sheet(isPresented: $showInstall) { CarInstallSheet() }
+        .sheet(isPresented: $showADB) { CarADBCommandSheet() }
         .onChange(of: car.screenshotTick) { _, _ in showScreenshot = true }
     }
 }
@@ -314,6 +317,7 @@ struct CarHomePage: View {
     @Environment(\.colorScheme) var scheme
     @Binding var tab: Int
     @Binding var showInstall: Bool
+    @Binding var showADB: Bool
     @State private var confirmClean = false
 
     var body: some View {
@@ -343,8 +347,12 @@ struct CarHomePage: View {
                         }
                         FeatureButton(icon: "play.rectangle.fill", title: "视频投屏",
                                       colors: [.indigo, .blue]) { tab = 1 }
-                        FeatureButton(icon: "iphone.radiowaves.left.and.right", title: "镜像投屏",
+                        FeatureButton(icon: "iphone.radiowaves.left.and.right", title: "桥接镜像",
                                       colors: [.pink, .red]) { tab = 1 }
+                        FeatureButton(icon: "terminal.fill", title: "ADB 命令",
+                                      colors: [.gray, .black]) { showADB = true }
+                        FeatureButton(icon: "car.side", title: "车机预览",
+                                      colors: [.cyan, .blue]) { tab = 2 }
                         FeatureButton(icon: "moon.fill", title: "息屏",
                                       colors: [.indigo, .purple]) { car.key(223, "息屏") }
                         FeatureButton(icon: "sun.max.fill", title: "唤醒",
@@ -423,12 +431,17 @@ struct CarHomePage: View {
 }
 
 
-// MARK: - 车机投屏（视频链接 + 手机镜像）
+// MARK: - 车机投屏（桥接镜像 + 视频链接为主入口，旧接收端只做底部说明）
 struct CarCastPage: View {
     @EnvironmentObject var car: CarModel
     @Environment(\.colorScheme) var scheme
     @State private var link = ""
     @State private var mode: CarLinkMode = .auto
+    @AppStorage("bridgeResolution1080") private var bridge1080 = false
+    @State private var showBridgeLog = false
+    @State private var bridgeLog = ""
+    @State private var showLegacy = false
+    @State private var groupAvailable = BridgeShared.isGroupAvailable
 
     var body: some View {
         ZStack {
@@ -437,6 +450,8 @@ struct CarCastPage: View {
                 VStack(spacing: 14) {
                     CarHeader(title: "车机投屏")
                     if !car.connected { CarStateCard() }
+                    SectionLabel(text: "桥接镜像（整屏）")
+                    bridgeCard
                     SectionLabel(text: "视频链接投屏")
                     linkCard
                     SectionLabel(text: "播放控制")
@@ -445,78 +460,315 @@ struct CarCastPage: View {
                         SectionLabel(text: "投屏历史")
                         historyCard
                     }
-                    SectionLabel(text: "手机镜像（可选）")
-                    mirrorCard
+                    SectionLabel(text: "旧镜像接收端（可选）")
+                    legacyCard
                     CarStatusLine()
                 }
                 .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 120)
             }
         }
         .onAppear {
-            if car.connected, !car.mirrorChecked, !car.mirrorChecking {
-                car.detectMirrorReceivers()
+            groupAvailable = BridgeShared.isGroupAvailable
+            refreshBridgeLog()
+            if car.connected, car.bridgeInstalled == nil, !car.bridgeChecking {
+                car.checkBridge()
             }
         }
     }
 
-    private var mirrorCard: some View {
+    // MARK: 桥接镜像卡
+    private var bridgeCard: some View {
         NoctraCard {
             VStack(alignment: .leading, spacing: 12) {
-                if !car.connected {
-                    Text("先连接车机，连接后会自动检测车机有没有镜像接收端。")
-                        .font(.system(size: 15)).foregroundStyle(.secondary)
-                } else if car.mirrorChecking {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("正在检测车机镜像接收端…").font(.system(size: 15))
-                    }
-                } else if !car.mirrorReceivers.isEmpty {
-                    Text("车机已装镜像接收端，需要时可拉起到车机前台；日常投视频用上方链接投屏即可。")
-                        .font(.system(size: 15))
-                        .fixedSize(horizontal: false, vertical: true)
-                    ForEach(car.mirrorReceivers) { r in
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(r.name).font(.system(size: 16, weight: .semibold))
-                                Text(r.package).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 0)
-                            Button { car.launchReceiver(r) } label: {
-                                Text("拉起到车机")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 16).frame(height: 44)
-                                    .background(Color.blue, in: Capsule(style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(12)
-                        .background(NT.insetBG(scheme),
-                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-                } else if car.mirrorChecked {
-                    Text("车机没有镜像接收端，ADB 本身不能把 iPhone 画面镜像过去。")
-                        .font(.system(size: 15, weight: .semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("不影响上方视频链接投屏；这里只做检测，不会自动安装任何接收端。")
+                Text("iPhone 整屏镜像到车机，走自研桥接（车机「小智桥接」收画面），不用 CarPlay。第一版无声，只有画面。")
+                    .font(.system(size: 15))
+                    .fixedSize(horizontal: false, vertical: true)
+                bridgeStateRow
+                if !car.bridgeStatus.isEmpty {
+                    Text(car.bridgeStatus)
                         .font(.footnote).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button { car.detectMirrorReceivers() } label: {
-                        Text("重新检测")
-                            .font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
-                            .padding(.horizontal, 18).frame(height: 46)
-                            .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
+                }
+                if car.busy, !car.installStatus.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ProgressView(value: car.installProgress).tint(NT.spark)
+                        Text(car.installStatus).font(.system(size: 14))
                     }
-                    .buttonStyle(.plain)
-                } else {
-                    Button { car.detectMirrorReceivers() } label: {
-                        Label("检测镜像接收端", systemImage: "iphone.radiowaves.left.and.right")
-                            .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-                            .padding(.horizontal, 18).frame(height: 46)
-                            .background(Color.blue, in: Capsule(style: .continuous))
+                }
+                resolutionPicker
+                if !groupAvailable {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("共享配置未生效（自签可能剥离了 App Group）：广播扩展读不到这里的车机 IP 和分辨率，将用默认固定地址 \(BridgeShared.defaultCarIP):\(BridgeShared.bridgePort) + 720p。手机连车机热点时就是这个地址，可正常投；扩展日志也读不到，连接失败会以系统广播错误弹窗明说。")
+                            .font(.footnote)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .background(NT.insetBG(scheme),
+                                in: RoundedRectangle(cornerRadius: 16,
+                                                     style: .continuous))
+                }
+                bridgeButtons
+                broadcastPickerRow
+                Text("步骤：① 连接车机 → ② 打开车机桥接（车机显示等待连接）→ ③ 点上方「开始广播」，在系统弹窗选「小智多屏」开始；或控制中心长按录屏按钮选「小智多屏」。停止：控制中心点录屏停止。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                bridgeLogSection
+            }
+            .padding(18)
+        }
+    }
+
+    private var bridgeStateRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: bridgeStateIcon)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(bridgeStateColor)
+            Text(bridgeStateText)
+                .font(.system(size: 15, weight: .medium))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if car.bridgeChecking || car.bridgeBusy {
+                ProgressView()
+            }
+        }
+        .padding(12)
+        .background(NT.insetBG(scheme),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+    private var bridgeStateIcon: String {
+        if !car.connected { return "car.fill" }
+        switch car.bridgeInstalled {
+        case .some(true): return "checkmark.circle.fill"
+        case .some(false): return "arrow.down.circle.fill"
+        case .none: return "questionmark.circle.fill"
+        }
+    }
+    private var bridgeStateColor: Color {
+        if !car.connected { return .gray }
+        switch car.bridgeInstalled {
+        case .some(true): return .green
+        case .some(false): return .orange
+        case .none: return .secondary
+        }
+    }
+    private var bridgeStateText: String {
+        if !car.connected { return "先连接车机，连接后自动检测桥接装没装" }
+        if car.bridgeChecking { return "正在检测车机桥接…" }
+        switch car.bridgeInstalled {
+        case .some(true):
+            return "车机已装小智桥接（\(BridgeShared.bridgePackage)）"
+        case .some(false):
+            return car.bundledBridgeAPK != nil
+                ? "车机还没装小智桥接，点「一键安装桥接」"
+                : "车机还没装小智桥接，且桥接 APK 未内置到这个 IPA"
+        case .none:
+            return "还没检测桥接，点「检测桥接」"
+        }
+    }
+
+    private var resolutionPicker: some View {
+        HStack(spacing: 0) {
+            resolutionBtn(false, "720p（推荐）")
+            resolutionBtn(true, "1080p")
+        }
+        .padding(4)
+        .glass(in: Capsule(style: .continuous), scheme: scheme)
+    }
+    private func resolutionBtn(_ is1080: Bool, _ title: String) -> some View {
+        Button {
+            bridge1080 = is1080
+            car.writeBridgeSharedConfig()
+            groupAvailable = BridgeShared.isGroupAvailable
+        } label: {
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(bridge1080 == is1080
+                                 ? Color.primary : Color.secondary)
+                .frame(maxWidth: .infinity).frame(height: 38)
+                .background(bridge1080 == is1080 ? NT.chipBG(scheme) : Color.clear,
+                            in: Capsule(style: .continuous))
+                .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var bridgeButtons: some View {
+        if car.bridgeInstalled == true {
+            Button { car.launchBridge() } label: {
+                Label("打开车机桥接并准备投屏",
+                      systemImage: "iphone.radiowaves.left.and.right")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity).frame(height: 52)
+                    .background(Color.blue, in: Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(car.bridgeBusy || !car.connected)
+        } else if car.bundledBridgeAPK != nil {
+            Button { car.installBridge() } label: {
+                Label("一键安装桥接并打开",
+                      systemImage: "tray.and.arrow.down.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity).frame(height: 52)
+                    .background(Color.blue, in: Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(car.bridgeBusy || car.busy || !car.connected)
+        } else {
+            // APK 未内置：明说 + 手动路径，不做假按钮
+            VStack(alignment: .leading, spacing: 6) {
+                Label("桥接 APK 未内置", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.orange)
+                Text("这个 IPA 里没有桥接 APK（工程资源 XiaozhiTV/Resources/xiaozhi-bridge.apk），一键安装用不了。手动安装：回首页「安装 APK」选桥接 APK 文件装到车机，装好后回这里点「检测桥接」。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .background(NT.insetBG(scheme),
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        HStack(spacing: 10) {
+            Button { car.checkBridge() } label: {
+                Text(car.bridgeChecking ? "检测中…" : "检测桥接")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity).frame(height: 46)
+                    .background(NT.chipBG(scheme),
+                                in: Capsule(style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(car.bridgeChecking || !car.connected)
+            if car.bridgeInstalled == true, car.bundledBridgeAPK != nil {
+                Button { car.installBridge() } label: {
+                    Text("重装/更新桥接")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity).frame(height: 46)
+                        .background(NT.chipBG(scheme),
+                                    in: Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(car.bridgeBusy || car.busy || !car.connected)
+            }
+        }
+    }
+
+    /// 系统广播选择器：点按弹出系统弹窗选「小智多屏」开始整屏广播。
+    /// 扩展没被系统识别时弹窗里不会有「小智多屏」，文案明说改走控制中心确认。
+    private var broadcastPickerRow: some View {
+        ZStack {
+            BroadcastPickerView()
+                .frame(maxWidth: .infinity).frame(height: 52)
+                .background(NT.chipBG(scheme),
+                            in: Capsule(style: .continuous))
+            Label("开始广播（选「小智多屏」）",
+                  systemImage: "record.circle.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.primary)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var bridgeLogSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup(isExpanded: $showBridgeLog) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ScrollView {
+                        Text(bridgeLog.isEmpty
+                             ? (groupAvailable
+                                ? "暂无扩展日志（开始广播后这里能看到连接/推流记录）"
+                                : "共享配置未生效，扩展日志读不到；连接失败看系统广播错误弹窗")
+                             : bridgeLog)
+                            .font(.system(size: 11, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(height: 160)
+                    HStack(spacing: 10) {
+                        Button("刷新日志") { refreshBridgeLog() }
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity).frame(height: 40)
+                            .background(NT.chipBG(scheme),
+                                        in: Capsule(style: .continuous))
+                        Button("清空日志") {
+                            BridgeShared.clearLog()
+                            refreshBridgeLog()
+                        }
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity).frame(height: 40)
+                        .background(NT.chipBG(scheme),
+                                    in: Capsule(style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
+                .padding(.top, 8)
+            } label: {
+                Text("广播扩展日志")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+            }
+            .onChange(of: showBridgeLog) { _, expanded in
+                if expanded { refreshBridgeLog() }
+            }
+        }
+    }
+    private func refreshBridgeLog() {
+        groupAvailable = BridgeShared.isGroupAvailable
+        bridgeLog = BridgeShared.readLog() ?? ""
+    }
+
+    // MARK: 旧接收端（底部可选说明，不拉起）
+    private var legacyCard: some View {
+        NoctraCard {
+            DisclosureGroup(isExpanded: $showLegacy) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("OsnPlay / DiPlay 等 CarPlay 接收端不再作为镜像入口，这里只检测车机装没装，不拉起、不自动安装。整屏镜像用上方桥接。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if car.mirrorChecking {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在检测…").font(.system(size: 14))
+                        }
+                    } else if car.mirrorChecked {
+                        if car.mirrorReceivers.isEmpty {
+                            Text("车机没装已知旧接收端。")
+                                .font(.system(size: 14))
+                        } else {
+                            ForEach(car.mirrorReceivers) { r in
+                                HStack {
+                                    Text(r.name).font(.system(size: 14))
+                                    Spacer(minLength: 0)
+                                    Text(r.package)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    Button { car.detectMirrorReceivers() } label: {
+                        Text("检测旧接收端")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 18).frame(height: 42)
+                            .background(NT.chipBG(scheme),
+                                        in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(car.mirrorChecking || !car.connected)
+                }
+                .padding(.top, 8)
+            } label: {
+                Text("OsnPlay 等旧接收端说明")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
             }
             .padding(18)
         }
@@ -633,6 +885,29 @@ struct CarCastPage: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
         }
+    }
+}
+
+/// 系统广播选择器（ReplayKit）：预选本 App 的广播扩展
+struct BroadcastPickerView: UIViewRepresentable {
+    func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
+        let picker = RPSystemBroadcastPickerView(
+            frame: CGRect(x: 0, y: 0, width: 60, height: 52))
+        picker.preferredExtension = BridgeShared.extensionBundleID
+        picker.showsMicrophoneButton = false
+        picker.tintColor = .clear
+        // 系统按钮图标藏到透明，整块区域可点，文案由上层 Label 显示
+        for sub in picker.subviews {
+            if let button = sub as? UIButton {
+                button.setImage(nil, for: .normal)
+                button.tintColor = .clear
+            }
+        }
+        return picker
+    }
+    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {
+        uiView.preferredExtension = BridgeShared.extensionBundleID
+        uiView.tintColor = .clear
     }
 }
 
@@ -1210,6 +1485,7 @@ struct CarMyPage: View {
     @EnvironmentObject var car: CarModel
     @Environment(\.colorScheme) var scheme
     @AppStorage("bgPreset") private var presetRaw = BgPreset.black.rawValue
+    @Binding var showADB: Bool
     @State private var showDiag = false
 
     var body: some View {
@@ -1222,6 +1498,30 @@ struct CarMyPage: View {
                     SectionLabel(text: "连接车机")
                     CarConnectCard()
                     CarStatusLine()
+                    SectionLabel(text: "工具")
+                    Button { showADB = true } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "terminal.fill")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("ADB 命令")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                Text("在车机 shell 里执行命令，看输出和退出码")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right")
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(18)
+                        .contentShape(RoundedRectangle(cornerRadius: 28,
+                                                       style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .glass(in: RoundedRectangle(cornerRadius: 28, style: .continuous),
+                           scheme: scheme)
                     SectionLabel(text: "背景")
                     backgroundPicker
                     SectionLabel(text: "车机信息")
