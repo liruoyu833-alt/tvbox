@@ -65,8 +65,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
             if self.inFlightBytes > 2 * 1024 * 1024 { return } // 背压丢音频保画面
             if !self.audioConfigSent || self.audioFrameCount % 250 == 0 {
                 self.audioConfigSent = true
+                // type5 payload = ASC(2字节) + 输入格式描述 UTF8（桥接 HUD 显示）
+                var payload = self.audioEncoder.configASC
+                payload.append(Data(self.audioEncoder.formatDesc.utf8))
                 self.sendFrame(type: .audioConfig, flags: 0,
-                               payload: self.audioEncoder.configASC,
+                               payload: payload,
                                timestampMs: self.elapsedMs())
             }
             self.sendFrame(type: .audio, flags: 0, payload: data,
@@ -553,6 +556,7 @@ final class AACEncoder {
     private var chunk = Data()          // 当前喂给 converter 的一块（回调期间保活）
     private var chunkOffset = 0
     private(set) var configASC = Data([0x12, 0x10]) // LC / 48kHz(index4) / 立体声
+    private(set) var formatDesc = "输入格式未知"
     var onFrame: ((Data) -> Void)?
     var onLog: ((String) -> Void)?
 
@@ -600,6 +604,16 @@ final class AACEncoder {
         guard asbd.mFormatID == kAudioFormatLinearPCM, asbd.mSampleRate > 0 else {
             onLog?("音频样本格式不支持（formatID=\(asbd.mFormatID)），声音跳过")
             return
+        }
+        // 记录实际 ASBD（ReplayKit audioApp 实测为大端 Int16，字节序必须按 flag 判断）
+        let endian = asbd.mFormatFlags & kAudioFormatFlagIsBigEndian != 0 ? "大端" : "小端"
+        let kind = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 ? "Float" : "Int"
+        let inter = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0 ? "分声道" : "交织"
+        let desc = "输入 \(Int(asbd.mSampleRate))Hz \(asbd.mChannelsPerFrame)声道 "
+            + "\(kind)\(asbd.mBitsPerChannel) \(endian) \(inter) flags=0x\(String(asbd.mFormatFlags, radix: 16))"
+        if desc != formatDesc {
+            formatDesc = desc
+            onLog?("音频样本格式：\(desc)")
         }
         guard ensureConverter(rate: asbd.mSampleRate) else { return }
         guard let stereo = Self.toStereoInt16(sampleBuffer, asbd: asbd) else { return }
@@ -701,19 +715,34 @@ final class AACEncoder {
             ablPtr.assumingMemoryBound(to: AudioBufferList.self))
         let channels = max(1, Int(asbd.mChannelsPerFrame))
         let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        // 关键：ReplayKit audioApp 是大端样本（flags 0xe），按小端读全是噪音。
+        // 必须按 ASBD 的 IsBigEndian flag 动态换字节序，不能假设原生序。
+        let bigEndian = asbd.mFormatFlags & kAudioFormatFlagIsBigEndian != 0
         let bits = Int(asbd.mBitsPerChannel)
         func sample(_ buf: AudioBuffer, _ index: Int) -> Int16 {
             guard let data = buf.mData else { return 0 }
             if isFloat, bits == 32 {
-                let v = data.assumingMemoryBound(to: Float.self)[index]
+                var bits32 = data.assumingMemoryBound(to: UInt32.self)[index]
+                if bigEndian { bits32 = bits32.byteSwapped }
+                let v = Float(bitPattern: bits32)
                 return Int16(max(-1, min(1, v)) * 32767)
             }
             if bits == 16 {
-                return data.assumingMemoryBound(to: Int16.self)[index]
+                let raw = data.assumingMemoryBound(to: UInt16.self)[index]
+                return Int16(bitPattern: bigEndian ? raw.byteSwapped : raw)
             }
             if bits == 32 {
-                let v = data.assumingMemoryBound(to: Int32.self)[index]
-                return Int16(v >> 16)
+                var raw = data.assumingMemoryBound(to: UInt32.self)[index]
+                if bigEndian { raw = raw.byteSwapped }
+                return Int16(Int32(bitPattern: raw) >> 16)
+            }
+            if bits == 24 {
+                let p = data.assumingMemoryBound(to: UInt8.self)
+                let o = index * 3
+                let v: Int32 = bigEndian
+                    ? (Int32(p[o]) << 16) | (Int32(p[o + 1]) << 8) | Int32(p[o + 2])
+                    : (Int32(p[o + 2]) << 16) | (Int32(p[o + 1]) << 8) | Int32(p[o])
+                return Int16((v << 8) >> 16)
             }
             return 0
         }
