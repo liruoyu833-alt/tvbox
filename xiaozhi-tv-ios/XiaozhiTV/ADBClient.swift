@@ -68,6 +68,11 @@ struct CarApp: Identifiable, Equatable {
     var id: String { package }
     let package: String
     let isSystem: Bool
+    var name: String = ""          // 真实 label / 缓存名 / 内置对照名，空则显示包名
+    var nameIsBuiltin: Bool = false // true = 内置对照表兜底，不是车机读回的真实名
+    var apkPath: String = ""
+    var displayName: String { name.isEmpty ? package : name }
+    var categoryText: String { isSystem ? "系统应用" : "第三方应用" }
 }
 
 /// 车机端镜像接收端（AirPlay/CarPlay），ADB 本身不能镜像 iPhone 画面
@@ -328,6 +333,7 @@ final class CarModel: ObservableObject {
     @Published var screenH = 1080
     @Published var apps: [CarApp] = []
     @Published var appsLoading = false
+    @Published var appsNameStatus = ""   // 应用名异步补齐进度，空 = 没在补
     @Published var busy = false
     @Published var installProgress: Double = 0
     @Published var installStatus = ""
@@ -615,6 +621,8 @@ final class CarModel: ObservableObject {
                 DispatchQueue.main.async { self.connectWarning = "" }
                 setState(.connected)
                 setStatus("已连接车机 \(ip)（ADB 授权通过，握手策略 \(locked.isEmpty ? strategy.name : locked)\(pathTag)）")
+                // 连接成功先转正一次：此前 monkey/投屏可能已把屏幕翻成 180°
+                _ = await fixRotationInternal(reason: "连接成功", ensure: false)
                 return
             } catch let failure as HandshakeAttemptFailure {
                 results.append(failure.shortSummary)
@@ -1291,8 +1299,9 @@ final class CarModel: ObservableObject {
 
     /// shell 命令，返回 (输出, 退出码)
     @discardableResult
-    private func shellInternal(_ cmd: String, timeout: TimeInterval = 20) async throws -> (String, Int?) {
-        try await ensureConnected()
+    private func shellInternal(_ cmd: String, timeout: TimeInterval = 20,
+                               ensure: Bool = true) async throws -> (String, Int?) {
+        if ensure { try await ensureConnected() }
         let s = try await openStream(service: "shell:\(cmd); echo __XZ_EXIT__:$?")
         let data = try await collectStream(s, timeout: timeout)
         var text = (String(data: data, encoding: .utf8) ?? "")
@@ -1553,56 +1562,334 @@ final class CarModel: ObservableObject {
         }
     }
 
+    // MARK: 屏幕转正（投屏/monkey 会触发 180° 翻转，群聊实测 user_rotation 0 可调回）
+    /// 手动救屏按钮
+    func fixScreenRotation() {
+        perform("屏幕转正") { [weak self] in
+            guard let self else { return }
+            let result = await self.fixRotationInternal(reason: "手动点屏幕转正")
+            self.setStatus(result)
+        }
+    }
+
+    /// 执行 settings put system user_rotation 0 并读回；读回非 0 补一次。
+    /// 只动 user_rotation，不改 accelerometer_rotation 等其他设置。
+    @discardableResult
+    private func fixRotationInternal(reason: String, ensure: Bool = true) async -> String {
+        do {
+            let script = "settings put system user_rotation 0; " +
+                "echo ROT=$(settings get system user_rotation)"
+            var (out, exit) = try await shellInternal(script, timeout: 10, ensure: ensure)
+            var value = Self.rotationValue(from: out)
+            log("屏幕转正（\(reason)）：put exit=\(exit.map { String($0) } ?? "?")，读回 user_rotation=\(value ?? "无")")
+            if value != "0" {
+                log("屏幕转正（\(reason)）：读回非 0，补执行一次")
+                (out, exit) = try await shellInternal(script, timeout: 10, ensure: ensure)
+                value = Self.rotationValue(from: out)
+                log("屏幕转正（\(reason)）补执行后读回 user_rotation=\(value ?? "无")")
+            }
+            if value == "0" {
+                return "屏幕已转正（user_rotation=0，\(reason)）"
+            }
+            return "屏幕转正未确认：读回 user_rotation=\(value ?? "无")（\(reason)），看车机屏幕，没正再点「屏幕转正」"
+        } catch {
+            log("屏幕转正（\(reason)）失败：\(error.localizedDescription)")
+            return "屏幕转正失败（\(reason)）：\(error.localizedDescription)"
+        }
+    }
+    private static func rotationValue(from out: String) -> String? {
+        for line in out.split(separator: "\n") where line.hasPrefix("ROT=") {
+            let v = line.dropFirst(4).trimmingCharacters(in: .whitespaces)
+            return v.isEmpty ? nil : v
+        }
+        return nil
+    }
+
+    // MARK: 启动应用（禁用 monkey：OSN 上带 monkey 的命令会触发屏幕 180° 翻转）
+    /// 解析 launcher component 后 am start -n 启动；解析不到明说，不 fallback 到 monkey。
+    private func launchPackageInternal(_ package: String, displayName: String) async throws {
+        guard package.allSatisfy({ $0.isLetter || $0.isNumber || "._".contains($0) }) else {
+            throw ADBError.message("包名不合法：\(package)")
+        }
+        var component: String?
+        // 路线一：cmd package resolve-activity --brief
+        if let (out, _) = try? await shellInternal(
+            "cmd package resolve-activity --brief -a android.intent.action.MAIN " +
+            "-c android.intent.category.LAUNCHER \(package)", timeout: 15) {
+            component = Self.parseComponent(from: out, package: package)
+            log("resolve-activity \(package) → \(component ?? "未解析到")")
+        }
+        // 路线二：query-activities
+        if component == nil,
+           let (out, _) = try? await shellInternal(
+            "cmd package query-activities --brief -a android.intent.action.MAIN " +
+            "-c android.intent.category.LAUNCHER \(package)", timeout: 15) {
+            component = Self.parseComponent(from: out, package: package)
+            log("query-activities \(package) → \(component ?? "未解析到")")
+        }
+        guard let comp = component else {
+            throw ADBError.message(
+                "没解析到 \(displayName)（\(package)）的启动界面，车机上手动点开它；" +
+                "为避免屏幕翻转已禁用 monkey 启动，看诊断日志")
+        }
+        let (out, exit) = try await shellInternal("am start -n \(comp)", timeout: 15)
+        log("am start -n \(comp) exit=\(exit.map { String($0) } ?? "?") 返回：\(out.prefix(200))")
+        if out.contains("Error") || out.contains("Exception") || (exit ?? 0) != 0 {
+            throw ADBError.message(out.isEmpty
+                ? "车机拒绝启动 \(displayName)（exit=\(exit ?? -1)）" : out)
+        }
+    }
+    /// 从 resolve/query 输出里挑 "包名/Activity" 一行并校验字符集防注入
+    private static func parseComponent(from out: String, package: String) -> String? {
+        for raw in out.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix(package + "/") else { continue }
+            let comp = line.split(separator: " ").first.map { String($0) } ?? line
+            let ok = comp.allSatisfy {
+                $0.isLetter || $0.isNumber || "._$/".contains($0)
+            }
+            if ok, comp.count > package.count + 1 { return comp }
+        }
+        return nil
+    }
+
     // MARK: 应用管理
+    /// 常见包名内置对照名（兜底，界面标注「内置对照名」，不是车机读回的真实名）
+    static let knownAppNames: [String: String] = [
+        "com.android.settings": "设置",
+        "com.autonavi.amapauto": "高德地图车机版",
+        "com.apple.android.music": "Apple Music",
+        "com.sinvee.babybus.story": "OsnPlay",
+        "com.shihab.osnplay": "OsnPlay",
+        "com.shilapi.xcertplay": "DiPlay",
+        "com.shihab.diplay": "DiPlay",
+        "com.kugou.android.auto": "LynkCo-Link",
+        "run.jianyun.coplay": "CoPlay",
+        "com.tcl.browser": "浏览器",
+        "bin.mt.plus.canary": "MT管理器",
+        "com.android.chrome": "Chrome",
+        "com.android.vending": "Google Play",
+        "com.google.android.gms": "Google 服务",
+        "com.android.systemui": "系统界面",
+        "com.android.packageinstaller": "软件包安装程序",
+        "com.android.providers.downloads": "下载管理",
+        "com.android.bluetooth": "蓝牙",
+        "com.android.camera2": "相机",
+        "com.android.gallery3d": "图库",
+        "com.android.music": "音乐",
+        "com.android.deskclock": "时钟",
+        "com.android.calculator2": "计算器",
+        "com.android.calendar": "日历",
+        "com.android.contacts": "联系人",
+        "com.android.dialer": "电话",
+        "com.android.mms": "短信",
+        "com.android.email": "邮件",
+        "com.android.shell": "Shell",
+        "com.android.webview": "Android System WebView",
+        "com.google.android.webview": "Android System WebView",
+        "com.android.inputmethod.latin": "输入法",
+        "com.sohu.inputmethod.sogou": "搜狗输入法",
+        "com.baidu.input": "百度输入法",
+        "com.iflytek.inputmethod": "讯飞输入法",
+        "com.tencent.mm": "微信",
+        "com.tencent.mobileqq": "QQ",
+        "com.netease.cloudmusic": "网易云音乐",
+        "com.tencent.qqmusic": "QQ音乐",
+        "com.kugou.android": "酷狗音乐",
+        "com.baidu.BaiduMap": "百度地图",
+        "com.autonavi.minimap": "高德地图",
+        "com.tencent.map": "腾讯地图",
+        "tv.danmaku.bili": "哔哩哔哩",
+        "com.qiyi.video": "爱奇艺",
+        "com.tencent.qqlive": "腾讯视频",
+        "com.youku.phone": "优酷",
+        "com.ss.android.ugc.aweme": "抖音",
+        "com.smile.gifmaker": "快手",
+        "com.xingin.xhs": "小红书"
+    ]
+
     func loadApps() {
         perform("读取应用列表") { [weak self] in
             guard let self else { return }
             await MainActor.run { self.appsLoading = true }
             defer { DispatchQueue.main.async { self.appsLoading = false } }
-            let out = try await self.shellOK("pm list packages -f", timeout: 30)
-            var list: [CarApp] = []
+            // 分类以 pm -3（第三方）/ -s（系统）为准，不再按路径猜
+            let script = "echo __THIRD__; pm list packages -3; " +
+                "echo __SYSTEM__; pm list packages -s; " +
+                "echo __PATHS__; pm list packages -f"
+            let out = try await self.shellOK(script, timeout: 40)
+            var third = Set<String>(), system = Set<String>()
+            var paths: [String: String] = [:]
+            var section = ""
             for line in out.split(separator: "\n") {
-                // package:/data/app/xxx/base.apk=com.example
-                guard line.hasPrefix("package:") else { continue }
-                let body = line.dropFirst("package:".count)
-                guard let eq = body.lastIndex(of: "=") else { continue }
-                let path = String(body[..<eq])
-                let pkg = String(body[body.index(after: eq)...])
-                    .trimmingCharacters(in: .whitespaces)
-                guard !pkg.isEmpty else { continue }
-                let isSystem = path.hasPrefix("/system") || path.hasPrefix("/vendor")
-                    || path.hasPrefix("/product") || path.hasPrefix("/apex")
-                    || path.hasPrefix("/oem") || path.hasPrefix("/odm")
-                list.append(CarApp(package: pkg, isSystem: isSystem))
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t == "__THIRD__" || t == "__SYSTEM__" || t == "__PATHS__" {
+                    section = t; continue
+                }
+                guard t.hasPrefix("package:") else { continue }
+                let body = String(t.dropFirst("package:".count))
+                if section == "__PATHS__" {
+                    // package:/data/app/xxx/base.apk=com.example
+                    guard let eq = body.lastIndex(of: "=") else { continue }
+                    let path = String(body[..<eq])
+                    let pkg = String(body[body.index(after: eq)...])
+                        .trimmingCharacters(in: .whitespaces)
+                    if !pkg.isEmpty { paths[pkg] = path }
+                } else if section == "__THIRD__" {
+                    third.insert(body)
+                } else if section == "__SYSTEM__" {
+                    system.insert(body)
+                }
             }
-            list.sort {
-                if $0.isSystem != $1.isSystem { return !$0.isSystem }
-                return $0.package < $1.package
+            let cache = UserDefaults.standard
+                .dictionary(forKey: "carAppNames") as? [String: String] ?? [:]
+            var list: [CarApp] = []
+            for pkg in Set(paths.keys).union(third).union(system) {
+                let path = paths[pkg] ?? ""
+                let isSystem: Bool
+                if system.contains(pkg) { isSystem = true }
+                else if third.contains(pkg) { isSystem = false }
+                else {
+                    isSystem = path.hasPrefix("/system") || path.hasPrefix("/vendor")
+                        || path.hasPrefix("/product") || path.hasPrefix("/apex")
+                        || path.hasPrefix("/oem") || path.hasPrefix("/odm")
+                }
+                var app = CarApp(package: pkg, isSystem: isSystem, apkPath: path)
+                if let cached = cache[pkg], !cached.isEmpty {
+                    app.name = cached
+                } else if let known = Self.knownAppNames[pkg] {
+                    app.name = known
+                    app.nameIsBuiltin = true
+                }
+                list.append(app)
             }
-            await MainActor.run { self.apps = list }
-            self.setStatus("读到 \(list.count) 个车机应用（第三方 \(list.filter { !$0.isSystem }.count) 个）")
+            Self.sortApps(&list)
+            let snapshot = list
+            await MainActor.run { self.apps = snapshot }
+            self.setStatus("读到 \(list.count) 个车机应用（第三方 \(list.filter { !$0.isSystem }.count) 个），应用名后台补齐中")
+            self.log("应用列表：共 \(list.count)，第三方 \(third.count)，系统 \(system.count)")
+            // 名字异步补，不堵列表、不占操作队列
+            Task { [weak self] in await self?.enrichAppNames(snapshot) }
+        }
+    }
+    private static func sortApps(_ list: inout [CarApp]) {
+        list.sort {
+            if $0.isSystem != $1.isSystem { return !$0.isSystem }
+            return $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+        }
+    }
+
+    /// 异步补真实应用名：dumpsys label → 拉 base.apk 解析 manifest label/resources.arsc。
+    /// 只补第三方且还没真实名的；结果缓存，下次秒显。失败逐条记诊断，不卡列表。
+    private func enrichAppNames(_ snapshot: [CarApp]) async {
+        let targets = snapshot.filter { !$0.isSystem && ($0.name.isEmpty || $0.nameIsBuiltin) }
+        guard !targets.isEmpty else {
+            await MainActor.run { self.appsNameStatus = "" }
+            return
+        }
+        var cache = UserDefaults.standard
+            .dictionary(forKey: "carAppNames") as? [String: String] ?? [:]
+        var done = 0, got = 0
+        for app in targets {
+            done += 1
+            await MainActor.run {
+                self.appsNameStatus = "正在读取应用名 \(done)/\(targets.count)（\(app.package)）"
+            }
+            var label: String?
+            // (a) dumpsys / cmd package 里能直接拿到的 label
+            if let (out, _) = try? await shellInternal(
+                "dumpsys package \(app.package) | grep -i -m3 'label'", timeout: 15) {
+                label = Self.parseDumpsysLabel(out)
+            }
+            // (b) 拉 base.apk 在 iOS 端解析
+            if label == nil, !app.apkPath.isEmpty {
+                label = await labelFromAPK(app)
+            }
+            guard let name = label, !name.isEmpty, name != app.package else {
+                log("应用名未读到：\(app.package)（保留\(app.nameIsBuiltin ? "内置对照名" : "包名")）")
+                continue
+            }
+            got += 1
+            cache[app.package] = name
+            UserDefaults.standard.set(cache, forKey: "carAppNames")
+            await MainActor.run {
+                if let i = self.apps.firstIndex(where: { $0.package == app.package }) {
+                    self.apps[i].name = name
+                    self.apps[i].nameIsBuiltin = false
+                    Self.sortApps(&self.apps)
+                }
+            }
+            log("应用名：\(app.package) = \(name)")
+        }
+        await MainActor.run { self.appsNameStatus = "" }
+        log("应用名补齐完成：试了 \(targets.count) 个第三方应用，读到真实名 \(got) 个")
+        if got > 0 {
+            setStatus("应用名已补齐 \(got) 个（已缓存，下次秒显）")
+        }
+    }
+    private static func parseDumpsysLabel(_ out: String) -> String? {
+        for line in out.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard let eq = t.firstIndex(of: "=") else { continue }
+            let key = t[..<eq].lowercased()
+            guard key.contains("label") else { continue }
+            let v = t[t.index(after: eq)...]
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+            if !v.isEmpty, !v.hasPrefix("res/"), !v.hasPrefix("0x"),
+               v.lowercased() != "null" {
+                return v
+            }
+        }
+        return nil
+    }
+    /// 拉取 base.apk（限 30MB）解析 label；过大/失败明说记诊断
+    private func labelFromAPK(_ app: CarApp) async -> String? {
+        do {
+            let (sizeOut, _) = try await shellInternal(
+                "stat -c %s '\(app.apkPath)' 2>/dev/null || wc -c < '\(app.apkPath)'",
+                timeout: 15)
+            let size = Int(sizeOut.split(whereSeparator: { !$0.isNumber }).first ?? "") ?? 0
+            if size > 30 * 1024 * 1024 {
+                log("应用名跳过拉包：\(app.package) APK \(size / 1024 / 1024)MB 过大")
+                return nil
+            }
+            let data = try await execInternal("cat '\(app.apkPath)'", timeout: 120)
+            guard data.count > 4, data.prefix(2) == Data([0x50, 0x4b]) else {
+                log("应用名拉包失败：\(app.package) 返回 \(data.count) 字节非 APK")
+                return nil
+            }
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("xz-label-\(app.package).apk")
+            try data.write(to: tmp)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let info = try APKParser.parse(file: tmp)
+            if let label = info.label, !label.isEmpty { return label }
+            log("应用名解析无 label：\(app.package)")
+            return nil
+        } catch {
+            log("应用名拉包/解析失败 \(app.package)：\(error.localizedDescription)")
+            return nil
         }
     }
 
     func openApp(_ app: CarApp) {
         perform("打开应用") { [weak self] in
             guard let self else { return }
-            let out = try await self.shellInternal(
-                "monkey -p \(app.package) -c android.intent.category.LAUNCHER 1",
-                timeout: 20).0
-            if out.contains("Events injected: 1") || out.contains("events injected") {
-                self.setStatus("已在车机打开 \(app.package)")
-            } else {
-                throw ADBError.message(out.isEmpty
-                    ? "车机没返回打开结果，可能没有可启动界面" : out)
-            }
+            try await self.launchPackageInternal(app.package, displayName: app.displayName)
+            let rot = await self.fixRotationInternal(reason: "打开应用后")
+            self.setStatus("已在车机打开 \(app.displayName)；\(rot)")
         }
     }
     func forceStop(_ app: CarApp) {
         perform("强停应用") { [weak self] in
             guard let self else { return }
             _ = try await self.shellOK("am force-stop \(app.package)", timeout: 15)
-            self.setStatus("已强停 \(app.package)")
+            if Self.knownReceivers.contains(where: { $0.package == app.package }) {
+                let rot = await self.fixRotationInternal(reason: "退出/强停镜像接收端后")
+                self.setStatus("已强停 \(app.displayName)；\(rot)")
+            } else {
+                self.setStatus("已强停 \(app.displayName)")
+            }
         }
     }
     func clearCache(_ app: CarApp) {
@@ -1611,7 +1898,7 @@ final class CarModel: ObservableObject {
             let (out, exit) = try await self.shellInternal(
                 "pm clear --cache-only \(app.package)", timeout: 20)
             if out.contains("Success") {
-                self.setStatus("已清 \(app.package) 缓存")
+                self.setStatus("已清 \(app.displayName) 缓存")
             } else {
                 throw ADBError.message(
                     "清缓存未成功（exit=\(exit.map { String($0) } ?? "?")）：\(out.isEmpty ? "车机无返回，OSN 可能不支持 --cache-only" : out)")
@@ -1623,7 +1910,7 @@ final class CarModel: ObservableObject {
             guard let self else { return }
             let out = try await self.shellInternal("pm clear \(app.package)", timeout: 20).0
             if out.contains("Success") {
-                self.setStatus("已清 \(app.package) 数据")
+                self.setStatus("已清 \(app.displayName) 数据")
             } else {
                 throw ADBError.message(out.isEmpty ? "清数据无返回" : out)
             }
@@ -1639,7 +1926,7 @@ final class CarModel: ObservableObject {
             let out = try await self.shellInternal("pm uninstall \(app.package)", timeout: 60).0
             if out.contains("Success") {
                 await MainActor.run { self.apps.removeAll { $0.package == app.package } }
-                self.setStatus("已卸载 \(app.package)")
+                self.setStatus("已卸载 \(app.displayName)")
             } else {
                 throw ADBError.message(out.isEmpty ? "卸载无返回，OSN 可能限制卸载" : out)
             }
@@ -1768,16 +2055,10 @@ final class CarModel: ObservableObject {
     func launchReceiver(_ receiver: MirrorReceiver) {
         perform("拉起镜像接收端") { [weak self] in
             guard let self else { return }
-            let out = try await self.shellInternal(
-                "monkey -p \(receiver.package) -c android.intent.category.LAUNCHER 1",
-                timeout: 20).0
-            self.log("拉起接收端 \(receiver.package) 返回：\(out.prefix(200))")
-            if out.contains("Events injected: 1") || out.contains("events injected") {
-                self.setStatus("已把 \(receiver.name) 拉到车机前台，现在在 iPhone 控制中心选屏幕镜像 / CarPlay")
-            } else {
-                throw ADBError.message(out.isEmpty
-                    ? "车机没返回拉起结果，看车机屏幕确认" : out)
-            }
+            try await self.launchPackageInternal(receiver.package,
+                                                 displayName: receiver.name)
+            let rot = await self.fixRotationInternal(reason: "拉起镜像接收端后")
+            self.setStatus("已把 \(receiver.name) 拉到车机前台（\(rot)），现在在 iPhone 控制中心选屏幕镜像 / CarPlay")
         }
     }
 

@@ -350,6 +350,14 @@ struct CarHomePage: View {
                         FeatureButton(icon: "sun.max.fill", title: "唤醒",
                                       colors: [.orange, .pink]) { car.key(224, "唤醒") }
                     }
+                    Button { car.fixScreenRotation() } label: {
+                        Label("屏幕转正（投屏后画面颠倒点这里）",
+                              systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity).frame(height: 52)
+                            .background(Color.blue, in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                     if confirmClean {
                         NoctraCard {
                             VStack(alignment: .leading, spacing: 12) {
@@ -639,6 +647,13 @@ struct CarRemotePage: View {
                         touchpadCard
                     }
                     keyRows
+                    Button { car.fixScreenRotation() } label: {
+                        Label("屏幕转正", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity).frame(height: 52)
+                            .background(Color.blue, in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                     keyboardCard
                     CarStatusLine()
                 }
@@ -883,7 +898,6 @@ struct CarRemotePage: View {
                     chip("删除") { car.key(67, "删除") }
                     chip("回车") { car.key(66, "回车") }
                     chip("空格") { car.key(62, "空格") }
-                    Spacer(minLength: 0)
                 }
                 Text("中文不能直发（车机 input 限制），请用车机输入法或语音。")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -894,7 +908,7 @@ struct CarRemotePage: View {
     private func chip(_ title: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title).font(.system(size: 15, weight: .medium)).foregroundStyle(.primary)
-                .padding(.horizontal, 18).frame(height: 44)
+                .frame(maxWidth: .infinity).frame(height: 44)
                 .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
@@ -964,7 +978,8 @@ struct CarAppsPage: View {
         car.apps.filter { app in
             if onlyThirdParty, app.isSystem { return false }
             if search.isEmpty { return true }
-            return app.package.localizedCaseInsensitiveContains(search)
+            return app.displayName.localizedCaseInsensitiveContains(search)
+                || app.package.localizedCaseInsensitiveContains(search)
         }
     }
 
@@ -976,7 +991,7 @@ struct CarAppsPage: View {
                     CarHeader(title: "车机应用")
                     if !car.connected { CarStateCard() }
                     HStack(spacing: 10) {
-                        TextField("搜索包名", text: $search)
+                        TextField("搜索应用名或包名", text: $search)
                             .padding(.horizontal, 14).frame(height: 48)
                             .background(NT.insetBG(scheme),
                                         in: RoundedRectangle(cornerRadius: 16,
@@ -999,6 +1014,16 @@ struct CarAppsPage: View {
                     Toggle("只看第三方应用", isOn: $onlyThirdParty)
                         .font(.system(size: 15))
                         .padding(.horizontal, 6)
+                    if !car.appsNameStatus.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(car.appsNameStatus)
+                                .font(.footnote).foregroundStyle(.secondary)
+                                .lineLimit(1).minimumScaleFactor(0.8)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 6)
+                    }
                     CarStatusLine()
                     if car.apps.isEmpty {
                         NoctraCard {
@@ -1043,12 +1068,14 @@ struct CarAppsPage: View {
                                 .foregroundStyle(.white).font(.system(size: 18))
                         }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(app.package)
+                            Text(app.displayName)
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1).minimumScaleFactor(0.7)
-                            Text(app.isSystem ? "系统应用" : "第三方应用")
+                            Text("\(app.package) · \(app.categoryText)"
+                                 + (app.nameIsBuiltin ? " · 内置对照名" : ""))
                                 .font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1).minimumScaleFactor(0.7)
                         }
                         Spacer(minLength: 0)
                         Image(systemName: expanded == app.package
@@ -1079,13 +1106,16 @@ struct CarAppsPage: View {
                             if app.isSystem {
                                 Text("系统应用不卸载")
                                     .font(.footnote).foregroundStyle(.secondary)
-                                    .padding(.horizontal, 12).frame(height: 42)
+                                    .frame(maxWidth: .infinity).frame(height: 42)
+                                    .background(NT.chipBG(scheme),
+                                                in: Capsule(style: .continuous))
                             } else {
                                 actionChip("卸载", .red) {
                                     confirmKey = "\(app.package)|uninstall"
                                 }
                             }
-                            Spacer(minLength: 0)
+                            // 第三槽占位：与第一行 3 等宽对齐，左右边距对称
+                            Color.clear.frame(maxWidth: .infinity).frame(height: 42)
                         }
                         if let key = confirmKey, key.hasPrefix(app.package + "|") {
                             confirmRow(app: app,
@@ -1102,7 +1132,7 @@ struct CarAppsPage: View {
                             _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(color)
-                .padding(.horizontal, 16).frame(height: 42)
+                .frame(maxWidth: .infinity).frame(height: 42)
                 .background(NT.chipBG(scheme), in: Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
@@ -1112,10 +1142,10 @@ struct CarAppsPage: View {
     private func confirmRow(app: CarApp, action: String) -> some View {
         let text: String = {
             switch action {
-            case "stop": return "确认强停 \(app.package)？"
-            case "cache": return "确认清 \(app.package) 的缓存？"
-            case "data": return "确认清 \(app.package) 的全部数据？登录和设置会没。"
-            case "uninstall": return "确认卸载 \(app.package)？"
+            case "stop": return "确认强停 \(app.displayName)？"
+            case "cache": return "确认清 \(app.displayName) 的缓存？"
+            case "data": return "确认清 \(app.displayName) 的全部数据？登录和设置会没。"
+            case "uninstall": return "确认卸载 \(app.displayName)？"
             default: return "确认操作？"
             }
         }()

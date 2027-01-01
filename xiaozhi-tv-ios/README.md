@@ -1,5 +1,7 @@
 # 小智多屏
 
+v1.5.4 修车机三 bug：①投屏后屏幕 180° 颠倒——全工程去掉 monkey 启动（打开应用/拉起镜像接收端改解析 launcher component 后 am start -n，解析不到明说不 fallback），连接成功/拉起接收端后/强停接收端后/打开应用后/视频投屏后自动 settings put system user_rotation 0 并读回记诊断，首页与遥控页加「屏幕转正」手动按钮。②应用只显示包名——分类改 pm list packages -3/-s 准确区分（com.android.settings 不再误标第三方）；应用名先显示列表再异步补：dumpsys label → 拉第三方 base.apk（≤30MB）解析 manifest label 与 resources.arsc 的 @string 引用 → 内置对照表兜底并标注，真实名缓存本地；主标题应用名、副标题包名+分类，搜索匹配名与包名。③应用操作按钮偏左——展开区改 3+2 等宽网格铺满卡片，键盘 chips 同样等宽。
+
 雷鸟鹤6 Ultra / TCL T-Cast 局域网多屏互动替代（无广告），iPhone 自签版。
 电视模式协议：TCP 6553，159 握手，算法1 AES-128-CBC。功能：设备搜索、遥控、投屏（图片/视频/音乐/文档/链接）、截屏、应用管理/推送、WOL。
 手机镜像走系统 AirPlay；网盘投屏用链接投屏替代。

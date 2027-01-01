@@ -10,6 +10,7 @@ struct APKInfo {
     var versionCode: Int?
     var versionName: String?
     var label: String?
+    var labelResId: UInt32?   // label 是 @string 引用时记录资源 id，靠 resources.arsc 解析
 }
 
 enum APKParseError: LocalizedError {
@@ -21,7 +22,7 @@ enum APKParseError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notZip: return "不是有效的 APK/zip 文件"
-        case .manifestMissing: return "APK 里没找到 AndroidManifest.xml"
+        case .manifestMissing: return "APK 里没找到要解析的条目"
         case .unsupportedMethod(let m): return "APK 条目压缩方式不支持（method \(m)）"
         case .inflateFailed: return "AndroidManifest.xml 解压失败"
         case .badAXML(let s): return "AndroidManifest.xml 解析失败：\(s)"
@@ -31,12 +32,17 @@ enum APKParseError: LocalizedError {
 
 enum APKParser {
     static func parse(file: URL) throws -> APKInfo {
-        let manifest = try extractManifest(from: file)
-        return try parseAXML(manifest)
+        let manifest = try extractEntry(from: file, name: "AndroidManifest.xml")
+        var info = try parseAXML(manifest)
+        if info.label == nil, let resId = info.labelResId,
+           let arsc = try? extractEntry(from: file, name: "resources.arsc") {
+            info.label = resolveStringResource(arsc, resId: resId)
+        }
+        return info
     }
 
     // MARK: zip
-    private static func extractManifest(from file: URL) throws -> Data {
+    private static func extractEntry(from file: URL, name entryName: String) throws -> Data {
         let fh = try FileHandle(forReadingFrom: file)
         defer { try? fh.close() }
         let fileSize = try fh.seekToEnd()
@@ -71,7 +77,7 @@ enum APKParser {
             let localOffset = UInt64(u32(cd, pos + 42))
             if pos + 46 + nameLen <= cd.count {
                 let name = String(data: cd.subdata(in: (pos + 46)..<(pos + 46 + nameLen)), encoding: .utf8) ?? ""
-                if name == "AndroidManifest.xml" {
+                if name == entryName {
                     found = (method, compSize, uncompSize, localOffset)
                     break
                 }
@@ -204,7 +210,7 @@ enum APKParser {
         guard ext + 20 <= data.count else { return }
         let nameIdx = Int(u32(data, ext + 4))
         let element = strings.indices.contains(nameIdx) ? strings[nameIdx] : ""
-        guard element == "manifest" || element == "application" else { return }
+        guard element == "manifest" || element == "application" || element == "activity" || element == "activity-alias" else { return }
         let attrStart = Int(u16(data, ext + 8))
         let attrSize = Int(u16(data, ext + 10))
         let attrCount = Int(u16(data, ext + 12))
@@ -234,13 +240,97 @@ enum APKParser {
                 }
             case ("manifest", "versionName"):
                 info.versionName = stringValue
-            case ("application", "label"):
-                // label 常是资源引用(0x01)，解析不到留 nil，外层用文件名
-                info.label = stringValue
+            case ("application", "label"), ("activity", "label"), ("activity-alias", "label"):
+                if let stringValue, !stringValue.isEmpty {
+                    if info.label == nil { info.label = stringValue }
+                } else if dataType == 0x01, dataVal != 0 {
+                    // @string 引用，记资源 id 后解析 resources.arsc
+                    if info.labelResId == nil { info.labelResId = dataVal }
+                }
             default:
                 break
             }
         }
+    }
+
+
+    // MARK: resources.arsc 字符串资源解析（label = @string/xxx 时）
+    /// 按资源 id（package<<24 | type<<16 | entry）找字符串，优先中文配置，其次默认配置
+    static func resolveStringResource(_ data: Data, resId: UInt32) -> String? {
+        guard data.count >= 12, u16(data, 0) == 0x0002 else { return nil }
+        let headerSize = Int(u16(data, 2))
+        let typeIdWanted = Int((resId >> 16) & 0xff)
+        let entryWanted = Int(resId & 0xffff)
+        var globalStrings: [String] = []
+        var best: (score: Int, value: String)?
+        var pos = headerSize
+        while pos + 8 <= data.count {
+            let type = u16(data, pos)
+            let chunkSize = Int(u32(data, pos + 4))
+            guard chunkSize >= 8, pos + chunkSize <= data.count else { break }
+            switch type {
+            case 0x0001:  // 全局 string pool
+                if globalStrings.isEmpty {
+                    globalStrings = parseStringPool(data, chunkStart: pos)
+                }
+            case 0x0200:  // package：内部再扫 type chunk
+                var inner = pos + Int(u16(data, pos + 2))
+                let end = pos + chunkSize
+                while inner + 8 <= end, inner + 8 <= data.count {
+                    let itype = u16(data, inner)
+                    let isize = Int(u32(data, inner + 4))
+                    guard isize >= 8, inner + isize <= data.count else { break }
+                    if itype == 0x0201 {  // ResTable_type
+                        if let hit = stringInTypeChunk(
+                            data, chunkStart: inner, typeIdWanted: typeIdWanted,
+                            entryWanted: entryWanted, globalStrings: globalStrings) {
+                            if best == nil || hit.score > best!.score { best = hit }
+                        }
+                    }
+                    inner += isize
+                }
+            default:
+                break
+            }
+            pos += chunkSize
+        }
+        return best?.value
+    }
+    private static func stringInTypeChunk(
+        _ data: Data, chunkStart: Int, typeIdWanted: Int,
+        entryWanted: Int, globalStrings: [String]) -> (score: Int, value: String)? {
+        guard chunkStart + 20 <= data.count else { return nil }
+        let typeId = Int(data[chunkStart + 8])
+        guard typeId == typeIdWanted else { return nil }
+        let entryCount = Int(u32(data, chunkStart + 12))
+        let entriesStart = Int(u32(data, chunkStart + 16))
+        guard entryWanted < entryCount else { return nil }
+        let headerSize = Int(u16(data, chunkStart + 2))
+        let offPos = chunkStart + headerSize + entryWanted * 4
+        guard offPos + 4 <= data.count else { return nil }
+        let entryOff = u32(data, offPos)
+        guard entryOff != 0xFFFFFFFF else { return nil }
+        let entry = chunkStart + entriesStart + Int(entryOff)
+        guard entry + 8 <= data.count else { return nil }
+        let entrySize = Int(u16(data, entry))
+        let flags = u16(data, entry + 2)
+        guard flags & 0x0001 == 0 else { return nil }  // complex bag 不处理
+        let value = entry + entrySize
+        guard value + 8 <= data.count else { return nil }
+        let dataType = data[value + 3]
+        let dataVal = u32(data, value + 4)
+        guard dataType == 0x03, globalStrings.indices.contains(Int(dataVal)) else { return nil }
+        let text = globalStrings[Int(dataVal)]
+        guard !text.isEmpty else { return nil }
+        // 配置语言：ResTable_config 在 chunk+20，language 在 config+8（2 字节）
+        var score = 1
+        let cfg = chunkStart + 20
+        if cfg + 12 <= data.count {
+            let lang = String(bytes: [data[cfg + 8], data[cfg + 9]], encoding: .ascii) ?? ""
+            if lang == "zh" { score = 3 }
+            else if data[cfg + 8] == 0 { score = 2 }
+        }
+        return (score, text)
     }
 
     // MARK: 小端读取
