@@ -1,6 +1,6 @@
 # 小智多屏
 
-v1.6.3（build 19）+ 桥接 v6：① 桥接内置全屏网络播放器（PlayerActivity，MediaPlayer+TextureView，车机独立拉流 m3u8/mp4，带 UA/Referer、允许 http 明文，全屏沉浸、进度/快进快退/比例切换/音量、右上角常驻大退出按钮、返回键退出）；车机链接投屏默认改走桥接播放器全屏播放，不再被系统拉起浏览器，浏览器/其他播放器保留次选，桥接未装先提示一键安装。② 镜像音质提升：AAC 原生采样率直编不重采样、码率 128→256kbps，桥接上混系数归一化防削波、默认增益 +3dB，HUD 显示音频码率。电视核心未改。
+v1.6.3（build 19）+ 桥接 v6：① 桥接内置全屏网络播放器（PlayerActivity，MediaPlayer+TextureView，车机独立拉流 m3u8/mp4，带 UA/Referer、允许 http 明文，全屏沉浸、进度/快进快退/比例切换/音量、右上角常驻大退出按钮、返回键退出；播放器与镜像均有「小窗」：缩 Activity 窗口成可拖动、拖角自由缩放（保持比例、边界钳制）的小窗，不需悬浮窗权限，恢复全屏/退出按钮常驻，播放不中断）；车机链接投屏默认改走桥接播放器全屏播放，不再被系统拉起浏览器，浏览器/其他播放器保留次选，桥接未装先提示一键安装。② 镜像音质提升：AAC 原生采样率直编不重采样、码率 128→256kbps，桥接上混系数归一化防削波、默认增益 +3dB，HUD 显示音频码率。电视核心未改。
 
 v1.5.7（build 13）车机模式两件新功能：① ADB 命令页——首页常用功能/我的页入口，手输命令走现有 ADB shell 通道，常用只读命令 chips、等宽可滚动可复制输出、exit code/超时明说、历史点选回填（本地持久化），危险命令（rm/reboot/pm uninstall/settings put/dd/mkfs/su 等）执行前二次确认且确认框贴执行按钮展开，未连接明说先连接。② 自研桥接整屏镜像——新增 ReplayKit Broadcast Upload Extension（XiaozhiBroadcast，com.zhi.xiaozhitv.broadcast，显示名「小智多屏」），整屏采集→缩放→VideoToolbox H.264（720p 默认/1080p 可选，约 30fps，关键帧 2 秒）→TCP 推车机桥接 com.zhi.bridge:27183（16 字节大端帧头 XZBR，配置/视频/心跳/结束），第一版无声；投屏页桥接镜像与视频链接为主入口，OsnPlay 等旧接收端降为底部可选检测说明、不再拉起；桥接未装时一键安装内置 APK（工程资源 XiaozhiTV/Resources/xiaozhi-bridge.apk，构建时有文件才拷进包，没有时界面明说未内置并给手动安装路径），已装一键 am start 拉起（不用 monkey），系统广播选择器或控制中心长按录屏选「小智多屏」开始。共享配置走 App Group group.com.zhi.xiaozhitv（主 App 与扩展 entitlements 均已加）；自签重签若剥离 App Group，扩展退回默认固定地址 198.18.34.15:27183+720p、界面明说，连接失败以系统广播错误弹窗+扩展日志（投屏页可查）明说，不假装在投。电视模式核心未改。
 
