@@ -437,8 +437,6 @@ struct CarCastPage: View {
                 VStack(spacing: 14) {
                     CarHeader(title: "车机投屏")
                     if !car.connected { CarStateCard() }
-                    SectionLabel(text: "手机镜像投屏")
-                    mirrorCard
                     SectionLabel(text: "视频链接投屏")
                     linkCard
                     SectionLabel(text: "播放控制")
@@ -447,6 +445,8 @@ struct CarCastPage: View {
                         SectionLabel(text: "投屏历史")
                         historyCard
                     }
+                    SectionLabel(text: "手机镜像（可选）")
+                    mirrorCard
                     CarStatusLine()
                 }
                 .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 120)
@@ -471,7 +471,7 @@ struct CarCastPage: View {
                         Text("正在检测车机镜像接收端…").font(.system(size: 15))
                     }
                 } else if !car.mirrorReceivers.isEmpty {
-                    Text("车机已装的接收端就是投屏的匹配软件，不用再装别的。点「拉起到车机」后，按下面步骤在 iPhone 上连接。")
+                    Text("车机已装镜像接收端，需要时可拉起到车机前台；日常投视频用上方链接投屏即可。")
                         .font(.system(size: 15))
                         .fixedSize(horizontal: false, vertical: true)
                     ForEach(car.mirrorReceivers) { r in
@@ -494,12 +494,11 @@ struct CarCastPage: View {
                         .background(NT.insetBG(scheme),
                                     in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     }
-                    mirrorSteps
                 } else if car.mirrorChecked {
                     Text("车机没有镜像接收端，ADB 本身不能把 iPhone 画面镜像过去。")
                         .font(.system(size: 15, weight: .semibold))
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("可选方案：另行给车机装 AirPlay/CarPlay 接收端（装之前先确认，不会自动安装），或用车机系统自带互联。装好后回来点重新检测。")
+                    Text("不影响上方视频链接投屏；这里只做检测，不会自动安装任何接收端。")
                         .font(.footnote).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Button { car.detectMirrorReceivers() } label: {
@@ -521,37 +520,6 @@ struct CarCastPage: View {
             }
             .padding(18)
         }
-    }
-
-    /// 拉起接收端后的分步引导：只拉起 App 不等于已投屏，必须在 iPhone 上完成 CarPlay 连接
-    private var mirrorSteps: some View {
-        let launched = car.mirrorReceivers.first { $0.package == car.launchedReceiverPackage }
-        let steps: [(String, Bool)] = [
-            (launched.map { "已拉起 \($0.name)，车机屏幕应停在等待连接界面" }
-                ?? "点上方「拉起到车机」，把接收端拉到车机前台",
-             launched != nil),
-            ("iPhone 蓝牙与车机配对（设置→蓝牙，选车机蓝牙并确认配对）", false),
-            ("设置→通用→CarPlay 车载，在「可用汽车」里选这台车机并允许连接", false),
-            ("连上后车机显示的是 CarPlay 车载界面，不是 iPhone 整屏镜像；整屏镜像需要 AirPlay 接收端", false),
-            ("无线 CarPlay 会占用 WiFi，本 App 的 ADB 连接可能断开，属正常；投完回来重连即可", false)
-        ]
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("投屏步骤").font(.system(size: 15, weight: .semibold))
-            ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: step.1 ? "checkmark.circle.fill" : "\(idx + 1).circle")
-                        .font(.system(size: 17))
-                        .foregroundStyle(step.1 ? Color.green : Color.secondary)
-                    Text(step.0)
-                        .font(.system(size: 14))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-            }
-        }
-        .padding(12)
-        .background(NT.insetBG(scheme),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var linkCard: some View {

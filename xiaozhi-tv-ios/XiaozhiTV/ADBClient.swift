@@ -2106,7 +2106,7 @@ final class CarModel: ObservableObject {
                                                  displayName: receiver.name)
             await MainActor.run { self.launchedReceiverPackage = receiver.package }
             let rot = await self.fixRotationInternal(reason: "拉起镜像接收端后")
-            self.setStatus("第 1 步完成：已拉起 \(receiver.name)（\(rot)）。接着按投屏页第 2–3 步：蓝牙配对后到设置→通用→CarPlay 车载里选车机")
+            self.setStatus("已把 \(receiver.name) 拉到车机前台（\(rot)）")
         }
     }
 
