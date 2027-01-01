@@ -254,6 +254,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
         setProp(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         setProp(kVTCompressionPropertyKey_ProfileLevel,
                 kVTProfileLevel_H264_Baseline_AutoLevel)
+        // 色彩明确 BT.709 limited range 并写入 SPS VUI：
+        // 不写时编码端/解码端对 601/709 与 full/limited 猜测不一致会偏色（紫屏嫌疑之一）
+        setProp(kVTCompressionPropertyKey_ColorPrimaries,
+                kCVImageBufferColorPrimaries_ITU_R_709_2)
+        setProp(kVTCompressionPropertyKey_TransferFunction,
+                kCVImageBufferTransferFunction_ITU_R_709_2)
+        setProp(kVTCompressionPropertyKey_YCbCrMatrix,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         setProp(kVTCompressionPropertyKey_AverageBitRate,
                 NSNumber(value: config.bitrate))
         setProp(kVTCompressionPropertyKey_ExpectedFrameRate,
@@ -326,6 +334,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
                let dest,
                VTPixelTransferSessionTransferImage(
                 transfer, from: pixelBuffer, to: dest) == noErr {
+                CVBufferSetAttachment(dest, kCVImageBufferColorPrimariesKey,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+                CVBufferSetAttachment(dest, kCVImageBufferTransferFunctionKey,
+                    kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+                CVBufferSetAttachment(dest, kCVImageBufferYCbCrMatrixKey,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
                 toEncode = dest
             } else if !loggedTransferFallback {
                 loggedTransferFallback = true
