@@ -453,6 +453,24 @@ struct CarCastPage: View {
                     if !car.connected { CarStateCard() }
                     SectionLabel(text: "桥接镜像（整屏）")
                     bridgeCard
+                    SectionLabel(text: "音乐投屏（AirPlay）")
+                    NoctraCard {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("手机音乐 App 里的歌投到车机：封面、歌名、歌词上屏，声音走车机喇叭，方控可切歌。先更新桥接到 v8 并打开音乐接收，iPhone 与车机连同一 WiFi/车机热点，在音乐 App 点 AirPlay 选「小智桥接」。")
+                                .font(.system(size: 15))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button { car.openMusicReceiver() } label: {
+                                Label("打开车机音乐接收", systemImage: "music.note")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity).frame(height: 52)
+                                    .background(Color.pink, in: Capsule(style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!car.connected)
+                        }
+                        .padding(18)
+                    }
                     SectionLabel(text: "视频链接投屏")
                     linkCard
                     SectionLabel(text: "播放控制")
