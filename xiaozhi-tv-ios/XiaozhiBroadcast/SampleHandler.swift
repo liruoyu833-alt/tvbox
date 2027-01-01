@@ -622,7 +622,7 @@ final class AACEncoder {
         var outBuf = [UInt8](repeating: 0, count: 8192)
         var packetDesc = AudioStreamPacketDescription()
         var ioPackets: UInt32 = 1
-        let ablPtr = UnsafeMutableAudioBufferListPointer.allocate(maximumBuffers: 1)
+        let ablPtr = AudioBufferList.allocate(maximumBuffers: 1)
         defer { ablPtr.deallocate() }
         let status: OSStatus = outBuf.withUnsafeMutableBytes { raw -> OSStatus in
             ablPtr.count = 1
