@@ -11,7 +11,7 @@ import Foundation
 // 协议帧头 16 字节大端：magic "XZBR" + type(1) + flags(1) + reserved(2)
 //   + payload 长度(4) + 时间戳 ms 低 32 位(4)；type 1=配置(SPS/PPS AnnexB)
 //   2=视频帧 AnnexB(flags bit0=关键帧) 3=心跳 4=结束。
-// 带应用声音：audioApp → AAC-LC 48kHz 立体声 128kbps（type5/6）；麦克风不采。
+// 带应用声音：audioApp → AAC-LC 原生采样率立体声 256kbps（type5/6）；麦克风不采。
 // 连接失败用 finishBroadcastWithError
 // 明说并结束广播，不假装在投；日志写 App Group 容器，主 App 投屏页可查。
 
@@ -546,7 +546,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
 // MARK: - AAC-LC 音频编码（应用声音 audioApp；麦克风不采）
 // ReplayKit 音频样本（LPCM，格式随系统）→ 转 Int16 立体声交织 →
-// AudioConverter 编 AAC-LC 48kHz 立体声 128kbps → XZBR type5 配置(ASC)+type6 裸帧。
+// AudioConverter 编 AAC-LC 原生采样率立体声 256kbps（不重采样保音质）
+// → XZBR type5 配置(ASC)+type6 裸帧。
 import AudioToolbox
 
 final class AACEncoder {
@@ -555,7 +556,7 @@ final class AACEncoder {
     private var pcm = Data()            // Int16 立体声交织累积
     private var chunk = Data()          // 当前喂给 converter 的一块（回调期间保活）
     private var chunkOffset = 0
-    private(set) var configASC = Data([0x12, 0x10]) // LC / 48kHz(index4) / 立体声
+    private(set) var configASC = Data([0x12, 0x10]) // LC / 48kHz(index4) / 立体声（按实际采样率更新）
     private(set) var formatDesc = "输入格式未知"
     var onFrame: ((Data) -> Void)?
     var onLog: ((String) -> Void)?
@@ -567,17 +568,28 @@ final class AACEncoder {
         pcm.removeAll()
     }
 
+    /// AAC 采样率索引表（ASC 用）；不支持的采样率回退 48kHz 重采样
+    private static let aacRates: [Double] = [96000, 88200, 64000, 48000, 44100,
+        32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
     private func ensureConverter(rate: Double) -> Bool {
         if converter != nil, inputRate == rate { return true }
         reset()
         inputRate = rate
+        // 原生采样率直编不重采样（44.1→48k 重采样是音质差来源之一）
+        let freqIdx = Self.aacRates.firstIndex(of: rate) ?? 3
+        let outRate = Self.aacRates[freqIdx]
+        // ASC：AAC-LC(2) 5bit + freqIdx 4bit + 声道(2) 4bit + 3bit 0
+        let asc0 = UInt8((2 << 3) | (freqIdx >> 1))
+        let asc1 = UInt8(((freqIdx & 1) << 7) | (2 << 3))
+        configASC = Data([asc0, asc1])
         var inDesc = AudioStreamBasicDescription(
             mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
             mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
             mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0)
         var outDesc = AudioStreamBasicDescription(
-            mSampleRate: 48000, mFormatID: kAudioFormatMPEG4AAC,
+            mSampleRate: outRate, mFormatID: kAudioFormatMPEG4AAC,
             mFormatFlags: 2, // MPEG4ObjectID AAC_LC
             mBytesPerPacket: 0, mFramesPerPacket: 1024, mBytesPerFrame: 0,
             mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
@@ -587,11 +599,11 @@ final class AACEncoder {
             onLog?("创建 AAC 编码器失败：OSStatus \(st)")
             return false
         }
-        var bitrate: UInt32 = 128_000
+        var bitrate: UInt32 = 256_000
         AudioConverterSetProperty(conv, kAudioConverterEncodeBitRate,
                                   UInt32(MemoryLayout<UInt32>.size), &bitrate)
         converter = conv
-        onLog?("AAC 编码器就绪：输入 \(Int(rate))Hz → AAC-LC 48kHz 立体声 128kbps")
+        onLog?("AAC 编码器就绪：输入 \(Int(rate))Hz → AAC-LC \(Int(outRate))Hz 立体声 256kbps")
         return true
     }
 

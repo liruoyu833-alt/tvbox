@@ -436,7 +436,7 @@ struct CarCastPage: View {
     @EnvironmentObject var car: CarModel
     @Environment(\.colorScheme) var scheme
     @State private var link = ""
-    @State private var mode: CarLinkMode = .auto
+    @State private var mode: CarLinkMode = .bridge
     @AppStorage("bridgeResolution1080") private var bridge1080 = false
     @State private var showBridgeLog = false
     @State private var bridgeLog = ""
@@ -808,7 +808,7 @@ struct CarCastPage: View {
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
-                Text("直链（mp4/m3u8 等）选视频播放器，网页链接选浏览器，不确定选自动。链接由车机独立播放，投上去后可切后台随便玩手机，回前台只恢复控制、不打断播放。")
+                Text("默认「桥接全屏」：车机桥接播放器全屏拉流播放 m3u8/mp4 直链，不再被系统拉起浏览器；网页链接选浏览器。链接由车机独立播放，投上去后可切后台随便玩手机，回前台只恢复控制、不打断播放。下方播放控制对桥接播放器有效（暂停/快进快退/音量/停止）。")
                     .font(.footnote).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

@@ -92,13 +92,13 @@ struct ADBCommandResult {
 }
 
 enum CarLinkMode: String, CaseIterable, Identifiable {
-    case auto, browser, player
+    case bridge, browser, player
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .auto: return "自动"
+        case .bridge: return "桥接全屏"
         case .browser: return "浏览器"
-        case .player: return "视频播放器"
+        case .player: return "其他播放器"
         }
     }
 }
@@ -2148,8 +2148,9 @@ final class CarModel: ObservableObject {
         }
     }
 
-    /// 视频链接投屏：ADB am start VIEW 打开，命令结果进诊断，不假装已播放
-    func openLink(_ url: String, mode: CarLinkMode = .auto) {
+    /// 视频链接投屏：默认走桥接内置全屏播放器（车机独立拉流），
+    /// 浏览器/其他播放器为次选 VIEW intent；命令结果进诊断，不假装已播放
+    func openLink(_ url: String, mode: CarLinkMode = .bridge) {
         let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard u.hasPrefix("http://") || u.hasPrefix("https://") else {
             setStatus("链接要以 http:// 或 https:// 开头")
@@ -2171,8 +2172,8 @@ final class CarModel: ObservableObject {
         }()
         let cmd: String = {
             switch mode {
-            case .auto:
-                return "am start -a android.intent.action.VIEW -d '\(escaped)'"
+            case .bridge:
+                return "am start -n \(BridgeShared.bridgePackage)/.PlayerActivity --es url '\(escaped)'"
             case .browser:
                 return "am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d '\(escaped)'"
             case .player:
@@ -2181,6 +2182,16 @@ final class CarModel: ObservableObject {
         }()
         perform("视频链接投屏") { [weak self] in
             guard let self else { return }
+            if mode == .bridge {
+                await self.checkBridgeInternal()
+                guard self.bridgeInstalled == true else {
+                    await MainActor.run {
+                        self.bridgeStatus = "车机还没装小智桥接，先点上方「一键安装/更新桥接」装好，再投链接就能全屏播放"
+                    }
+                    throw ADBError.message(
+                        "车机还没装小智桥接，先点上方「一键安装/更新桥接」，装好再投链接")
+                }
+            }
             let (out, exit) = try await self.shellInternal(cmd, timeout: 15)
             self.log("投屏命令（\(mode.title)）exit=\(exit.map { String($0) } ?? "?") 返回：\(out)")
             if out.contains("Error") || out.contains("Exception")
@@ -2197,7 +2208,9 @@ final class CarModel: ObservableObject {
                 UserDefaults.standard.set(self.castHistory, forKey: "carCastHistory")
             }
             let rot = await self.fixRotationInternal(reason: "视频链接投屏后")
-            self.setStatus("已把链接发到车机（\(mode.title)），车机独立播放，可切后台玩手机；看车机屏幕确认是否开始播放；\(rot)")
+            self.setStatus(mode == .bridge
+                ? "已把链接发到桥接全屏播放器，车机自己拉流播放，可切后台玩手机；下方播放控制可暂停/快进/音量；\(rot)"
+                : "已把链接发到车机（\(mode.title)），车机独立播放，可切后台玩手机；看车机屏幕确认是否开始播放；\(rot)")
         }
     }
     func deleteHistory(_ url: String) {
