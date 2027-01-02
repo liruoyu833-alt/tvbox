@@ -456,7 +456,7 @@ struct CarCastPage: View {
                     SectionLabel(text: "音乐投屏（AirPlay）")
                     NoctraCard {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("手机音乐 App 里的歌投到车机：封面、歌名、歌词上屏，声音走车机喇叭，方控可切歌。先更新桥接到 v10 并打开音乐接收，iPhone 与车机连同一 WiFi/车机热点，在音乐 App 点 AirPlay 选「小智桥接」。")
+                            Text("手机音乐 App 里的歌投到车机：封面、歌名、歌词上屏，声音走车机喇叭，方控可切歌。先更新桥接到 v11 并打开音乐接收，iPhone 与车机连同一 WiFi/车机热点，在音乐 App 点 AirPlay 选「小智桥接」。")
                                 .font(.system(size: 15))
                                 .fixedSize(horizontal: false, vertical: true)
                             Button { car.openMusicReceiver() } label: {

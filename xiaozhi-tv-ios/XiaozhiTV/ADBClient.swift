@@ -2422,13 +2422,13 @@ final class CarModel: ObservableObject {
             try await self.ensureConnected()
             await self.checkBridgeInternal()
             guard self.bridgeInstalled == true else {
-                throw ADBError.message("车机还没装小智桥接，先点「一键安装/更新桥接」更新到 v8")
+                throw ADBError.message("车机还没装小智桥接，先点「一键安装/更新桥接」更新到 v11")
             }
             let cmd = "am start -n \(BridgeShared.bridgePackage)/.MusicActivity"
             let (out, exit) = try await self.shellInternal(cmd, timeout: 15)
             self.log("打开音乐接收 exit=\(exit.map { String($0) } ?? "?") \(out)")
             if out.contains("Error") || out.contains("Exception") || (exit ?? 0) != 0 {
-                throw ADBError.message("打开音乐接收失败（桥接可能还是旧版，先「重装/更新桥接」到 v8）：\(out)")
+                throw ADBError.message("打开音乐接收失败（桥接可能还是旧版，先「重装/更新桥接」到 v11）：\(out)")
             }
             let rot = await self.fixRotationInternal(reason: "打开音乐接收后")
             let message = "车机音乐接收已打开：iPhone 和车机连同一 WiFi/车机热点，在音乐 App 点 AirPlay 选「小智桥接」，封面歌词上车机、声音走车机喇叭。\(rot)"
